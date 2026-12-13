@@ -1,0 +1,42 @@
+server_name: localhost
+public_baseurl: http://localhost:8008/
+report_stats: false
+pid_file: /data/homeserver.pid
+
+listeners:
+  - port: 8008
+    tls: false
+    type: http
+    x_forwarded: true
+    bind_addresses: ["0.0.0.0"]
+    resources:
+      - names: [client, federation]
+        compress: false
+
+database:
+  name: psycopg2
+  args:
+    user: synapse
+    database: synapse
+    host: matrix-postgres
+    port: 5432
+    cp_min: 5
+    cp_max: 10
+
+media_store_path: /data/media_store
+max_upload_size: 110M
+signing_key_path: /data/sa-chat.signing.key
+registration_shared_secret_path: /data/registration_shared_secret
+
+enable_registration: true
+enable_registration_without_verification: false
+registration_requires_token: true
+enable_3pid_lookup: false
+url_preview_enabled: false
+
+user_directory:
+  enabled: true
+  search_all_users: true
+  prefer_local_users: true
+
+trusted_key_servers: []

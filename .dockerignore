@@ -1,0 +1,10 @@
+node_modules
+.pnpm-store
+.node_modules.previous
+dist
+.git
+.env
+backend/.venv
+backend/var
+**/__pycache__
+*.py[cod]

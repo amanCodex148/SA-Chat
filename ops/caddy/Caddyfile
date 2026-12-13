@@ -1,0 +1,13 @@
+{
+	default_sni {$SA_CHAT_LAN_IP}
+}
+
+https://localhost, https://{$SA_CHAT_LAN_IP} {
+	tls internal
+	reverse_proxy web:80
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		X-Frame-Options "DENY"
+	}
+}

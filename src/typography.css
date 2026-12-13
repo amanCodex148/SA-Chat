@@ -1,0 +1,6 @@
+@font-face { font-family: "SF Compact Rounded"; src: url("./assets/fonts/SF-Compact-Rounded-Thin.otf") format("opentype"); font-style: normal; font-weight: 400; font-display: swap; }
+@font-face { font-family: "SA iOS 18 Emoji"; src: url("./assets/fonts/iOS18.4.ttf") format("truetype"); font-style: normal; font-weight: 400; font-display: swap; }
+:root { --sa-chat-font: "SF Compact Rounded", Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI"; }
+html, body, #root { font-family: var(--sa-chat-font), "SA iOS 18 Emoji", "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif; font-synthesis: weight; }
+button, input, textarea, select { font-family: inherit; }
+.search-box input,.search-box kbd,.filter-btn,.composer textarea,.send-btn,.auth-card form input,.auth-submit,.auth-switch button{font-family:var(--sa-chat-font),"SA iOS 18 Emoji","Apple Color Emoji",sans-serif}.search-box input{font-size:11px;font-weight:400}.search-box kbd{font-size:8px;font-weight:500}.filter-btn{font-size:9px;font-weight:600}.composer textarea{font-size:10px;font-weight:400;line-height:1.5}.send-btn{font-size:9px;font-weight:600}.auth-card form input{font-size:11px;font-weight:400}.auth-submit{font-size:10px;font-weight:650}.auth-switch button{font-size:9px;font-weight:700}

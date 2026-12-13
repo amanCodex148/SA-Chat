@@ -1,0 +1,70 @@
+:root {
+  color-scheme: dark;
+  color: #f4f4f5;
+  background: #000;
+  --amoled-black: #000;
+  --amoled-panel: #050505;
+  --amoled-raised: #0b0b0b;
+  --amoled-hover: #121212;
+  --amoled-border: #202020;
+  --amoled-text: #f4f4f5;
+  --amoled-muted: #a1a1aa;
+  --amoled-accent: #91a985;
+}
+
+html, body, #root { min-height: 100%; background: var(--amoled-black); color: var(--amoled-text); }
+body { color-scheme: dark; }
+.app-shell { background: var(--amoled-black); color: var(--amoled-text); box-shadow: 0 15px 70px #000; }
+.sidebar, .account-row { background: var(--amoled-panel); }
+.sidebar, .account-row, .chat-header { border-color: var(--amoled-border); }
+.brand-name, .conversation-first strong, .account-row strong, .contact-heading h1,
+.empty-chat h2, .message-author, .new-chat-modal strong, .auth-brand strong,
+.auth-card h1, .found-contact strong { color: var(--amoled-text); }
+.brand-caption, .conversation-first time, .conversation-second > span, .presence,
+.account-row, .account-row small, .list-heading, .filter-btn, .icon-btn, .tool-btn,
+.empty-search, .empty-chat p, .modal-heading span, .new-chat-modal > p,
+.found-contact small, .auth-description, .auth-foot, .auth-brand small,
+.auth-switch, .auth-notice small { color: var(--amoled-muted); }
+.search-box, .auth-card form input, .contact-search-form input {
+  color: var(--amoled-text); background: var(--amoled-raised); border-color: var(--amoled-border);
+}
+.search-box input, .auth-card form input, .contact-search-form input, .composer textarea { color: var(--amoled-text); }
+.search-box input::placeholder, .auth-card form input::placeholder,
+.contact-search-form input::placeholder, .composer textarea::placeholder { color: #71717a; }
+.search-box kbd { color: var(--amoled-muted); background: var(--amoled-panel); border-color: var(--amoled-border); }
+.conversation:hover, .icon-btn:hover, .tool-btn:hover { background: var(--amoled-hover); color: var(--amoled-text); }
+.conversation-active { background: #151a13; }
+.account-row { color: var(--amoled-muted); }
+.security-banner { background: #0b100a; border-color: var(--amoled-border); color: #a8b5a0; }
+.security-banner strong { color: #c0d0b6; }
+.timeline { background: var(--amoled-black); }
+.bubble { background: #151515; color: #ededed; }
+.mine .bubble { background: #263b27; color: #f4f4f5; }
+.empty-chat-icon { background: #11150f; }
+.composer, .new-chat-modal, .auth-card {
+  color: var(--amoled-text); background: var(--amoled-panel); border-color: var(--amoled-border);
+}
+.composer:focus-within, .auth-card form input:focus, .contact-search-form input:focus {
+  border-color: #53664d; box-shadow: 0 0 0 3px #91a98520;
+}
+.composer-hint, .message-meta { color: #85858d; }
+.attachment-open { background: #20271e; color: #d2dfca; }
+.mine .attachment-open { background: #ffffff20; }
+.auth-loading, .auth-page { color: var(--amoled-text); background: var(--amoled-black); }
+.auth-card h1 { color: var(--amoled-text); }
+.auth-card form label { color: #d4d4d8; }
+.auth-card form input { border-color: var(--amoled-border); }
+.auth-notice { background: #0a0c08; border-color: var(--amoled-border); }
+.auth-notice strong { color: #c0d0b6; }
+.auth-error { color: #fecaca; background: #2a1111; }
+.auth-switch button, .empty-new-chat { color: #b7c9ac; }
+.modal-scrim { background: #000b; }
+.new-chat-modal { border-color: #292929; box-shadow: 0 22px 70px #000c; }
+.modal-security, .auth-notice { color: var(--amoled-muted); }
+.found-contact { border-color: var(--amoled-border); }
+.empty-chat p strong { color: #d4d4d8; }
+.day-divider:before, .day-divider:after { background: var(--amoled-border); }
+.action-divider { background: var(--amoled-border); }
+
+::selection { color: #fff; background: #506548; }
+:focus-visible { outline: 2px solid #91a985; outline-offset: 2px; }

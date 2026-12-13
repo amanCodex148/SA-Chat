@@ -1,0 +1,32 @@
+node_modules/
+.pnpm-store/
+.node_modules.previous/
+dist/
+.venv/
+__pycache__/
+*.py[cod]
+.env
+backend/var/
+backend/.pytest_cache/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Private keys and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Build and test artifacts
+coverage/
+.vite/
+*.log

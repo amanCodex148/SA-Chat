@@ -1,0 +1,89 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: sa_chat
+      POSTGRES_USER: sa_chat
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes: ["postgres_data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sa_chat -d sa_chat"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  matrix-postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: synapse
+      POSTGRES_USER: synapse
+      POSTGRES_PASSWORD: ${SYNAPSE_DB_PASSWORD:?Set SYNAPSE_DB_PASSWORD in .env}
+      POSTGRES_INITDB_ARGS: --encoding=UTF-8 --locale=C
+    volumes: ["matrix_postgres_data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U synapse -d synapse"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  synapse:
+    image: ghcr.io/element-hq/synapse:v1.166.0
+    environment:
+      SYNAPSE_SERVER_NAME: ${MATRIX_SERVER_NAME:-localhost}
+      MATRIX_PUBLIC_BASEURL: ${MATRIX_PUBLIC_BASEURL:-http://localhost:8008/}
+      SYNAPSE_DB_PASSWORD: ${SYNAPSE_DB_PASSWORD:?Set SYNAPSE_DB_PASSWORD in .env}
+    volumes:
+      - synapse_data:/data
+      - ./ops/matrix/homeserver.yaml:/config/homeserver.yaml:ro
+      - ./ops/matrix/entrypoint.sh:/entrypoint.sh:ro
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    ports: ["127.0.0.1:8008:8008"]
+    depends_on:
+      matrix-postgres: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "curl", "-fSs", "http://localhost:8008/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: ["redis_data:/data"]
+  api:
+    build: ./backend
+    ports: ["8000:8000"]
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      DATABASE_URL: postgresql+asyncpg://sa_chat:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/sa_chat
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      MESSAGING_ENABLED: ${MESSAGING_ENABLED:-false}
+      UPLOAD_DIR: /app/var/uploads
+    volumes: ["sa_files:/app/var/uploads"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_started }
+  web:
+    build: .
+    ports: ["8080:80"]
+    depends_on:
+      api: { condition: service_started }
+      synapse: { condition: service_healthy }
+  caddy:
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    environment:
+      SA_CHAT_LAN_IP: ${SA_CHAT_LAN_IP:-10.154.84.77}
+    ports: ["8443:443"]
+    volumes:
+      - ./ops/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      web: { condition: service_started }
+volumes:
+  postgres_data:
+  redis_data:
+  sa_files:
+  matrix_postgres_data:
+  synapse_data:
+  caddy_data:
+  caddy_config:

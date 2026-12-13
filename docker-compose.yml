@@ -1,41 +1,71 @@
 services:
   postgres:
-    image: postgres:17-alpine
+    image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
     environment:
       POSTGRES_DB: sa_chat
       POSTGRES_USER: sa_chat
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     volumes: ["postgres_data:/var/lib/postgresql/data"]
+    read_only: true
+    tmpfs:
+      - /var/run/postgresql:rw,noexec,nosuid,size=16m
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop: ["ALL"]
+    cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 128
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U sa_chat -d sa_chat"]
       interval: 5s
       timeout: 3s
       retries: 10
   matrix-postgres:
-    image: postgres:17-alpine
+    image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
     environment:
       POSTGRES_DB: synapse
       POSTGRES_USER: synapse
       POSTGRES_PASSWORD: ${SYNAPSE_DB_PASSWORD:?Set SYNAPSE_DB_PASSWORD in .env}
       POSTGRES_INITDB_ARGS: --encoding=UTF-8 --locale=C
     volumes: ["matrix_postgres_data:/var/lib/postgresql/data"]
+    read_only: true
+    tmpfs:
+      - /var/run/postgresql:rw,noexec,nosuid,size=16m
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop: ["ALL"]
+    cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 128
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U synapse -d synapse"]
       interval: 5s
       timeout: 3s
       retries: 10
   synapse:
-    image: ghcr.io/element-hq/synapse:v1.166.0
+    image: ghcr.io/element-hq/synapse:v1.166.0@sha256:2cdc84f1de4687af89e4b7b1fe7b5f93e0ee7913243b63f79b05319cb6a8f525
     environment:
-      SYNAPSE_SERVER_NAME: ${MATRIX_SERVER_NAME:-localhost}
-      MATRIX_PUBLIC_BASEURL: ${MATRIX_PUBLIC_BASEURL:-http://localhost:8008/}
+      SYNAPSE_SERVER_NAME: ${MATRIX_SERVER_NAME:?Set MATRIX_SERVER_NAME in .env}
+      MATRIX_PUBLIC_BASEURL: ${MATRIX_PUBLIC_BASEURL:?Set MATRIX_PUBLIC_BASEURL in .env}
       SYNAPSE_DB_PASSWORD: ${SYNAPSE_DB_PASSWORD:?Set SYNAPSE_DB_PASSWORD in .env}
     volumes:
       - synapse_data:/data
       - ./ops/matrix/homeserver.yaml:/config/homeserver.yaml:ro
       - ./ops/matrix/entrypoint.sh:/entrypoint.sh:ro
     entrypoint: ["/bin/sh", "/entrypoint.sh"]
-    ports: ["127.0.0.1:8008:8008"]
+    expose: ["8008"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+      - /run:rw,noexec,nosuid,size=16m
+    cap_drop: ["ALL"]
+    cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1024m
+    cpus: "1.5"
+    pids_limit: 256
     depends_on:
       matrix-postgres: { condition: service_healthy }
     healthcheck:
@@ -45,40 +75,101 @@ services:
       retries: 5
       start_period: 20s
   redis:
-    image: redis:7-alpine
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     command: ["redis-server", "--appendonly", "yes"]
     volumes: ["redis_data:/data"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    cap_drop: ["ALL"]
+    cap_add: ["CHOWN", "DAC_OVERRIDE", "SETGID", "SETUID"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    cpus: "0.5"
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
   api:
     build: ./backend
-    ports: ["8000:8000"]
+    expose: ["8000"]
     environment:
-      ENVIRONMENT: ${ENVIRONMENT:-development}
+      ENVIRONMENT: ${ENVIRONMENT:?Set ENVIRONMENT in .env (development or production)}
       DATABASE_URL: postgresql+asyncpg://sa_chat:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/sa_chat
       REDIS_URL: redis://redis:6379/0
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
       MESSAGING_ENABLED: ${MESSAGING_ENABLED:-false}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
       UPLOAD_DIR: /app/var/uploads
     volumes: ["sa_files:/app/var/uploads"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop: ["ALL"]
+    cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 128
     depends_on:
       postgres: { condition: service_healthy }
-      redis: { condition: service_started }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
   web:
     build: .
-    ports: ["8080:80"]
+    user: "101:101"
+    expose: ["8080"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m,uid=101,gid=101
+      - /var/cache/nginx:rw,noexec,nosuid,size=64m,uid=101,gid=101
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    cpus: "0.5"
+    pids_limit: 64
     depends_on:
-      api: { condition: service_started }
+      api: { condition: service_healthy }
       synapse: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
   caddy:
     image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     environment:
-      SA_CHAT_LAN_IP: ${SA_CHAT_LAN_IP:-10.154.84.77}
-    ports: ["8443:443"]
+      SA_CHAT_LAN_IP: ${SA_CHAT_LAN_IP:-127.0.0.1}
+    ports: ["${SA_CHAT_HTTPS_PORT:-8443}:8443"]
     volumes:
       - ./ops/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./ops/caddy/entrypoint.sh:/entrypoint.sh:ro
       - caddy_data:/data
       - caddy_config:/config
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    cap_drop: ["ALL"]
+    cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    cpus: "0.5"
+    pids_limit: 64
     depends_on:
-      web: { condition: service_started }
+      web: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "8443"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 volumes:
   postgres_data:
   redis_data:

@@ -1,0 +1,20 @@
+services:
+  synapse:
+    ports: !reset []
+  api:
+    ports: !reset []
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:?Set ENVIRONMENT=production in .env for production deployment}
+  web:
+    ports: !reset []
+  caddy:
+    environment:
+      SA_CHAT_DOMAIN: ${SA_CHAT_DOMAIN:?Set SA_CHAT_DOMAIN in .env for production HTTPS}
+    ports: !override
+      - "80:8080"
+      - "443:8443"
+    volumes:
+      - ./ops/caddy/Caddyfile.prod:/etc/caddy/Caddyfile:ro
+      - ./ops/caddy/entrypoint.sh:/entrypoint.sh:ro
+      - caddy_data:/data
+      - caddy_config:/config

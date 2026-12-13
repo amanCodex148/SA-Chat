@@ -1,0 +1,13 @@
+services:
+  synapse:
+    ports:
+      - "127.0.0.1:8008:8008"
+  api:
+    ports:
+      - "127.0.0.1:8000:8000"
+  web:
+    ports:
+      - "127.0.0.1:8080:8080"
+  caddy:
+    environment:
+      SA_CHAT_LAN_IP: ${SA_CHAT_LAN_IP:-10.154.84.77}

@@ -1,4 +1,11 @@
 const TEST_MODE_KEY = 'sa-chat.insecure-lan-test-mode'
+const DEV_BUILD = typeof import.meta !== 'undefined' && typeof import.meta.env !== 'undefined'
+  ? Boolean(import.meta.env.DEV)
+  : false
+
+export function isInsecureLanTestModeSupported(devBuild = DEV_BUILD) {
+  return Boolean(devBuild)
+}
 
 export function isPrivateLanHost(hostname = window.location.hostname) {
   const host = hostname.toLowerCase()
@@ -10,18 +17,18 @@ export function isPrivateLanHost(hostname = window.location.hostname) {
     (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) || (octets[0] === 192 && octets[1] === 168)
 }
 
-export function isInsecureLanTestModeEnabled() {
-  if (window.isSecureContext || !isPrivateLanHost()) return false
+export function isInsecureLanTestModeEnabled(devBuild = DEV_BUILD) {
+  if (!isInsecureLanTestModeSupported(devBuild) || window.isSecureContext || !isPrivateLanHost()) return false
   try { return sessionStorage.getItem(TEST_MODE_KEY) === 'enabled' }
   catch { return false }
 }
 
-export function isSecureOrTestContext() {
-  return Boolean(window.isSecureContext || isInsecureLanTestModeEnabled())
+export function isSecureOrTestContext(devBuild = DEV_BUILD) {
+  return Boolean(window.isSecureContext || isInsecureLanTestModeEnabled(devBuild))
 }
 
-export function enableInsecureLanTestMode() {
-  if (window.isSecureContext || !isPrivateLanHost()) return false
+export function enableInsecureLanTestMode(devBuild = DEV_BUILD) {
+  if (!isInsecureLanTestModeSupported(devBuild) || window.isSecureContext || !isPrivateLanHost()) return false
   try { sessionStorage.setItem(TEST_MODE_KEY, 'enabled'); return true }
   catch { return false }
 }

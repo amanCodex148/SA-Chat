@@ -1,13 +1,21 @@
 {
 	default_sni {$SA_CHAT_LAN_IP}
+	https_port 8443
+	http_port 8080
+	auto_https disable_redirects
+	servers {
+		protocols h1 h2
+	}
 }
 
 https://localhost, https://{$SA_CHAT_LAN_IP} {
 	tls internal
-	reverse_proxy web:80
+	reverse_proxy web:8080
 	header {
-		X-Content-Type-Options "nosniff"
-		Referrer-Policy "no-referrer"
-		X-Frame-Options "DENY"
+		?X-Content-Type-Options "nosniff"
+		?Referrer-Policy "no-referrer"
+		?X-Frame-Options "DENY"
+		?Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		?Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' wss:; img-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
 	}
 }

@@ -8,7 +8,7 @@ Requirements: Docker Desktop with Compose and WSL 2, Node.js 22+, and pnpm 11. T
 
 1. Copy `.env.example` to `.env` and set unique random values for `JWT_SECRET`, `POSTGRES_PASSWORD`, and `SYNAPSE_DB_PASSWORD`.
 2. Keep `MATRIX_SERVER_NAME=localhost` for local development. A Matrix server name becomes part of every account ID and cannot be changed after the homeserver has data.
-3. Run `docker compose up --build` from this directory and open [http://localhost:8080](http://localhost:8080).
+3. For local development (with localhost-only HTTP/API/Synapse bindings on `127.0.0.1`), run `docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build` from this directory and open [http://localhost:8080](http://localhost:8080) or [https://localhost:8443](https://localhost:8443). For production deployments, set `ENVIRONMENT=production`, `SA_CHAT_DOMAIN`, and strong secrets in `.env`, then run `docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build`.
 4. Create the first Matrix administrator with `docker compose exec synapse register_new_matrix_user -c /data/homeserver.yaml http://localhost:8008 -a -u saadmin`. The command prompts for a password. The homeserver creates a private registration shared secret in its persistent data volume for this administrative bootstrap; that secret is not exposed to the web client.
 5. Create one limited-use invitation token for a new user. In PowerShell, enter the administrator password securely, log in, then call Synapse's registration-token Admin API:
 

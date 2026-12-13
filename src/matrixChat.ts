@@ -2,6 +2,7 @@ import * as sdk from 'matrix-js-sdk'
 import { decryptAttachment, encryptAttachment } from 'matrix-encrypt-attachment'
 import type { IEncryptedFile } from 'matrix-encrypt-attachment'
 import { isSecureOrTestContext } from './transportSecurity'
+import { attachSecretStorageKeyStore, MatrixSecretStorageKeyStore, clearSecretStorageKeyStore } from './matrixSecretStorage'
 
 export type MatrixSession = {
   userId: string
@@ -30,6 +31,7 @@ export const MatrixEvents = {
   Sync: sdk.ClientEvent.Sync,
   Event: sdk.ClientEvent.Event,
   Room: sdk.ClientEvent.Room,
+  AccountData: sdk.ClientEvent.AccountData,
   RoomTimeline: sdk.RoomEvent.Timeline,
   Receipt: sdk.RoomEvent.Receipt,
   Decrypted: sdk.MatrixEventEvent.Decrypted,
@@ -76,13 +78,17 @@ function deviceId() {
 
 export async function connectMatrix(session: MatrixSession) {
   requireSecureContext()
+  const secretStorageKeyStore = new MatrixSecretStorageKeyStore()
   const client = sdk.createClient({
     baseUrl: session.homeserver || matrixBaseUrl(),
     accessToken: session.accessToken,
     refreshToken: session.refreshToken,
     userId: session.userId,
     deviceId: session.deviceId,
+    verificationMethods: ['m.sas.v1'],
+    cryptoCallbacks: secretStorageKeyStore.callbacks,
   })
+  attachSecretStorageKeyStore(client, secretStorageKeyStore)
   if (session.refreshToken) {
     try {
       const refreshed = await client.refreshToken(session.refreshToken)
@@ -108,7 +114,12 @@ export async function connectMatrix(session: MatrixSession) {
     }
   }
   const storageId = `${session.userId}-${session.deviceId}`.replace(/[^a-zA-Z0-9_-]/g, '_')
-  await client.initRustCrypto({ cryptoDatabasePrefix: `sa-chat-${storageId}` })
+  try {
+    await client.initRustCrypto({ cryptoDatabasePrefix: `sa-chat-${storageId}` })
+  } catch (error) {
+    clearSecretStorageKeyStore(client)
+    throw error
+  }
   return client
 }
 

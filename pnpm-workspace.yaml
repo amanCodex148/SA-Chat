@@ -1,2 +1,4 @@
 allowBuilds:
   esbuild: true
+packageImportMethod: copy
+storeDir: .pnpm-store

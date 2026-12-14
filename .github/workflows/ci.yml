@@ -107,18 +107,18 @@ jobs:
   docker-compose:
     name: Docker Compose Validation & Image Builds
     runs-on: ubuntu-latest
+    env:
+      ENVIRONMENT: production
+      POSTGRES_PASSWORD: ci-placeholder-postgres-password
+      SYNAPSE_DB_PASSWORD: ci-placeholder-synapse-password
+      JWT_SECRET: ci-placeholder-jwt-secret-with-at-least-32-chars # gitleaks:allow
+      MATRIX_SERVER_NAME: chat.example.com
+      MATRIX_PUBLIC_BASEURL: https://chat.example.com/
+      SA_CHAT_DOMAIN: chat.example.com
     steps:
       - uses: actions/checkout@v4
 
       - name: Validate development & production Compose configs
-        env:
-          ENVIRONMENT: production
-          POSTGRES_PASSWORD: ci-placeholder-postgres-password
-          SYNAPSE_DB_PASSWORD: ci-placeholder-synapse-password
-          JWT_SECRET: ci-placeholder-jwt-secret-with-at-least-32-chars
-          MATRIX_SERVER_NAME: chat.example.com
-          MATRIX_PUBLIC_BASEURL: https://chat.example.com/
-          SA_CHAT_DOMAIN: chat.example.com
         run: |
           cp .env.example .env
           docker compose config -q

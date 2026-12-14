@@ -1,22 +1,56 @@
-import { useRef, useState } from 'react'
-import { Check, CircleHelp, Clock3, KeyRound, LockKeyhole, Pencil, Shield, ShieldAlert, Smartphone, Trash2, X } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { Check, CircleHelp, Clock3, Eye, KeyRound, LockKeyhole, LogOut, MoreVertical, Pencil, RotateCcw, Shield, ShieldAlert, Smartphone, Trash2, X } from 'lucide-react'
 import { VerificationPhase } from 'matrix-js-sdk/lib/crypto-api/verification.js'
+import {
+  getAliasesForContact,
+  getHiddenDevicesForContact,
+  hideRemoteDevice,
+  isOwnMatrixDevice,
+  resolveContactDeviceDisplay,
+  restoreRemoteDeviceOriginalName,
+  setRemoteDeviceAlias,
+  unhideAllRemoteDevices,
+  unhideRemoteDevice,
+  type HiddenRemoteDeviceRecord,
+} from '../contactDevicePreferences'
 import type { DeviceView, MatrixVerificationSnapshot, VerificationFlowView } from '../matrixVerification'
 import type { SecuritySetupStatus } from '../matrixSecuritySetup'
 
 type DialogPrompt =
-  | { type: 'password'; deviceId: string; errorMessage?: string }
+  | { type: 'password'; targetKind: 'single' | 'others' | 'rename'; targetLabel: string; errorMessage?: string }
   | { type: 'recovery-key'; secretName: string; errorMessage?: string }
+
+type SessionSummary = {
+  rememberMe: boolean
+  deviceId?: string
+  platform?: string
+  createdAt?: number
+  lastActiveAt?: number
+  sessionExpiresAt?: number
+  backupStateLabel?: string
+}
 
 type PendingDialogPrompt = {
   prompt: DialogPrompt
   resolve: (value: string | null) => void
 }
 
+type OpenDeviceMenu = {
+  cardKey: string
+  device: DeviceView
+  isOwn: boolean
+  hasCustomAlias: boolean
+  left: number
+  top: number
+  triggerId: string
+}
+
 type Props = {
   open: boolean
   snapshot: MatrixVerificationSnapshot
   securitySetupStatus: SecuritySetupStatus | null
+  sessionSummary?: SessionSummary
   ownUserId: string
   peerUserId?: string
   peerRoomId?: string
@@ -25,11 +59,22 @@ type Props = {
   onClose: () => void
   onRefresh: () => void
   onOpenSecuritySetup: () => void
+  onOpenRecovery?: () => void
   onRequestOwn: () => void
   onRequestDevice: (userId: string, deviceId: string) => void
   onRequestPeer: (userId: string, roomId: string) => void
-  onRenameDevice: (deviceId: string, displayName: string) => Promise<void>
-  onRevokeDevice: (deviceId: string, requestPassword: (errorMessage?: string) => Promise<string | null>) => Promise<void>
+  onRenameDevice: (
+    deviceId: string,
+    displayName: string,
+    requestPassword?: (errorMessage?: string) => Promise<string | null>,
+    targetUserId?: string,
+  ) => Promise<void>
+  onRevokeDevice: (
+    deviceId: string,
+    requestPassword: (errorMessage?: string) => Promise<string | null>,
+    options?: { targetUserId?: string; allowCurrentDevice?: boolean },
+  ) => Promise<void>
+  onRevokeOtherDevices?: (requestPassword: (errorMessage?: string) => Promise<string | null>) => Promise<string[]>
   onAccept: (id: string) => void
   onReject: (id: string) => void
   onStartSas: (id: string) => void
@@ -71,20 +116,130 @@ function deviceTrustDetail(device: DeviceView) {
 
 export function DeviceVerificationDialog(props: Props) {
   const {
-    open, snapshot, securitySetupStatus, ownUserId, peerUserId, peerRoomId, connected, busy,
-    onClose, onRefresh, onOpenSecuritySetup, onRequestOwn, onRequestDevice, onRequestPeer,
-    onRenameDevice, onRevokeDevice,
+    open, snapshot, securitySetupStatus, sessionSummary, ownUserId, peerUserId, peerRoomId, connected, busy,
+    onClose, onRefresh, onOpenSecuritySetup, onOpenRecovery, onRequestOwn, onRequestDevice, onRequestPeer,
+    onRenameDevice, onRevokeDevice, onRevokeOtherDevices,
     onAccept, onReject, onStartSas, onConfirmSas, onMismatchSas, onCancel, onDismiss,
   } = props
   const [editingDeviceId, setEditingDeviceId] = useState<string | null>(null)
   const [deviceNameInput, setDeviceNameInput] = useState('')
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null)
+  const [confirmSelfRevokeAck, setConfirmSelfRevokeAck] = useState(false)
+  const [confirmRevokeOthers, setConfirmRevokeOthers] = useState(false)
   const [deviceActionError, setDeviceActionError] = useState('')
+  const [deviceActionNotice, setDeviceActionNotice] = useState('')
   const [activePrompt, setActivePrompt] = useState<DialogPrompt | null>(null)
   const [promptInput, setPromptInput] = useState('')
+  const [remoteAliases, setRemoteAliases] = useState<Record<string, string>>({})
+  const [hiddenDevices, setHiddenDevices] = useState<HiddenRemoteDeviceRecord[]>([])
+  const [showHiddenDevicesManager, setShowHiddenDevicesManager] = useState(false)
+  const [openMenu, setOpenMenu] = useState<OpenDeviceMenu | null>(null)
+  const [editingRemoteKey, setEditingRemoteKey] = useState<string | null>(null)
+  const [remoteAliasInput, setRemoteAliasInput] = useState('')
+  const [confirmHideDevice, setConfirmHideDevice] = useState<DeviceView | null>(null)
+  const [localActionBusy, setLocalActionBusy] = useState(false)
   const pendingPrompt = useRef<PendingDialogPrompt | null>(null)
+  const menuRef = useRef<HTMLDivElement | null>(null)
+  const menuTriggerRefs = useRef(new Map<string, HTMLButtonElement>())
+  const actionLockRef = useRef(false)
+
+  useEffect(() => {
+    if (!open || !ownUserId || !peerUserId || ownUserId === peerUserId) {
+      setRemoteAliases({})
+      setHiddenDevices([])
+      return
+    }
+    setRemoteAliases(getAliasesForContact(ownUserId, peerUserId))
+    setHiddenDevices(getHiddenDevicesForContact(ownUserId, peerUserId))
+  }, [open, ownUserId, peerUserId])
+
+  useEffect(() => {
+    if (!open) {
+      setOpenMenu(null)
+      setEditingRemoteKey(null)
+      setConfirmHideDevice(null)
+      setShowHiddenDevicesManager(false)
+      setConfirmSelfRevokeAck(false)
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (!openMenu) return
+    const firstItem = menuRef.current?.querySelector<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)')
+    firstItem?.focus({ preventScroll: true })
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        const trigger = menuTriggerRefs.current.get(openMenu.cardKey)
+        setOpenMenu(null)
+        trigger?.focus({ preventScroll: true })
+      } else if (event.key === 'Tab') {
+        setOpenMenu(null)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [openMenu])
 
   if (!open) return null
+
+  function refreshContactPreferences() {
+    if (!ownUserId || !peerUserId || ownUserId === peerUserId) return
+    setRemoteAliases(getAliasesForContact(ownUserId, peerUserId))
+    setHiddenDevices(getHiddenDevicesForContact(ownUserId, peerUserId))
+  }
+
+  function closeDeviceMenu(restoreFocus = false) {
+    const triggerKey = openMenu?.cardKey
+    setOpenMenu(null)
+    if (restoreFocus && triggerKey) {
+      menuTriggerRefs.current.get(triggerKey)?.focus({ preventScroll: true })
+    }
+  }
+
+  function toggleDeviceMenu(cardKey: string, device: DeviceView, hasCustomAlias: boolean, buttonEl: HTMLButtonElement) {
+    if (openMenu?.cardKey === cardKey) {
+      closeDeviceMenu(false)
+      return
+    }
+    const rect = buttonEl.getBoundingClientRect()
+    const menuWidth = 216
+    const menuHeight = hasCustomAlias ? 132 : 94
+    const left = Math.max(12, Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 12))
+    const fitsBelow = rect.bottom + 6 + menuHeight <= window.innerHeight - 12
+    const top = fitsBelow
+      ? rect.bottom + 6
+      : Math.max(12, rect.top - menuHeight - 6)
+    setOpenMenu({
+      cardKey,
+      device,
+      isOwn: isOwnMatrixDevice(device, ownUserId),
+      hasCustomAlias,
+      left,
+      top,
+      triggerId: `device-menu-trigger-${cardKey}`,
+    })
+  }
+
+  function handleMenuKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+    const items = [...(menuRef.current?.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)') ?? [])]
+    if (!items.length) return
+    const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement)
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      items[(currentIdx + 1) % items.length]?.focus({ preventScroll: true })
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      items[(currentIdx - 1 + items.length) % items.length]?.focus({ preventScroll: true })
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      items[0]?.focus({ preventScroll: true })
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      items[items.length - 1]?.focus({ preventScroll: true })
+    }
+  }
 
   function askPrompt(prompt: DialogPrompt): Promise<string | null> {
     return new Promise((resolve) => {
@@ -102,25 +257,155 @@ export function DeviceVerificationDialog(props: Props) {
     pending?.resolve(value)
   }
 
-  async function submitRename(event: React.FormEvent, deviceId: string) {
+  async function submitRename(event: React.FormEvent, device: DeviceView) {
     event.preventDefault()
+    if (actionLockRef.current) return
+    actionLockRef.current = true
+    setLocalActionBusy(true)
     setDeviceActionError('')
+    setDeviceActionNotice('')
     try {
-      await onRenameDevice(deviceId, deviceNameInput)
+      if (!isOwnMatrixDevice(device, ownUserId)) {
+        throw new Error('Use a local alias for another user’s Matrix device.')
+      }
+      await onRenameDevice(
+        device.deviceId,
+        deviceNameInput,
+        (errorMessage) => askPrompt({
+          type: 'password',
+          targetKind: 'rename',
+          targetLabel: device.deviceId,
+          ...(errorMessage ? { errorMessage } : {}),
+        }),
+        device.userId,
+      )
       setEditingDeviceId(null)
       setDeviceNameInput('')
+      setDeviceActionNotice(`Updated server device name for ${device.deviceId}.`)
     } catch (error) {
       setDeviceActionError(error instanceof Error ? error.message : 'Could not rename this device.')
+    } finally {
+      actionLockRef.current = false
+      setLocalActionBusy(false)
     }
   }
 
-  async function confirmRevoke(deviceId: string) {
+  async function confirmRevoke(device: DeviceView) {
+    if (actionLockRef.current) return
+    if (device.isCurrent && !confirmSelfRevokeAck) {
+      setDeviceActionError('Confirm explicitly that you understand revoking this active device signs you out immediately.')
+      return
+    }
+    actionLockRef.current = true
+    setLocalActionBusy(true)
     setDeviceActionError('')
+    setDeviceActionNotice('')
     try {
-      await onRevokeDevice(deviceId, (errorMessage) => askPrompt({ type: 'password', deviceId, ...(errorMessage ? { errorMessage } : {}) }))
+      await onRevokeDevice(
+        device.deviceId,
+        (errorMessage) => askPrompt({
+          type: 'password',
+          targetKind: 'single',
+          targetLabel: device.deviceId,
+          ...(errorMessage ? { errorMessage } : {}),
+        }),
+        { targetUserId: device.userId, allowCurrentDevice: device.isCurrent ? confirmSelfRevokeAck : true },
+      )
       setConfirmRevokeId(null)
+      setConfirmSelfRevokeAck(false)
     } catch (error) {
       setDeviceActionError(error instanceof Error ? error.message : 'Could not revoke this device.')
+    } finally {
+      actionLockRef.current = false
+      setLocalActionBusy(false)
+    }
+  }
+
+  function submitRemoteAlias(event: React.FormEvent, device: DeviceView) {
+    event.preventDefault()
+    if (actionLockRef.current) return
+    setDeviceActionError('')
+    setDeviceActionNotice('')
+    if (isOwnMatrixDevice(device, ownUserId)) {
+      setDeviceActionError('Own devices must use authenticated server renaming.')
+      return
+    }
+    try {
+      const savedAlias = setRemoteDeviceAlias(ownUserId, device.userId, device.deviceId, remoteAliasInput)
+      refreshContactPreferences()
+      setEditingRemoteKey(null)
+      setRemoteAliasInput('')
+      setDeviceActionNotice(`Saved local alias "${savedAlias}" for ${device.deviceId}. Original Matrix name and verification status were not altered.`)
+    } catch (error) {
+      setDeviceActionError(error instanceof Error ? error.message : 'Could not save the local device alias.')
+    }
+  }
+
+  function handleRestoreOriginalRemoteName(device: DeviceView) {
+    if (actionLockRef.current) return
+    setDeviceActionError('')
+    setDeviceActionNotice('')
+    restoreRemoteDeviceOriginalName(ownUserId, device.userId, device.deviceId)
+    refreshContactPreferences()
+    setEditingRemoteKey(null)
+    setRemoteAliasInput('')
+    setDeviceActionNotice(`Restored original Matrix device name for ${device.deviceId}.`)
+  }
+
+  function confirmRemoveRemoteDevice(device: DeviceView) {
+    if (actionLockRef.current) return
+    setDeviceActionError('')
+    setDeviceActionNotice('')
+    try {
+      if (isOwnMatrixDevice(device, ownUserId)) {
+        throw new Error('Own devices must be revoked via Matrix authentication rather than hidden locally.')
+      }
+      hideRemoteDevice(ownUserId, device.userId, device.deviceId, { originalName: device.displayName })
+      refreshContactPreferences()
+      setConfirmHideDevice(null)
+      setEditingRemoteKey(null)
+      setDeviceActionNotice(`Hid ${device.deviceId} from your Conversation Contact list. It remains active on Matrix and its verification status was not changed.`)
+    } catch (error) {
+      setDeviceActionError(error instanceof Error ? error.message : 'Could not remove this device from your view.')
+    }
+  }
+
+  function handleUnhideRemoteDevice(deviceId: string) {
+    if (!peerUserId) return
+    setDeviceActionError('')
+    unhideRemoteDevice(ownUserId, peerUserId, deviceId)
+    refreshContactPreferences()
+    setDeviceActionNotice(`Restored ${deviceId} to the Conversation Contact list.`)
+  }
+
+  function handleUnhideAllRemoteDevices() {
+    if (!peerUserId) return
+    setDeviceActionError('')
+    unhideAllRemoteDevices(ownUserId, peerUserId)
+    refreshContactPreferences()
+    setShowHiddenDevicesManager(false)
+    setDeviceActionNotice('Restored all hidden devices for this contact.')
+  }
+
+  async function confirmRevokeAllOthers() {
+    if (!onRevokeOtherDevices) return
+    setDeviceActionError('')
+    setDeviceActionNotice('')
+    try {
+      const revokedIds = await onRevokeOtherDevices((errorMessage) => askPrompt({
+        type: 'password',
+        targetKind: 'others',
+        targetLabel: `${otherOwnDevices.length} other Matrix device(s)`,
+        ...(errorMessage ? { errorMessage } : {}),
+      }))
+      setConfirmRevokeOthers(false)
+      setDeviceActionNotice(
+        revokedIds.length > 0
+          ? `Signed out ${revokedIds.length} other device(s). This session stayed active.`
+          : 'No other devices remained to sign out.',
+      )
+    } catch (error) {
+      setDeviceActionError(error instanceof Error ? error.message : 'Could not sign out other devices.')
     }
   }
 
@@ -133,11 +418,16 @@ export function DeviceVerificationDialog(props: Props) {
     }
   }
 
+  const isDialogBusy = busy || localActionBusy
   const secure = snapshot.secureTransport
-  const actionsEnabled = secure && connected && !busy && !activePrompt
+  const actionsEnabled = secure && connected && !isDialogBusy && !activePrompt
   const own = snapshot.users.find((user) => user.userId === ownUserId)
   const peer = peerUserId ? snapshot.users.find((user) => user.userId === peerUserId) : undefined
   const otherOwnDevices = own?.devices.filter((device) => !device.isCurrent) ?? []
+  const hiddenDeviceIdSet = new Set(hiddenDevices.map((record) => record.deviceId))
+  const visiblePeerDevices = peer?.devices.filter((device) => (
+    isOwnMatrixDevice(device, ownUserId) || !hiddenDeviceIdSet.has(device.deviceId)
+  )) ?? []
   const identityExists = Boolean(securitySetupStatus?.identityExists ?? snapshot.identityExists)
   const crossSigningAndRecoveryReady = Boolean(
     (securitySetupStatus?.crossSigningReady ?? snapshot.crossSigningReady)
@@ -148,9 +438,51 @@ export function DeviceVerificationDialog(props: Props) {
   return <div className="modal-scrim verification-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy && !activePrompt) onClose() }}>
     <section className="account-modal verification-modal" role="dialog" aria-modal="true" aria-labelledby="verification-title">
       <div className="modal-heading">
-        <div><span>DEVICE IDENTITY</span><h2 id="verification-title">Verification & devices</h2></div>
+        <div><span>SESSIONS, DEVICES & IDENTITY</span><h2 id="verification-title">Sessions & devices</h2></div>
         <button className="icon-btn" type="button" aria-label="Close device verification" disabled={busy || Boolean(activePrompt)} onClick={onClose}><X size={17}/></button>
       </div>
+
+      {sessionSummary && (
+        <div className="security-setup-status session-summary-card" aria-label="Current device session">
+          <div>
+            <span>Current session persistence</span>
+            <strong className={sessionSummary.rememberMe ? 'is-ready' : ''}>
+              {sessionSummary.rememberMe ? 'Remembered on this device' : 'Session-only (this browser visit)'}
+            </strong>
+          </div>
+          {sessionSummary.deviceId && (
+            <div>
+              <span>Current Matrix device</span>
+              <strong><code>{sessionSummary.deviceId}</code>{sessionSummary.platform ? ` · ${sessionSummary.platform}` : ''}</strong>
+            </div>
+          )}
+          {sessionSummary.sessionExpiresAt && (
+            <div>
+              <span>{sessionSummary.rememberMe ? 'Remembered session expires' : 'Session window ends'}</span>
+              <strong>{new Date(sessionSummary.sessionExpiresAt).toLocaleString()}</strong>
+            </div>
+          )}
+          {sessionSummary.lastActiveAt && (
+            <div>
+              <span>Last active on this device</span>
+              <strong>{new Date(sessionSummary.lastActiveAt).toLocaleString()}</strong>
+            </div>
+          )}
+          {sessionSummary.backupStateLabel && (
+            <div>
+              <span>Key backup status</span>
+              <strong>{sessionSummary.backupStateLabel}</strong>
+            </div>
+          )}
+          {onOpenRecovery && (
+            <div className="session-summary-actions">
+              <button type="button" className="chat-header-action" onClick={() => { onClose(); onOpenRecovery() }}>
+                <KeyRound size={13}/> Encryption & chat recovery
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="verification-safety" role="note">
         <ShieldAlert size={17}/>
@@ -160,13 +492,20 @@ export function DeviceVerificationDialog(props: Props) {
       {!secure && <div className="auth-error" role="alert">Device verification requires a secure browser context such as HTTPS or localhost. Insecure LAN test mode cannot be used to verify identity.</div>}
       {secure && !connected && <div className="auth-error" role="status">Verification actions are paused while the Matrix connection is offline.</div>}
       {deviceActionError && <div className="auth-error" role="alert">{deviceActionError}</div>}
+      {deviceActionNotice && <div className="key-recovery-status" role="status">{deviceActionNotice}</div>}
 
       {activePrompt?.type === 'password' && <form className="setup-prompt verification-inline-prompt" onSubmit={(event) => { event.preventDefault(); settlePrompt(promptInput || null) }}>
-        <h3><LockKeyhole size={15}/> Confirm device revocation</h3>
+        <h3><LockKeyhole size={15}/> {activePrompt.targetKind === 'others' ? 'Sign out all other devices' : activePrompt.targetKind === 'rename' ? 'Confirm device rename' : 'Confirm device revocation'}</h3>
         {activePrompt.errorMessage && <p className="auth-error" role="alert">{activePrompt.errorMessage}</p>}
         <label>Matrix account password<input type="password" autoComplete="current-password" autoFocus value={promptInput} onChange={(event) => setPromptInput(event.target.value)} placeholder="Password for this Matrix account"/></label>
-        <small>Removing device <code>{activePrompt.deviceId}</code> requires interactive authentication and ends that device’s active Matrix session. SA Chat does not store your password.</small>
-        <div className="verification-flow-actions"><button className="auth-submit danger-submit" type="submit" disabled={!promptInput}>Authenticate & revoke</button><button type="button" className="chat-header-action" onClick={() => settlePrompt(null)}>Cancel</button></div>
+        <small>
+          {activePrompt.targetKind === 'others'
+            ? `Signing out ${activePrompt.targetLabel} requires interactive authentication. Your current device stays active and encrypted.`
+            : activePrompt.targetKind === 'rename'
+              ? <>Renaming device <code>{activePrompt.targetLabel}</code> requires interactive authentication from the homeserver. SA Chat does not store your password.</>
+              : <>Removing device <code>{activePrompt.targetLabel}</code> requires interactive authentication and ends that device’s active Matrix session. SA Chat does not store your password.</>}
+        </small>
+        <div className="verification-flow-actions"><button className={`auth-submit ${activePrompt.targetKind === 'rename' ? '' : 'danger-submit'}`} type="submit" disabled={!promptInput}>{activePrompt.targetKind === 'rename' ? 'Authenticate & rename' : 'Authenticate & revoke'}</button><button type="button" className="chat-header-action" onClick={() => settlePrompt(null)}>Cancel</button></div>
       </form>}
 
       {activePrompt?.type === 'recovery-key' && <form className="setup-prompt verification-inline-prompt" onSubmit={(event) => { event.preventDefault(); settlePrompt(promptInput.trim() || null) }}>
@@ -180,39 +519,331 @@ export function DeviceVerificationDialog(props: Props) {
       <div className="verification-device-section">
         <div className="verification-section-heading"><div><h3>Your devices</h3><small>{own?.trust?.needsUserApproval ? 'Your signing identity changed and needs review.' : own?.trust?.crossSigningVerified ? 'Your cross-signing identity is verified.' : 'Devices on this account and their trust state.'}</small></div><button type="button" className="chat-header-action" onClick={onRefresh} disabled={busy || !connected}>Refresh</button></div>
         {!own?.devices.length && <p className="verification-muted">Device information is loading or unavailable.</p>}
-        {!!own?.devices.length && <div className="verification-device-list">{own.devices.map((device) => <div className="verification-device-item" key={`${device.userId}:${device.deviceId}`}>
+        {!!own?.devices.length && <div className="verification-device-list">{own.devices.map((device) => {
+          const ownCardKey = `own:${device.userId}:${device.deviceId}`
+          return <div className="verification-device-item" key={`${device.userId}:${device.deviceId}`}>
           <DeviceRow device={device} showMetadata action={<div className="verification-device-actions">
             {!device.isCurrent && snapshot.crossSigningReady && <button type="button" className="chat-header-action" disabled={!actionsEnabled} onClick={() => onRequestDevice(device.userId, device.deviceId)}>Verify device</button>}
-            <button type="button" className="chat-header-action" aria-label={`Rename ${device.displayName || device.deviceId}`} disabled={busy || !connected || Boolean(activePrompt)} onClick={() => { setDeviceActionError(''); setConfirmRevokeId(null); setEditingDeviceId(device.deviceId); setDeviceNameInput(device.displayName ?? '') }}><Pencil size={13}/> Rename</button>
-            <button type="button" className="chat-header-action verification-revoke-btn" aria-label={`Revoke ${device.displayName || device.deviceId}`} disabled={busy || !connected || Boolean(activePrompt)} onClick={() => { setDeviceActionError(''); setEditingDeviceId(null); setConfirmRevokeId(device.deviceId) }}><Trash2 size={13}/> Revoke</button>
+            <button type="button" className="chat-header-action" aria-label={`Rename ${device.displayName || device.deviceId}`} disabled={isDialogBusy || !connected || Boolean(activePrompt)} onClick={() => { setDeviceActionError(''); setConfirmRevokeId(null); setConfirmSelfRevokeAck(false); setEditingDeviceId(ownCardKey); setDeviceNameInput(device.displayName ?? '') }}><Pencil size={13}/> Rename</button>
+            <button type="button" className="chat-header-action verification-revoke-btn" aria-label={`Revoke ${device.displayName || device.deviceId}`} disabled={isDialogBusy || !connected || Boolean(activePrompt)} onClick={() => { setDeviceActionError(''); setEditingDeviceId(null); setConfirmSelfRevokeAck(false); setConfirmRevokeId(ownCardKey) }}><Trash2 size={13}/> Revoke</button>
           </div>}/>
-          {editingDeviceId === device.deviceId && <form className="verification-device-rename" onSubmit={(event) => void submitRename(event, device.deviceId)}>
+          {editingDeviceId === ownCardKey && <form className="verification-device-rename" onSubmit={(event) => void submitRename(event, device)}>
             <input autoFocus value={deviceNameInput} maxLength={128} onChange={(event) => setDeviceNameInput(event.target.value)} placeholder="Device display name" aria-label="New device name"/>
-            <button type="submit" className="auth-submit" disabled={busy || !deviceNameInput.trim()}>Save</button>
-            <button type="button" className="chat-header-action" disabled={busy} onClick={() => { setEditingDeviceId(null); setDeviceNameInput('') }}>Cancel</button>
+            <button type="submit" className="auth-submit" disabled={isDialogBusy || !deviceNameInput.trim()}>Save</button>
+            <button type="button" className="chat-header-action" disabled={isDialogBusy} onClick={() => { setEditingDeviceId(null); setDeviceNameInput('') }}>Cancel</button>
           </form>}
-          {confirmRevokeId === device.deviceId && <div className="verification-device-revoke-confirm" role="alert">
-            <span>{device.isCurrent ? 'Revoke this active browser session? You will be signed out immediately and local keys will be erased.' : 'Revoke this device? Its access and refresh tokens will be invalidated on the homeserver immediately.'}</span>
+          {confirmRevokeId === ownCardKey && <div className="verification-device-revoke-confirm" role="alert">
+            <span>{device.isCurrent ? 'Revoke this active browser session? You will be signed out immediately and local encryption keys on this device will be erased.' : 'Revoke this device? Its access and refresh tokens will be invalidated on the homeserver immediately.'}</span>
+            {device.isCurrent && (
+              <label className="verification-self-revoke-ack">
+                <input type="checkbox" checked={confirmSelfRevokeAck} onChange={(event) => setConfirmSelfRevokeAck(event.target.checked)}/>
+                <span>I understand revoking this current active device will sign me out immediately.</span>
+              </label>
+            )}
             <div className="verification-flow-actions">
-              <button type="button" className="auth-submit danger-submit" disabled={busy} onClick={() => void confirmRevoke(device.deviceId)}>Confirm revoke</button>
-              <button type="button" className="chat-header-action" disabled={busy} onClick={() => setConfirmRevokeId(null)}>Cancel</button>
+              <button type="button" className="auth-submit danger-submit" disabled={isDialogBusy || (device.isCurrent && !confirmSelfRevokeAck)} onClick={() => void confirmRevoke(device)}>Confirm revoke</button>
+              <button type="button" className="chat-header-action" disabled={isDialogBusy} onClick={() => { setConfirmRevokeId(null); setConfirmSelfRevokeAck(false) }}>Cancel</button>
             </div>
           </div>}
-        </div>)}</div>}
+        </div>})}</div>}
         {otherOwnDevices.length > 0 && <button type="button" className="chat-header-action verification-own-request" disabled={!actionsEnabled || !identityExists} onClick={onRequestOwn}>{identityExists ? 'Verify with another of my devices' : 'Set up cross-signing first'}</button>}
+        {otherOwnDevices.length > 0 && onRevokeOtherDevices && !confirmRevokeOthers && (
+          <button
+            type="button"
+            className="chat-header-action verification-own-request verification-revoke-btn"
+            disabled={busy || !connected || !secure || Boolean(activePrompt)}
+            onClick={() => { setDeviceActionError(''); setDeviceActionNotice(''); setConfirmRevokeId(null); setConfirmRevokeOthers(true) }}
+          >
+            <LogOut size={14}/> Sign out all other devices ({otherOwnDevices.length})
+          </button>
+        )}
+        {confirmRevokeOthers && (
+          <div className="verification-device-revoke-confirm" role="alert">
+            <span>Sign out all {otherOwnDevices.length} other Matrix device(s)? Your current device remains signed in, and revoked devices will need to log in and verify or recover again.</span>
+            <div className="verification-flow-actions">
+              <button type="button" className="auth-submit danger-submit" disabled={busy} onClick={() => void confirmRevokeAllOthers()}>Confirm sign out others</button>
+              <button type="button" className="chat-header-action" disabled={busy} onClick={() => setConfirmRevokeOthers(false)}>Cancel</button>
+            </div>
+          </div>
+        )}
         <button type="button" className="chat-header-action verification-own-request" disabled={!connected || busy || Boolean(activePrompt)} onClick={onOpenSecuritySetup}>{crossSigningAndRecoveryReady ? 'Cross-signing & recovery ready' : 'Set up or restore cross-signing'}</button>
         {snapshot.crossSigningReady === false && <p className="verification-muted">This device does not have ready cross-signing keys. Specific-device verification is hidden until your Matrix cross-signing setup is ready.</p>}
       </div>
 
       {peerUserId && <div className="verification-device-section">
-        <div className="verification-section-heading"><div><h3>Conversation contact</h3><small>{peer?.trust?.needsUserApproval ? 'This identity changed and requires a fresh verification.' : peer?.trust?.crossSigningVerified ? 'Current cross-signing identity is verified.' : peer?.trust?.verified ? 'Verified on this device.' : 'Unverified devices are shown below.'}</small></div></div>
+        <div className="verification-section-heading">
+          <div>
+            <h3>Conversation contact</h3>
+            <small>{peer?.trust?.needsUserApproval ? 'This identity changed and requires a fresh verification.' : peer?.trust?.crossSigningVerified ? 'Current cross-signing identity is verified.' : peer?.trust?.verified ? 'Verified on this device.' : 'Unverified devices are shown below.'}</small>
+          </div>
+          {hiddenDevices.length > 0 && (
+            <div className="verification-section-actions">
+              <button
+                type="button"
+                className="chat-header-action"
+                aria-expanded={showHiddenDevicesManager}
+                onClick={() => { setShowHiddenDevicesManager((value) => !value); setDeviceActionError('') }}
+              >
+                <Eye size={13}/> Manage hidden devices ({hiddenDevices.length})
+              </button>
+            </div>
+          )}
+        </div>
         {peer?.error && <p className="verification-muted">{peer.error}</p>}
         {!peer?.devices.length && <p className="verification-muted">Contact device information is loading or unavailable.</p>}
-        {!!peer?.devices.length && <div className="verification-device-list">{peer.devices.map((device) => <DeviceRow key={`${device.userId}:${device.deviceId}`} device={device}/>)}</div>}
+        {!!peer?.devices.length && visiblePeerDevices.length === 0 && (
+          <p className="verification-muted">
+            All {peer.devices.length} device(s) for this contact are currently hidden from your Conversation Contact list.
+          </p>
+        )}
+        {!!visiblePeerDevices.length && (
+          <div className="verification-device-list">
+            {visiblePeerDevices.map((device) => {
+              const cardKey = `peer:${device.userId}:${device.deviceId}`
+              const isOwn = isOwnMatrixDevice(device, ownUserId)
+              const resolved = isOwn
+                ? { primaryName: device.displayName || (device.isCurrent ? 'This device' : 'Matrix device'), originalName: undefined, hasCustomAlias: false }
+                : resolveContactDeviceDisplay(device, remoteAliases[device.deviceId])
+              const subtitle = resolved.hasCustomAlias
+                ? `${device.deviceId} · Original name: ${resolved.originalName}`
+                : `${device.deviceId}${device.isCurrent ? ' · This device' : ''}`
+              const menuOpen = openMenu?.cardKey === cardKey
+
+              return (
+                <div className="verification-device-item" key={cardKey}>
+                  <DeviceRow
+                    device={device}
+                    displayTitle={resolved.primaryName}
+                    subtitle={subtitle}
+                    trailingExtra={
+                      <button
+                        ref={(el) => {
+                          if (el) menuTriggerRefs.current.set(cardKey, el)
+                          else menuTriggerRefs.current.delete(cardKey)
+                        }}
+                        id={`device-menu-trigger-${cardKey}`}
+                        type="button"
+                        className="device-more-btn"
+                        aria-label={`Device actions for ${resolved.primaryName}`}
+                        aria-haspopup="menu"
+                        aria-expanded={menuOpen}
+                        disabled={isDialogBusy || Boolean(activePrompt)}
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          toggleDeviceMenu(cardKey, device, resolved.hasCustomAlias, event.currentTarget)
+                        }}
+                      >
+                        <MoreVertical size={15}/>
+                      </button>
+                    }
+                  />
+
+                  {!isOwn && editingRemoteKey === cardKey && (
+                    <form className="setup-prompt verification-device-rename" onSubmit={(event) => submitRemoteAlias(event, device)}>
+                      <input
+                        autoFocus
+                        value={remoteAliasInput}
+                        maxLength={128}
+                        onChange={(event) => setRemoteAliasInput(event.target.value)}
+                        placeholder="Custom local alias"
+                        aria-label={`Local alias for ${device.deviceId}`}
+                      />
+                      <button type="submit" className="auth-submit" disabled={isDialogBusy || !remoteAliasInput.trim()}>Save alias</button>
+                      {resolved.hasCustomAlias && (
+                        <button type="button" className="chat-header-action" disabled={isDialogBusy} onClick={() => handleRestoreOriginalRemoteName(device)}>
+                          <RotateCcw size={13}/> Restore original name
+                        </button>
+                      )}
+                      <button type="button" className="chat-header-action" disabled={isDialogBusy} onClick={() => { setEditingRemoteKey(null); setRemoteAliasInput('') }}>Cancel</button>
+                      <p className="verification-device-note">
+                        Local alias saved only on this browser for your account ({ownUserId}). Original Matrix device: <code>{device.displayName || 'Matrix device'}</code> ({device.deviceId}).
+                      </p>
+                    </form>
+                  )}
+
+                  {!isOwn && confirmHideDevice?.userId === device.userId && confirmHideDevice?.deviceId === device.deviceId && (
+                    <div className="verification-device-revoke-confirm" role="alert">
+                      <span>
+                        Remove <strong>{resolved.primaryName}</strong> (<code>{device.deviceId}</code>) from this list? This only hides it from your Conversation Contact view on this browser; it does not revoke the device on Matrix, change its cross-signing verification status, or affect encrypted messaging.
+                      </span>
+                      <div className="verification-flow-actions">
+                        <button type="button" className="auth-submit danger-submit" disabled={isDialogBusy} onClick={() => confirmRemoveRemoteDevice(device)}>Remove from this list</button>
+                        <button type="button" className="chat-header-action" disabled={isDialogBusy} onClick={() => setConfirmHideDevice(null)}>Cancel</button>
+                      </div>
+                    </div>
+                  )}
+
+                  {isOwn && editingDeviceId === cardKey && (
+                    <form className="verification-device-rename" onSubmit={(event) => void submitRename(event, device)}>
+                      <input autoFocus value={deviceNameInput} maxLength={128} onChange={(event) => setDeviceNameInput(event.target.value)} placeholder="Device display name" aria-label="New device name"/>
+                      <button type="submit" className="auth-submit" disabled={isDialogBusy || !deviceNameInput.trim()}>Save</button>
+                      <button type="button" className="chat-header-action" disabled={isDialogBusy} onClick={() => { setEditingDeviceId(null); setDeviceNameInput('') }}>Cancel</button>
+                    </form>
+                  )}
+
+                  {isOwn && confirmRevokeId === cardKey && (
+                    <div className="verification-device-revoke-confirm" role="alert">
+                      <span>{device.isCurrent ? 'Revoke this active browser session? You will be signed out immediately and local encryption keys will be erased.' : 'Revoke this device? Its access and refresh tokens will be invalidated on the homeserver immediately.'}</span>
+                      {device.isCurrent && (
+                        <label className="verification-self-revoke-ack">
+                          <input type="checkbox" checked={confirmSelfRevokeAck} onChange={(event) => setConfirmSelfRevokeAck(event.target.checked)}/>
+                          <span>I understand revoking this current active device will sign me out immediately.</span>
+                        </label>
+                      )}
+                      <div className="verification-flow-actions">
+                        <button type="button" className="auth-submit danger-submit" disabled={isDialogBusy || (device.isCurrent && !confirmSelfRevokeAck)} onClick={() => void confirmRevoke(device)}>Confirm revoke</button>
+                        <button type="button" className="chat-header-action" disabled={isDialogBusy} onClick={() => { setConfirmRevokeId(null); setConfirmSelfRevokeAck(false) }}>Cancel</button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
+
+        {showHiddenDevicesManager && hiddenDevices.length > 0 && (
+          <div className="contact-hidden-panel" aria-label="Hidden contact devices">
+            <div className="contact-hidden-header">
+              <strong>Hidden devices ({hiddenDevices.length})</strong>
+              <div className="contact-hidden-actions">
+                <button type="button" className="chat-header-action" onClick={handleUnhideAllRemoteDevices}>Restore all</button>
+                <button type="button" className="chat-header-action" onClick={() => setShowHiddenDevicesManager(false)}>Close</button>
+              </div>
+            </div>
+            <p className="verification-device-note">
+              Hidden devices were removed only from your Conversation Contact list. Their Matrix sessions and cross-signing trust statuses remain unchanged.
+            </p>
+            {hiddenDevices.map((record) => {
+              const liveDevice = peer?.devices.find((item) => item.deviceId === record.deviceId)
+              const resolved = resolveContactDeviceDisplay(
+                { displayName: liveDevice?.displayName ?? record.originalName },
+                remoteAliases[record.deviceId],
+              )
+              const trustText = liveDevice ? deviceTrustLabel(liveDevice) : 'Not currently listed by server'
+              return (
+                <div className="contact-hidden-item" key={record.deviceId}>
+                  <span className="contact-hidden-copy">
+                    <strong>{resolved.primaryName}</strong>
+                    <small>
+                      {record.deviceId}
+                      {resolved.hasCustomAlias ? ` · Original name: ${resolved.originalName}` : ''}
+                      {` · ${trustText}`}
+                    </small>
+                  </span>
+                  <button type="button" className="chat-header-action" onClick={() => handleUnhideRemoteDevice(record.deviceId)}>
+                    <RotateCcw size={13}/> Restore
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+        )}
+
         {peerRoomId && <button type="button" className="chat-header-action verification-own-request" disabled={!actionsEnabled || !canVerifyPeer || Boolean(peer?.trust?.crossSigningVerified && !peer.trust.needsUserApproval)} onClick={() => peerUserId && onRequestPeer(peerUserId, peerRoomId)}>
           {peer?.trust?.needsUserApproval ? 'Re-verify changed identity' : peer?.trust?.crossSigningVerified ? 'Identity verified' : 'Verify this person in this encrypted chat'}
         </button>}
       </div>}
+
+      {openMenu && createPortal(
+        <div className="device-more-backdrop" onMouseDown={() => closeDeviceMenu(false)}>
+          <div
+            ref={menuRef}
+            className="device-more-menu"
+            role="menu"
+            aria-labelledby={openMenu.triggerId}
+            style={{ left: openMenu.left, top: openMenu.top }}
+            onMouseDown={(event) => event.stopPropagation()}
+            onKeyDown={handleMenuKeyDown}
+          >
+            {openMenu.isOwn ? (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="device-more-item"
+                  disabled={!connected || isDialogBusy}
+                  onClick={() => {
+                    const { cardKey, device } = openMenu
+                    closeDeviceMenu(false)
+                    setDeviceActionError('')
+                    setConfirmRevokeId(null)
+                    setConfirmSelfRevokeAck(false)
+                    setEditingDeviceId(cardKey)
+                    setDeviceNameInput(device.displayName ?? '')
+                  }}
+                >
+                  <Pencil size={14}/> Rename
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="device-more-item is-danger"
+                  disabled={!connected || isDialogBusy}
+                  onClick={() => {
+                    const { cardKey } = openMenu
+                    closeDeviceMenu(false)
+                    setDeviceActionError('')
+                    setEditingDeviceId(null)
+                    setConfirmSelfRevokeAck(false)
+                    setConfirmRevokeId(cardKey)
+                  }}
+                >
+                  <Trash2 size={14}/> Revoke device
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="device-more-item"
+                  onClick={() => {
+                    const { cardKey, device } = openMenu
+                    const existingAlias = remoteAliases[device.deviceId] ?? device.displayName ?? ''
+                    closeDeviceMenu(false)
+                    setDeviceActionError('')
+                    setConfirmHideDevice(null)
+                    setEditingRemoteKey(cardKey)
+                    setRemoteAliasInput(existingAlias)
+                  }}
+                >
+                  <Pencil size={14}/> Rename
+                </button>
+                {openMenu.hasCustomAlias && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="device-more-item"
+                    onClick={() => {
+                      const { device } = openMenu
+                      closeDeviceMenu(false)
+                      handleRestoreOriginalRemoteName(device)
+                    }}
+                  >
+                    <RotateCcw size={14}/> Restore original name
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="device-more-item is-danger"
+                  onClick={() => {
+                    const { device } = openMenu
+                    closeDeviceMenu(false)
+                    setDeviceActionError('')
+                    setEditingRemoteKey(null)
+                    setConfirmHideDevice(device)
+                  }}
+                >
+                  <Trash2 size={14}/> Remove from this list
+                </button>
+              </>
+            )}
+          </div>
+        </div>,
+        document.body,
+      )}
 
       <div className="verification-flow-section">
         <div className="verification-section-heading"><div><h3>Verification requests</h3><small>Incoming requests are never accepted automatically.</small></div></div>
@@ -226,7 +857,10 @@ export function DeviceVerificationDialog(props: Props) {
 }
 
 function formatDeviceMetadata(device: DeviceView) {
-  const parts = [`${device.deviceId}${device.isCurrent ? ' · This device' : ''}`]
+  const parts = [`${device.deviceId}${device.isCurrent ? ' · This device' : ''} · Active`]
+  if (device.platform) {
+    parts.push(device.platform)
+  }
   if (typeof device.lastSeenTs === 'number') {
     parts.push(`Last active ${new Date(device.lastSeenTs).toLocaleString()}`)
   }
@@ -236,12 +870,31 @@ function formatDeviceMetadata(device: DeviceView) {
   return parts.join(' · ')
 }
 
-function DeviceRow({ device, showMetadata = false, action }: { device: DeviceView; showMetadata?: boolean; action?: React.ReactNode }) {
+function DeviceRow({
+  device,
+  showMetadata = false,
+  displayTitle,
+  subtitle,
+  action,
+  trailingExtra,
+}: {
+  device: DeviceView
+  showMetadata?: boolean
+  displayTitle?: string
+  subtitle?: string
+  action?: React.ReactNode
+  trailingExtra?: React.ReactNode
+}) {
   const icon = device.trust === 'verified' ? <Shield size={15}/> : device.trust === 'blocked' ? <ShieldAlert size={15}/> : device.trust === 'unknown' ? <CircleHelp size={15}/> : <ShieldAlert size={15}/>
+  const titleText = displayTitle ?? (device.displayName || (device.isCurrent ? 'This device' : 'Matrix device'))
+  const metaText = subtitle ?? (showMetadata ? formatDeviceMetadata(device) : `${device.deviceId}${device.isCurrent ? ' · This device' : ''}`)
   return <div className={`verification-device-row verification-trust-${device.trust}`}>
     <span className="verification-device-icon"><Smartphone size={16}/></span>
-    <span className="verification-device-copy"><strong>{device.displayName || (device.isCurrent ? 'This device' : 'Matrix device')}</strong><small className="verification-device-meta">{showMetadata ? formatDeviceMetadata(device) : `${device.deviceId}${device.isCurrent ? ' · This device' : ''}`}</small></span>
-    <span className="verification-device-status" aria-label={`${deviceTrustLabel(device)}. ${deviceTrustDetail(device)}`}>{icon}<span><strong>{deviceTrustLabel(device)}</strong><small>{deviceTrustDetail(device)}</small></span></span>
+    <span className="verification-device-copy"><strong>{titleText}</strong><small className="verification-device-meta">{metaText}</small></span>
+    <div className="verification-device-trailing">
+      <span className="verification-device-status" aria-label={`${deviceTrustLabel(device)}. ${deviceTrustDetail(device)}`}>{icon}<span><strong>{deviceTrustLabel(device)}</strong><small>{deviceTrustDetail(device)}</small></span></span>
+      {trailingExtra}
+    </div>
     {action}
   </div>
 }

@@ -8,6 +8,20 @@ export type ServerDeviceMetadata = {
   lastSeenTs?: number
 }
 
+/**
+ * Derive a concise platform/client label from available server metadata (`displayName`) and current-device flag
+ * without fabricating unrecorded OS details.
+ */
+export function inferDevicePlatformLabel(displayName?: string, isCurrent?: boolean): string {
+  const raw = (displayName ?? '').trim()
+  if (/iphone|ios/i.test(raw)) return 'iOS Mobile'
+  if (/android/i.test(raw)) return 'Android Mobile'
+  if (/mobile|phone/i.test(raw)) return 'Mobile Browser'
+  if (/sa chat web/i.test(raw)) return isCurrent ? 'Current Web Session' : 'SA Chat Web'
+  if (/desktop|mac|windows|linux/i.test(raw)) return 'Desktop Web'
+  return isCurrent ? 'This Web Browser' : 'Matrix Client'
+}
+
 const MAX_DEVICE_DISPLAY_NAME_LENGTH = 128
 
 /**
@@ -43,17 +57,71 @@ export async function fetchMatrixDevicesMetadata(client: Pick<sdk.MatrixClient, 
 }
 
 /**
- * Explicitly rename one of the authenticated user's Matrix devices.
+ * Assert that a server-mutating device operation targets only a device owned by the authenticated user.
+ */
+export function assertOwnDeviceActionAllowed(
+  targetUserId: string,
+  authenticatedUserId: string,
+  actionLabel = 'manage',
+): void {
+  const viewer = authenticatedUserId.trim()
+  const owner = targetUserId.trim()
+  if (!viewer || !owner || viewer !== owner) {
+    throw new Error(`Cannot ${actionLabel} another user’s Matrix device on the homeserver.`)
+  }
+}
+
+/**
+ * Guard against accidental revocation of the currently active device session unless explicitly allowed.
+ */
+export function guardCurrentDeviceRevocation(
+  targetDeviceId: string,
+  currentDeviceId: string,
+  allowCurrentDevice: boolean,
+): void {
+  if (!allowCurrentDevice && currentDeviceId && targetDeviceId.trim() === currentDeviceId) {
+    throw new Error('The current active device is protected from accidental self-revocation. Use Sign out or confirm current-session revocation explicitly.')
+  }
+}
+
+/**
+ * Explicitly rename one of the authenticated user's Matrix devices, handling Matrix UIA
+ * password challenges if the homeserver requires interactive authentication.
  */
 export async function renameMatrixDevice(
   client: Pick<sdk.MatrixClient, 'setDeviceDetails'>,
   deviceId: string,
   displayName: string,
+  options: {
+    targetUserId?: string
+    authenticatedUserId?: string
+    requestPassword?: PasswordPrompt
+  } = {},
 ): Promise<string> {
+  if (options.targetUserId !== undefined || options.authenticatedUserId !== undefined) {
+    assertOwnDeviceActionAllowed(
+      options.targetUserId ?? '',
+      options.authenticatedUserId ?? '',
+      'rename',
+    )
+  }
   const targetDeviceId = deviceId.trim()
   if (!targetDeviceId) throw new Error('Choose a valid Matrix device to rename.')
   const normalizedName = normalizeDeviceDisplayName(displayName)
-  await client.setDeviceDetails(targetDeviceId, { display_name: normalizedName })
+  const submitRename = async (auth: sdk.AuthDict | null) => {
+    const body = (auth ? { display_name: normalizedName, auth } : { display_name: normalizedName }) as { display_name: string }
+    await client.setDeviceDetails(targetDeviceId, body)
+  }
+  if (options.requestPassword && options.authenticatedUserId) {
+    await executeWithPasswordUia(
+      options.authenticatedUserId,
+      submitRename,
+      options.requestPassword,
+      { cancelledMessage: 'Device rename was cancelled during homeserver authentication.' },
+    )
+  } else {
+    await submitRename(null)
+  }
   return normalizedName
 }
 
@@ -65,9 +133,20 @@ export async function revokeMatrixDevice(
   userId: string,
   deviceId: string,
   requestPassword: PasswordPrompt,
+  options: {
+    targetUserId?: string
+    currentDeviceId?: string
+    allowCurrentDevice?: boolean
+  } = {},
 ): Promise<void> {
+  if (options.targetUserId !== undefined) {
+    assertOwnDeviceActionAllowed(options.targetUserId, userId, 'revoke')
+  }
   const targetDeviceId = deviceId.trim()
   if (!targetDeviceId) throw new Error('Choose a valid Matrix device to revoke.')
+  if (options.allowCurrentDevice === false && options.currentDeviceId) {
+    guardCurrentDeviceRevocation(targetDeviceId, options.currentDeviceId, false)
+  }
   await executeWithPasswordUia(
     userId,
     (auth) => client.deleteDevice(targetDeviceId, auth ?? undefined),
@@ -77,4 +156,33 @@ export async function revokeMatrixDevice(
   if (crypto) {
     await crypto.getUserDeviceInfo([userId], true).catch(() => undefined)
   }
+}
+
+/**
+ * Explicitly revoke all other Matrix devices for the authenticated user using a single Matrix UIA
+ * password prompt, strictly excluding `currentDeviceId` so the active device can never revoke itself.
+ */
+export async function revokeOtherMatrixDevices(
+  client: Pick<sdk.MatrixClient, 'deleteMultipleDevices' | 'getCrypto'>,
+  userId: string,
+  currentDeviceId: string,
+  otherDeviceIds: string[],
+  requestPassword: PasswordPrompt,
+): Promise<string[]> {
+  const targetIds = [...new Set(
+    otherDeviceIds
+      .map((id) => id.trim())
+      .filter((id) => Boolean(id) && id !== currentDeviceId),
+  )]
+  if (!targetIds.length) return []
+  await executeWithPasswordUia(
+    userId,
+    (auth) => client.deleteMultipleDevices(targetIds, auth ?? undefined),
+    requestPassword,
+  )
+  const crypto = client.getCrypto?.()
+  if (crypto) {
+    await crypto.getUserDeviceInfo([userId], true).catch(() => undefined)
+  }
+  return targetIds
 }

@@ -29,8 +29,23 @@ class Settings(BaseSettings):
     access_token_minutes: int = 10
     refresh_token_days: int = 30
     messaging_enabled: bool = False
+    legacy_registration_enabled: bool = False
+    legacy_registration_invite_token: str = ""
+    rate_limit_enabled: bool = True
+    rate_limit_window_seconds: int = 60
+    rate_limit_auth_per_ip: int = 20
+    rate_limit_auth_per_account: int = 10
+    rate_limit_contacts_per_user: int = 15
+    rate_limit_conversations_per_user: int = 20
+    rate_limit_uploads_per_user: int = 20
+    rate_limit_ws_connect_per_ip: int = 30
+    rate_limit_ws_messages_per_user: int = 60
     upload_dir: str = "./var/uploads"
     max_upload_bytes: int = 104857600
+    user_storage_quota_bytes: int = 524_288_000
+    max_json_body_bytes: int = 1_048_576
+    ws_max_frame_bytes: int = 2_200_000
+    max_devices_per_user: int = 20
     cors_origins: str = ""
     model_config = SettingsConfigDict(env_file=PROJECT_ENV_FILE, env_file_encoding="utf-8", extra="ignore")
 
@@ -60,11 +75,19 @@ class Settings(BaseSettings):
             raise ValueError("REFRESH_TOKEN_DAYS must be between 1 and 90")
         if self.max_upload_bytes <= 0:
             raise ValueError("MAX_UPLOAD_BYTES must be positive")
+        if self.user_storage_quota_bytes <= 0:
+            raise ValueError("USER_STORAGE_QUOTA_BYTES must be positive")
+        if self.rate_limit_window_seconds < 1:
+            raise ValueError("RATE_LIMIT_WINDOW_SECONDS must be positive")
+        if self.max_json_body_bytes <= 0 or self.ws_max_frame_bytes <= 0 or self.max_devices_per_user < 1:
+            raise ValueError("Payload and device limits must be positive")
         if not self.upload_dir.strip():
             raise ValueError("UPLOAD_DIR must not be empty")
         if self.environment == "production":
             if len(self.jwt_secret) < 32 or self.jwt_secret.strip().lower() in PLACEHOLDER_JWT_SECRETS:
                 raise ValueError("Set JWT_SECRET to a strong random value (at least 32 characters) before production deployment")
+            if self.legacy_registration_enabled and len(self.legacy_registration_invite_token.strip()) < 16:
+                raise ValueError("LEGACY_REGISTRATION_INVITE_TOKEN (>= 16 chars) is required when legacy registration is enabled in production")
             if "sa_chat_dev" in self.database_url or "replace-this" in self.database_url:
                 raise ValueError("Configure non-default DATABASE_URL credentials before production deployment")
             for origin in self.resolved_cors_origins:

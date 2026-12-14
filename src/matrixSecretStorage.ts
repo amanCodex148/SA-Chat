@@ -1,7 +1,8 @@
 import type { MatrixClient } from 'matrix-js-sdk'
-import type { CryptoCallbacks } from 'matrix-js-sdk/lib/crypto-api/index.js'
-import type { SecretStorageKeyDescription } from 'matrix-js-sdk/lib/secret-storage.js'
+import type { CryptoCallbacks, GeneratedSecretStorageKey } from 'matrix-js-sdk/lib/crypto-api/index.js'
+import { deriveRecoveryKeyFromPassphrase } from 'matrix-js-sdk/lib/crypto-api/key-passphrase.js'
 import { decodeRecoveryKey } from 'matrix-js-sdk/lib/crypto-api/recovery-key.js'
+import { SECRET_STORAGE_ALGORITHM_V1_AES, type PassphraseInfo, type SecretStorageKeyDescription } from 'matrix-js-sdk/lib/secret-storage.js'
 
 type CachedKey = {
   keyId: string
@@ -129,6 +130,235 @@ export async function unlockSecretStorageWithRecoveryPrompt(
 }
 
 const stores = new WeakMap<MatrixClient, MatrixSecretStorageKeyStore>()
+
+export type PassphraseKeyDescriptor = {
+  keyId: string
+  keyInfo: SecretStorageKeyDescription
+  passphrase: PassphraseInfo
+}
+
+export function isValidPassphraseInfo(info: unknown): info is PassphraseInfo {
+  if (!info || typeof info !== 'object') return false
+  const candidate = info as Partial<PassphraseInfo>
+  if (candidate.algorithm !== 'm.pbkdf2') return false
+  if (typeof candidate.salt !== 'string' || !candidate.salt) return false
+  if (typeof candidate.iterations !== 'number' || !Number.isFinite(candidate.iterations) || candidate.iterations <= 0) {
+    return false
+  }
+  if (candidate.bits !== undefined && (typeof candidate.bits !== 'number' || !Number.isFinite(candidate.bits) || candidate.bits <= 0)) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Inspect Secret Storage key metadata on the Matrix account (checking default key plus
+ * keys referenced by encrypted cross-signing or backup secrets) to locate any key
+ * with valid PBKDF2 passphrase derivation parameters.
+ */
+export async function findPassphraseSecretStorageKey(
+  client: MatrixClient,
+  requestedKeys?: Record<string, SecretStorageKeyDescription>,
+): Promise<PassphraseKeyDescriptor | null> {
+  const candidates = new Map<string, SecretStorageKeyDescription>()
+
+  if (requestedKeys) {
+    for (const [keyId, info] of Object.entries(requestedKeys)) {
+      if (info) candidates.set(keyId, info)
+    }
+  }
+
+  const defaultTuple = await client.secretStorage.getKey().catch(() => null)
+  if (defaultTuple) {
+    candidates.set(defaultTuple[0], defaultTuple[1])
+  }
+
+  for (const secretName of ['m.megolm_backup.v1', 'm.cross_signing.master'] as const) {
+    const stored = await client.secretStorage.isStored(secretName).catch(() => null)
+    if (stored) {
+      for (const [keyId, info] of Object.entries(stored)) {
+        if (info && !candidates.has(keyId)) candidates.set(keyId, info)
+      }
+    }
+    if (typeof client.getAccountDataFromServer === 'function') {
+      const rawSecret = await client.getAccountDataFromServer(secretName).catch(() => null) as { encrypted?: Record<string, unknown> } | null
+      if (rawSecret?.encrypted && typeof rawSecret.encrypted === 'object') {
+        for (const keyId of Object.keys(rawSecret.encrypted)) {
+          if (!candidates.has(keyId)) {
+            const keyTuple = await client.secretStorage.getKey(keyId).catch(() => null)
+            if (keyTuple) candidates.set(keyTuple[0], keyTuple[1])
+          }
+        }
+      }
+    }
+  }
+
+  for (const [keyId, keyInfo] of candidates.entries()) {
+    if (keyInfo.algorithm && keyInfo.algorithm !== SECRET_STORAGE_ALGORITHM_V1_AES) continue
+    if (isValidPassphraseInfo(keyInfo.passphrase)) {
+      return { keyId, keyInfo, passphrase: keyInfo.passphrase }
+    }
+  }
+  return null
+}
+
+/**
+ * Unlock Secret Storage using a user-entered encryption recovery passphrase, deriving the
+ * key strictly from server key metadata (`salt`, `iterations`, `bits`) without logging or persisting it.
+ */
+export async function unlockSecretStorageWithPassphrase(
+  client: MatrixClient,
+  keyStore: MatrixSecretStorageKeyStore,
+  passphrase: string,
+  options: { requestedKeys?: Record<string, SecretStorageKeyDescription> } = {},
+): Promise<[string, Uint8Array<ArrayBuffer>]> {
+  const trimmed = passphrase
+  if (!trimmed) {
+    throw new Error('Enter your encryption recovery passphrase.')
+  }
+  const descriptor = await findPassphraseSecretStorageKey(client, options.requestedKeys)
+  if (!descriptor) {
+    throw new Error('This account uses a randomly generated recovery key without a configured passphrase. Recover using your Matrix recovery key or add dual passphrase recovery from an existing unlocked device.')
+  }
+
+  const derived = await deriveRecoveryKeyFromPassphrase(
+    trimmed,
+    descriptor.passphrase.salt,
+    descriptor.passphrase.iterations,
+    descriptor.passphrase.bits,
+  )
+  try {
+    const matches = await client.secretStorage.checkKey(derived, descriptor.keyInfo)
+    if (!matches) {
+      throw new Error('That recovery passphrase does not match this account’s encryption recovery key.')
+    }
+    keyStore.cacheSecretStorageKey(descriptor.keyId, descriptor.keyInfo, derived)
+    return [descriptor.keyId, derived.slice()]
+  } finally {
+    derived.fill(0)
+  }
+}
+
+export type PassphraseMigrationResult = {
+  passphraseKeyId: string
+  preservedDefaultKeyId: string
+  migratedSecrets: string[]
+  encodedPassphraseRecoveryKey?: string
+}
+
+/**
+ * Safely add a passphrase-derived Secret Storage key alongside an existing random recovery key
+ * after unlocking and verifying all existing cross-signing and key-backup secrets first.
+ * Both the original recovery key and the new passphrase remain capable of decrypting the secrets.
+ */
+export async function addPassphraseToExistingSecretStorage(
+  client: MatrixClient,
+  keyStore: MatrixSecretStorageKeyStore,
+  existingRecoveryKey: string,
+  newPassphrase: string,
+): Promise<PassphraseMigrationResult> {
+  if (newPassphrase.trim().length < 12) {
+    throw new Error('Choose an encryption recovery passphrase with at least 12 characters.')
+  }
+  const crypto = client.getCrypto()
+  if (!crypto) throw new Error('Rust Crypto is not initialized for this Matrix session.')
+
+  const defaultTuple = await client.secretStorage.getKey()
+  if (!defaultTuple) {
+    throw new Error('Set up Secret Storage with an initial recovery key before adding a passphrase.')
+  }
+  const [defaultKeyId, defaultKeyInfo] = defaultTuple
+
+  let decodedExisting: Uint8Array<ArrayBuffer>
+  try {
+    decodedExisting = decodeRecoveryKey(existingRecoveryKey.trim())
+  } catch {
+    throw new Error('The current recovery key format is invalid.')
+  }
+
+  const decryptedSecrets = new Map<string, string>()
+  let generated: GeneratedSecretStorageKey | null = null
+  try {
+    const valid = await client.secretStorage.checkKey(decodedExisting, defaultKeyInfo)
+    if (!valid) {
+      throw new Error('The current recovery key is incorrect.')
+    }
+    keyStore.cacheSecretStorageKey(defaultKeyId, defaultKeyInfo, decodedExisting)
+
+    const secretNames = [
+      'm.cross_signing.master',
+      'm.cross_signing.self_signing',
+      'm.cross_signing.user_signing',
+      'm.megolm_backup.v1',
+    ] as const
+    for (const secretName of secretNames) {
+      const value = await client.secretStorage.get(secretName)
+      if (typeof value === 'string' && value.length > 0) {
+        decryptedSecrets.set(secretName, value)
+      }
+    }
+
+    if (!decryptedSecrets.has('m.cross_signing.master') || !decryptedSecrets.has('m.cross_signing.self_signing') || !decryptedSecrets.has('m.cross_signing.user_signing')) {
+      throw new Error('Could not unlock all existing cross-signing secrets with that recovery key. No changes were made.')
+    }
+
+    const existingBackup = await crypto.getKeyBackupInfo()
+    if (existingBackup && !decryptedSecrets.has('m.megolm_backup.v1')) {
+      throw new Error('A server key backup exists, but its decryption key was not stored in Secret Storage. Restore or upload backup keys before migrating.')
+    }
+    if (existingBackup) {
+      await crypto.loadSessionBackupPrivateKeyFromSecretStorage()
+    }
+
+    const created = await crypto.createRecoveryKeyFromPassphrase(newPassphrase)
+    generated = created
+    if (!created.keyInfo?.passphrase) {
+      throw new Error('Matrix SDK did not return PBKDF2 derivation metadata for the passphrase.')
+    }
+
+    const added = await client.secretStorage.addKey(SECRET_STORAGE_ALGORITHM_V1_AES, {
+      passphrase: created.keyInfo.passphrase,
+      name: 'SA Chat recovery passphrase',
+      key: created.privateKey,
+    })
+    const verifiedNewKey = await client.secretStorage.checkKey(created.privateKey, added.keyInfo)
+    if (!verifiedNewKey) {
+      throw new Error('Newly added passphrase key failed self-verification; existing secrets were left untouched.')
+    }
+
+    const dualKeyIds = [defaultKeyId, added.keyId]
+    const migratedSecrets: string[] = []
+    const newPrivateKey = created.privateKey
+    await keyStore.withRecoveryKeyPrompt(
+      async (requestedKeys) => {
+        if (Object.hasOwn(requestedKeys, added.keyId)) {
+          return [added.keyId, newPrivateKey.slice()]
+        }
+        if (Object.hasOwn(requestedKeys, defaultKeyId)) {
+          return [defaultKeyId, decodedExisting.slice()]
+        }
+        return null
+      },
+      async () => {
+        for (const [secretName, plaintextSecret] of decryptedSecrets.entries()) {
+          await client.secretStorage.store(secretName, plaintextSecret, dualKeyIds)
+          migratedSecrets.push(secretName)
+        }
+      },
+    )
+
+    return {
+      passphraseKeyId: added.keyId,
+      preservedDefaultKeyId: defaultKeyId,
+      migratedSecrets,
+      ...(created.encodedPrivateKey ? { encodedPassphraseRecoveryKey: created.encodedPrivateKey } : {}),
+    }
+  } finally {
+    decodedExisting.fill(0)
+    decryptedSecrets.clear()
+    generated?.privateKey.fill(0)
+  }
+}
 
 export function attachSecretStorageKeyStore(client: MatrixClient, store: MatrixSecretStorageKeyStore) {
   stores.set(client, store)

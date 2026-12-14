@@ -10,7 +10,7 @@ import {
   type VerificationRequest,
   type Verifier,
 } from 'matrix-js-sdk/lib/crypto-api/verification.js'
-import { fetchMatrixDevicesMetadata, renameMatrixDevice, revokeMatrixDevice } from './matrixDevices.ts'
+import { fetchMatrixDevicesMetadata, inferDevicePlatformLabel, renameMatrixDevice, revokeMatrixDevice, revokeOtherMatrixDevices } from './matrixDevices.ts'
 import { getSecretStorageKeyStore, unlockSecretStorageWithRecoveryPrompt, type RecoveryKeyAttemptPrompt } from './matrixSecretStorage.ts'
 import type { PasswordPrompt } from './matrixUia.ts'
 
@@ -43,6 +43,7 @@ export type DeviceView = {
   userId: string
   deviceId: string
   displayName?: string
+  platform?: string
   lastSeenIp?: string
   lastSeenTs?: number
   isCurrent: boolean
@@ -158,6 +159,7 @@ export class MatrixVerificationService {
   private flowCounter = 0
   private refreshGeneration = 0
   private clock?: ReturnType<typeof setInterval>
+  private readonly inFlightDeviceActions = new Set<string>()
 
   constructor(
     client: MatrixClient,
@@ -270,9 +272,10 @@ export class MatrixVerificationService {
           const displayName = device.displayName ?? meta?.displayName
           const lastSeenIp = meta?.lastSeenIp
           const lastSeenTs = meta?.lastSeenTs
+          const isCurrent = userId === this.ownUserId && device.deviceId === this.ownDeviceId
+          const platform = userId === this.ownUserId ? inferDevicePlatformLabel(displayName, isCurrent) : undefined
           try {
             const status = await this.crypto.getDeviceVerificationStatus(userId, device.deviceId)
-            const isCurrent = userId === this.ownUserId && device.deviceId === this.ownDeviceId
             const blocked = Boolean(status?.blocked)
             // Rust Crypto always sets localVerified=true for the current device itself,
             // so require crossSigningVerified before marking the current device verified.
@@ -281,6 +284,7 @@ export class MatrixVerificationService {
               userId,
               deviceId: device.deviceId,
               ...(displayName ? { displayName } : {}),
+              ...(platform ? { platform } : {}),
               ...(lastSeenIp ? { lastSeenIp } : {}),
               ...(typeof lastSeenTs === 'number' ? { lastSeenTs } : {}),
               isCurrent,
@@ -294,9 +298,10 @@ export class MatrixVerificationService {
               userId,
               deviceId: device.deviceId,
               ...(displayName ? { displayName } : {}),
+              ...(platform ? { platform } : {}),
               ...(lastSeenIp ? { lastSeenIp } : {}),
               ...(typeof lastSeenTs === 'number' ? { lastSeenTs } : {}),
-              isCurrent: userId === this.ownUserId && device.deviceId === this.ownDeviceId,
+              isCurrent,
               trust: 'unknown',
               locallyVerified: false,
               crossSigningVerified: false,
@@ -405,26 +410,80 @@ export class MatrixVerificationService {
     } catch (error) { this.logDiagnostic('sas-start-error', diagnosticError(error)); this.setError(flow, error, 'Could not start SAS verification.') }
   }
 
-  async renameDevice(deviceId: string, displayName: string): Promise<string> {
+  async renameDevice(
+    deviceId: string,
+    displayName: string,
+    options: { requestPassword?: PasswordPrompt; targetUserId?: string } = {},
+  ): Promise<string> {
     this.requireSecureTransport()
-    const normalizedName = await renameMatrixDevice(this.client, deviceId, displayName)
-    this.logDiagnostic('device-renamed', { targetIsCurrent: deviceId === this.ownDeviceId })
-    await this.refreshDevices()
-    return normalizedName
+    const targetUserId = options.targetUserId ?? this.ownUserId
+    const flightKey = `rename:${targetUserId}:${deviceId.trim()}`
+    if (this.inFlightDeviceActions.has(flightKey)) {
+      throw new Error('A rename request is already in progress for this device.')
+    }
+    this.inFlightDeviceActions.add(flightKey)
+    try {
+      const normalizedName = await renameMatrixDevice(this.client, deviceId, displayName, {
+        targetUserId,
+        authenticatedUserId: this.ownUserId,
+        requestPassword: options.requestPassword,
+      })
+      this.logDiagnostic('device-renamed', { targetIsCurrent: deviceId === this.ownDeviceId })
+      await this.refreshDevices()
+      return normalizedName
+    } finally {
+      this.inFlightDeviceActions.delete(flightKey)
+    }
   }
 
   async revokeDevice(
     deviceId: string,
     requestPassword: PasswordPrompt,
+    options: { targetUserId?: string; allowCurrentDevice?: boolean } = {},
   ): Promise<{ revokedCurrentDevice: boolean }> {
     this.requireSecureTransport()
-    await revokeMatrixDevice(this.client, this.ownUserId, deviceId, requestPassword)
-    const revokedCurrentDevice = deviceId === this.ownDeviceId
-    this.logDiagnostic('device-revoked', { targetIsCurrent: revokedCurrentDevice })
-    if (!revokedCurrentDevice) {
-      await this.refreshDevices()
+    const targetUserId = options.targetUserId ?? this.ownUserId
+    const flightKey = `revoke:${targetUserId}:${deviceId.trim()}`
+    if (this.inFlightDeviceActions.has(flightKey)) {
+      throw new Error('A revocation request is already in progress for this device.')
     }
-    return { revokedCurrentDevice }
+    this.inFlightDeviceActions.add(flightKey)
+    try {
+      await revokeMatrixDevice(this.client, this.ownUserId, deviceId, requestPassword, {
+        targetUserId,
+        currentDeviceId: this.ownDeviceId,
+        allowCurrentDevice: options.allowCurrentDevice,
+      })
+      const revokedCurrentDevice = deviceId === this.ownDeviceId
+      this.logDiagnostic('device-revoked', { targetIsCurrent: revokedCurrentDevice })
+      if (!revokedCurrentDevice) {
+        await this.refreshDevices()
+      }
+      return { revokedCurrentDevice }
+    } finally {
+      this.inFlightDeviceActions.delete(flightKey)
+    }
+  }
+
+  async revokeOtherDevices(
+    requestPassword: PasswordPrompt,
+  ): Promise<string[]> {
+    this.requireSecureTransport()
+    await this.refreshDevices()
+    const own = this.users.find((user) => user.userId === this.ownUserId)
+    const otherIds = (own?.devices ?? [])
+      .filter((device) => !device.isCurrent)
+      .map((device) => device.deviceId)
+    const revoked = await revokeOtherMatrixDevices(
+      this.client,
+      this.ownUserId,
+      this.ownDeviceId,
+      otherIds,
+      requestPassword,
+    )
+    this.logDiagnostic('other-devices-revoked', { count: revoked.length })
+    await this.refreshDevices()
+    return revoked
   }
 
   async confirmSas(id: string, promptOverride?: RecoveryKeyAttemptPrompt) {

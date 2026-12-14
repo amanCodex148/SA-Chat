@@ -5,13 +5,19 @@ import type {
   SecretStorageStatus,
 } from 'matrix-js-sdk/lib/crypto-api/index.js'
 import type { SecretStorageKeyDescription } from 'matrix-js-sdk/lib/secret-storage.js'
-import { MatrixSecretStorageKeyStore, unlockSecretStorageWithRecoveryPrompt } from './matrixSecretStorage.ts'
+import {
+  findPassphraseSecretStorageKey,
+  MatrixSecretStorageKeyStore,
+  unlockSecretStorageWithRecoveryPrompt,
+} from './matrixSecretStorage.ts'
 import { createPasswordUiAuthCallback } from './matrixUia.ts'
 
 export type SecuritySetupStatus = {
   crossSigningReady: boolean
   secretStorageReady: boolean
   identityExists: boolean
+  passphraseConfigured: boolean
+  keyBackupExists: boolean
   crossSigning: CrossSigningStatus
   secretStorage: SecretStorageStatus
 }
@@ -20,6 +26,7 @@ export type SecuritySetupPrompts = {
   showNewRecoveryKey: (key: string) => Promise<boolean>
   requestRecoveryKey: (secretName: string) => Promise<string | null>
   requestPassword: (errorMessage?: string) => Promise<string | null>
+  createPassphrase?: string
 }
 
 export class MatrixSecuritySetup {
@@ -45,17 +52,21 @@ export class MatrixSecuritySetup {
       ? await crypto.userHasCrossSigningKeys(this.userId, true)
       : false
     await crypto.getUserDeviceInfo([this.userId], true)
-    const [crossSigningReady, secretStorageReady, crossSigning, secretStorage, keys] = await Promise.all([
+    const [crossSigningReady, secretStorageReady, crossSigning, secretStorage, keys, passphraseKey, backupInfo] = await Promise.all([
       crypto.isCrossSigningReady(),
       crypto.isSecretStorageReady(),
       crypto.getCrossSigningStatus(),
       crypto.getSecretStorageStatus(),
       crypto.getUserCrossSigningKeys(this.userId),
+      findPassphraseSecretStorageKey(this.client).catch(() => null),
+      typeof crypto.getKeyBackupInfo === 'function' ? crypto.getKeyBackupInfo().catch(() => null) : Promise.resolve(null),
     ])
     return {
       crossSigningReady,
       secretStorageReady,
       identityExists: Boolean(serverHasIdentity || (keys && Object.values(keys).some(Boolean))),
+      passphraseConfigured: Boolean(passphraseKey),
+      keyBackupExists: Boolean(backupInfo?.version),
       crossSigning,
       secretStorage,
     }
@@ -94,17 +105,29 @@ export class MatrixSecuritySetup {
       }
 
       status = await this.getStatus()
+      const hasBackupAlready = typeof crypto.getKeyBackupInfo === 'function'
+        ? Boolean(await crypto.getKeyBackupInfo().catch(() => null))
+        : false
       if (!status.secretStorageReady) {
+        if (prompts.createPassphrase !== undefined && prompts.createPassphrase.trim().length < 12) {
+          throw new Error('Choose an encryption recovery passphrase with at least 12 characters.')
+        }
         await this.keyStore.withRecoveryKeyPrompt(
           (keys, name) => this.requestAndCacheRecoveryKey(keys, name, prompts),
           () => crypto.bootstrapSecretStorage({
+            ...(hasBackupAlready ? {} : { setupNewKeyBackup: true }),
             createSecretStorageKey: async (): Promise<GeneratedSecretStorageKey> => {
-              const generated = await crypto.createRecoveryKeyFromPassphrase()
+              const generated = prompts.createPassphrase
+                ? await crypto.createRecoveryKeyFromPassphrase(prompts.createPassphrase)
+                : await crypto.createRecoveryKeyFromPassphrase()
               if (!generated.encodedPrivateKey) {
                 generated.privateKey.fill(0)
                 throw new Error('Matrix SDK did not provide a displayable recovery key.')
               }
-              generated.keyInfo = { ...generated.keyInfo, name: 'SA Chat recovery key' }
+              generated.keyInfo = {
+                ...generated.keyInfo,
+                name: prompts.createPassphrase ? 'SA Chat recovery passphrase' : 'SA Chat recovery key',
+              }
               let acknowledged = false
               try { acknowledged = await prompts.showNewRecoveryKey(generated.encodedPrivateKey) }
               catch (error) { generated.privateKey.fill(0); throw error }

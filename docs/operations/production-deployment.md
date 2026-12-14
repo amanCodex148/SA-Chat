@@ -72,9 +72,11 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml build
 
 ```powershell
 docker compose -f docker-compose.yml -f docker-compose.prod.yml ps
-Invoke-RestMethod "https://$env:SA_CHAT_DOMAIN/api/v1/../health"
-# Or via internal container check:
+# External HTTPS edge check (Caddy + Nginx):
+curl.exe -sSI "https://$env:SA_CHAT_DOMAIN/" | Select-String -Pattern "HTTP/|Strict-Transport-Security"
+# Internal API health/readiness & Synapse checks (note: /health and /health/ready are internal-only):
 docker compose -f docker-compose.yml -f docker-compose.prod.yml exec api python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health').read().decode())"
+docker compose -f docker-compose.yml -f docker-compose.prod.yml exec api python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health/ready').read().decode())"
 docker compose -f docker-compose.yml -f docker-compose.prod.yml exec synapse curl -fSs http://localhost:8008/_matrix/client/versions
 ```
 

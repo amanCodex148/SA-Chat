@@ -362,9 +362,9 @@ export class MatrixTabCoordinator {
     this.queuedAbort = controller
     void this.locks!.request(lockName, { mode: 'exclusive', signal: controller.signal }, () => {
       if (this.disposed) return undefined
-      return new Promise<void>((resolve) => {
-        this.releaseHeldLock = resolve
-      })
+      const { promise, resolve } = Promise.withResolvers<void>()
+      this.releaseHeldLock = resolve
+      return promise
     }).catch(() => undefined)
   }
 
@@ -375,9 +375,9 @@ export class MatrixTabCoordinator {
     void this.locks!.request(lockName, { mode: 'exclusive', signal: controller.signal }, () => {
       if (this.disposed) return undefined
       this.setRole('leader')
-      return new Promise<void>((resolve) => {
-        this.releaseHeldLock = resolve
-      })
+      const { promise, resolve } = Promise.withResolvers<void>()
+      this.releaseHeldLock = resolve
+      return promise
     }).catch(() => undefined)
   }
 

@@ -88,7 +88,10 @@ class Settings(BaseSettings):
                 raise ValueError("Set JWT_SECRET to a strong random value (at least 32 characters) before production deployment")
             if self.legacy_registration_enabled and len(self.legacy_registration_invite_token.strip()) < 16:
                 raise ValueError("LEGACY_REGISTRATION_INVITE_TOKEN (>= 16 chars) is required when legacy registration is enabled in production")
-            if "sa_chat_dev" in self.database_url or "replace-this" in self.database_url:
+            if any(
+                marker in self.database_url.lower()
+                for marker in ("sa_chat_dev", "replace-this", "replace-with-", "changeme")
+            ):
                 raise ValueError("Configure non-default DATABASE_URL credentials before production deployment")
             for origin in self.resolved_cors_origins:
                 if origin == "*" or not origin.startswith("https://"):

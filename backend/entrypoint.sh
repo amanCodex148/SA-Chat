@@ -13,9 +13,8 @@ os.setgroups([])
 os.setgid(10001)
 os.setuid(10001)
 os.environ["HOME"] = "/home/sachat"
-os.execvp("sh", ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000"])
+os.execvp("uvicorn", ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"])
 '
 fi
 
-alembic upgrade head
 exec uvicorn app.main:app --host 0.0.0.0 --port 8000

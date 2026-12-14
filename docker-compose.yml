@@ -1,6 +1,7 @@
 services:
   postgres:
     image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+    restart: unless-stopped
     environment:
       POSTGRES_DB: sa_chat
       POSTGRES_USER: sa_chat
@@ -23,6 +24,7 @@ services:
       retries: 10
   matrix-postgres:
     image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+    restart: unless-stopped
     environment:
       POSTGRES_DB: synapse
       POSTGRES_USER: synapse
@@ -46,6 +48,7 @@ services:
       retries: 10
   synapse:
     image: ghcr.io/element-hq/synapse:v1.166.0@sha256:2cdc84f1de4687af89e4b7b1fe7b5f93e0ee7913243b63f79b05319cb6a8f525
+    restart: unless-stopped
     environment:
       SYNAPSE_SERVER_NAME: ${MATRIX_SERVER_NAME:?Set MATRIX_SERVER_NAME in .env}
       MATRIX_PUBLIC_BASEURL: ${MATRIX_PUBLIC_BASEURL:?Set MATRIX_PUBLIC_BASEURL in .env}
@@ -83,6 +86,7 @@ services:
       start_period: 20s
   redis:
     image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
     volumes: ["redis_data:/data"]
     read_only: true
@@ -99,8 +103,28 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+  migrate:
+    build: ./backend
+    user: "10001:10001"
+    entrypoint: ["alembic", "upgrade", "head"]
+    restart: "no"
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:?Set ENVIRONMENT in .env (development or production)}
+      DATABASE_URL: postgresql+asyncpg://sa_chat:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/sa_chat
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    cpus: "0.5"
+    pids_limit: 64
+    depends_on:
+      postgres: { condition: service_healthy }
   api:
     build: ./backend
+    restart: unless-stopped
     expose: ["8000"]
     environment:
       ENVIRONMENT: ${ENVIRONMENT:?Set ENVIRONMENT in .env (development or production)}
@@ -123,6 +147,7 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
       interval: 10s
@@ -131,6 +156,7 @@ services:
       start_period: 15s
   web:
     build: .
+    restart: unless-stopped
     user: "101:101"
     expose: ["8080"]
     read_only: true
@@ -152,6 +178,7 @@ services:
       retries: 5
   caddy:
     image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: unless-stopped
     environment:
       SA_CHAT_LAN_IP: ${SA_CHAT_LAN_IP:-127.0.0.1}
     ports: ["${SA_CHAT_HTTPS_PORT:-8443}:8443"]

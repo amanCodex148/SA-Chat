@@ -2,8 +2,10 @@ import asyncio
 import base64
 import binascii
 import json
+import logging
 from datetime import datetime, timezone
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 from redis.exceptions import RedisError
@@ -19,6 +21,7 @@ from app.rate_limit import enforce_rate_limit, enforce_user_rate_limit, get_clie
 from app.schemas import EnvelopeRequest
 
 router = APIRouter(tags=["messages"])
+logger = logging.getLogger(__name__)
 
 
 def _is_origin_allowed(websocket: WebSocket) -> bool:
@@ -135,11 +138,19 @@ async def message_socket(websocket: WebSocket):
     await websocket.send_json({"type": "ready"})
 
     async def deliver():
-        async for event in pubsub.listen():
-            if event.get("type") == "message":
-                await websocket.send_text(event["data"])
+        try:
+            async for event in pubsub.listen():
+                if event.get("type") == "message":
+                    await websocket.send_text(event["data"])
+        except (RedisError, OSError, TimeoutError) as exc:
+            logger.warning("WebSocket Redis pubsub disconnected for user %s: %s", user_id, exc)
+            try:
+                await websocket.close(code=1013)
+            except Exception:
+                pass
 
     listener = asyncio.create_task(deliver())
+    exiting_with_error = False
     try:
         while True:
             raw_text = await websocket.receive_text()
@@ -267,11 +278,28 @@ async def message_socket(websocket: WebSocket):
                 )
     except WebSocketDisconnect:
         pass
+    except BaseException:
+        exiting_with_error = True
+        raise
     finally:
-        listener.cancel()
-        await asyncio.gather(listener, return_exceptions=True)
-        try:
-            await pubsub.unsubscribe(f"user:{user_id}")
-        except (RedisError, OSError, TimeoutError):
-            pass
-        await pubsub.aclose()
+        listener_error: Exception | None = None
+        with anyio.CancelScope(shield=True):
+            listener.cancel()
+            try:
+                await listener
+            except asyncio.CancelledError:
+                pass
+            except WebSocketDisconnect:
+                pass
+            except Exception as exc:
+                logger.exception("Unexpected error in WebSocket Redis pubsub listener")
+                listener_error = exc
+            finally:
+                try:
+                    await pubsub.unsubscribe(f"user:{user_id}")
+                except (RedisError, OSError, TimeoutError):
+                    pass
+                finally:
+                    await pubsub.aclose()
+        if listener_error is not None and not exiting_with_error:
+            raise listener_error

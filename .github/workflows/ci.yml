@@ -118,12 +118,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate development & production Compose configs
+      - name: Validate development, production & staging Compose configs
         run: |
           cp .env.example .env
           docker compose config -q
           docker compose -f docker-compose.yml -f docker-compose.prod.yml config -q
+          docker compose -p sachat-staging --env-file .env.staging.example -f docker-compose.yml -f docker-compose.staging.yml config -q
           rm -f .env
 
-      - name: Build API and Web Docker images
-        run: docker compose build api web
+      - name: Build API and Web Docker images (prod & staging)
+        run: |
+          docker compose build api web
+          docker compose -p sachat-staging --env-file .env.staging.example -f docker-compose.yml -f docker-compose.staging.yml build api web

@@ -1,0 +1,10 @@
+title = "SA Chat Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow non-secret CI dummy placeholders in GitHub Actions workflow"
+regexes = [
+  '''ci-placeholder-[a-z0-9-]+''',
+]

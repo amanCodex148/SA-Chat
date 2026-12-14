@@ -51,11 +51,15 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml build
 
 ## 3. Controlled Migration & Startup Sequence
 
-1. **Take pre-migration PostgreSQL backups** (if upgrading an existing deployment):
+1. **Take pre-migration PostgreSQL backups** (recommended: run `ops\scripts\backup-sachat.ps1`, or dump inside the container with `-f` and copy out—never use PowerShell `>` redirection on binary `-Fc` dumps in Windows PowerShell 5.1):
    ```powershell
    $ts = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
-   docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T postgres pg_dump -U sa_chat -d sa_chat -Fc > "sa_chat_$ts.dump"
-   docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T matrix-postgres pg_dump -U synapse -d synapse -Fc > "synapse_$ts.dump"
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T postgres pg_dump -U sa_chat -d sa_chat -Fc -f "/tmp/sa_chat_$ts.dump"
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml cp "postgres:/tmp/sa_chat_$ts.dump" ".\sa_chat_$ts.dump"
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T postgres rm -f "/tmp/sa_chat_$ts.dump"
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T matrix-postgres pg_dump -U synapse -d synapse -Fc -f "/tmp/synapse_$ts.dump"
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml cp "matrix-postgres:/tmp/synapse_$ts.dump" ".\synapse_$ts.dump"
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T matrix-postgres rm -f "/tmp/synapse_$ts.dump"
    ```
 2. **Start database & Redis dependencies and run `migrate` explicitly**:
    ```powershell
@@ -72,9 +76,11 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml build
 
 ```powershell
 docker compose -f docker-compose.yml -f docker-compose.prod.yml ps
-Invoke-RestMethod "https://$env:SA_CHAT_DOMAIN/api/v1/../health"
-# Or via internal container check:
+# External HTTPS edge check (Caddy + Nginx):
+curl.exe -sSI "https://$env:SA_CHAT_DOMAIN/" | Select-String -Pattern "HTTP/|Strict-Transport-Security"
+# Internal API health/readiness & Synapse checks (note: /health and /health/ready are internal-only):
 docker compose -f docker-compose.yml -f docker-compose.prod.yml exec api python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health').read().decode())"
+docker compose -f docker-compose.yml -f docker-compose.prod.yml exec api python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health/ready').read().decode())"
 docker compose -f docker-compose.yml -f docker-compose.prod.yml exec synapse curl -fSs http://localhost:8008/_matrix/client/versions
 ```
 

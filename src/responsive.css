@@ -259,3 +259,47 @@
   .messages { gap: 8px; }
   .new-chat-modal, .account-modal { max-height: 94dvh; }
 }
+
+/* Sidebar section navigation & dedicated Invitations view */
+.sidebar-section-nav { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin: 0 12px 10px; padding: 4px; border: 1px solid #ffffff12; border-radius: 11px; background: #080808; }
+.sidebar-nav-tab { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; border: 0; border-radius: 8px; padding: 0 8px; background: transparent; color: #9a9aa2; font: 600 11px/1 inherit; cursor: pointer; transition: background .15s, color .15s; }
+.sidebar-nav-tab:hover { color: #e4e4e7; background: #ffffff08; }
+.sidebar-nav-tab.is-active { background: #ffffff14; color: #f4f4f5; box-shadow: inset 0 1px #ffffff16; }
+.nav-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px; background: #18c66a; color: #04130a; font: 700 10px/1 inherit; }
+.mobile-nav-icon-wrap { position: relative; display: inline-flex; }
+.mobile-nav-badge { position: absolute; top: -5px; right: -10px; min-width: 16px; height: 16px; font-size: 9px; }
+
+.invitations-view { flex: 1 1 0%; min-height: 0; overflow-y: auto; padding: 20px clamp(16px, 3vw, 28px); display: flex; flex-direction: column; gap: 16px; }
+.invitations-header h2 { margin: 0; font-size: 18px; color: #f4f4f5; }
+.invitations-header p { margin: 4px 0 0; font-size: 12px; color: #8e8e96; }
+.invitations-error { margin: 0; }
+.invitations-empty { margin: auto 0; }
+.invitations-list { display: flex; flex-direction: column; gap: 12px; max-width: 680px; }
+.invitation-card { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; padding: 14px 16px; border: 1px solid #c7d6bd22; border-radius: 14px; background: #0b0d0be6; box-shadow: 0 10px 28px #0009, inset 0 1px #ffffff12; backdrop-filter: blur(14px); }
+.invitation-card-main { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1 1 260px; }
+.invitation-card-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+.invitation-card-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.invitation-card-title-row strong { color: #f4f4f5; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.invitation-status-pill { border-radius: 999px; padding: 2px 8px; font: 600 10px/1.3 inherit; }
+.invitation-status-pill.pending { background: #18c66a22; color: #7be3a7; border: 1px solid #18c66a44; }
+.invitation-status-pill.rejected { background: #ffffff0e; color: #a1a1aa; border: 1px solid #ffffff1c; }
+.invitation-matrix-id { color: #8e8e96; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.invitation-room-name { color: #d4d4d8; font-size: 12px; }
+.invitation-meta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 2px; color: #7c7c85; font-size: 11px; }
+.invitation-security-tag { display: inline-flex; align-items: center; gap: 4px; color: #91a985; }
+.invitation-security-tag.warning { color: #d29b68; }
+.invitation-card-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.invitation-accept-btn { min-height: 34px; margin: 0; padding: 0 14px; font-size: 12px; }
+.invitation-reject-btn, .invitation-delete-btn { min-height: 34px; padding: 0 11px; font-size: 11px; }
+
+/* Empty room card 3-dot menu */
+.conversation-row { position: relative; display: flex; align-items: center; border-radius: 10px; }
+.conversation-row .conversation { flex: 1; min-width: 0; }
+.conversation-row.conversation-active { background: #ffffff0e; }
+.conversation-row.conversation-active .conversation { background: transparent; }
+.conversation-menu-wrap { position: relative; flex: none; margin-right: 4px; }
+.conversation-more-btn { display: grid; place-items: center; width: 28px; height: 28px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: #8e8e96; cursor: pointer; transition: background .15s, color .15s, border-color .15s; }
+.conversation-more-btn:hover, .conversation-more-btn[aria-expanded="true"] { background: #ffffff12; border-color: #ffffff1a; color: #f4f4f5; }
+.conversation-more-menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 40; min-width: 168px; padding: 5px; border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 12px; background: linear-gradient(165deg, rgba(28, 28, 32, 0.96), rgba(10, 10, 12, 0.98)); box-shadow: 0 14px 36px rgba(0, 0, 0, 0.85), inset 0 1px 0 rgba(255, 255, 255, 0.12); backdrop-filter: blur(14px); }
+.conversation-more-danger { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 34px; border: 0; border-radius: 8px; padding: 0 10px; background: transparent; color: #f09e96; font: 600 11px/1 inherit; text-align: left; cursor: pointer; }
+.conversation-more-danger:hover { background: rgba(240, 158, 150, 0.14); color: #fecaca; }

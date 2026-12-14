@@ -7,10 +7,11 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
 MIGRATION_0003_PATH = Path(__file__).resolve().parents[1] / "migrations" / "versions" / "0003_auth_device_binding.py"
+MIGRATION_0004_PATH = Path(__file__).resolve().parents[1] / "migrations" / "versions" / "0004_remember_me_session_meta.py"
 
 
-def _load_0003():
-    spec = importlib.util.spec_from_file_location("m0003", MIGRATION_0003_PATH)
+def _load_migration(path: Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -19,7 +20,7 @@ def _load_0003():
 def test_migration_0003_preserves_existing_rows_non_destructively(tmp_path: Path, monkeypatch):
     db_path = tmp_path / "migration_test.sqlite3"
     engine = sa.create_engine(f"sqlite:///{db_path.as_posix()}")
-    migration = _load_0003()
+    migration = _load_migration(MIGRATION_0003_PATH, "m0003")
 
     now = datetime.now(timezone.utc).isoformat()
     expires = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
@@ -90,5 +91,51 @@ def test_migration_0003_preserves_existing_rows_non_destructively(tmp_path: Path
 
         migration.downgrade()
         assert "stored_files" not in sa.inspect(conn).get_table_names()
+
+    engine.dispose()
+
+
+def test_migration_0004_preserves_existing_refresh_sessions(tmp_path: Path, monkeypatch):
+    db_path = tmp_path / "migration_0004_test.sqlite3"
+    engine = sa.create_engine(f"sqlite:///{db_path.as_posix()}")
+    migration_0004 = _load_migration(MIGRATION_0004_PATH, "m0004")
+    expires = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+
+    with engine.begin() as conn:
+        conn.execute(sa.text("""
+            CREATE TABLE refresh_sessions (
+                jti VARCHAR(36) PRIMARY KEY,
+                family_id VARCHAR(36) NOT NULL,
+                user_id VARCHAR(36) NOT NULL,
+                device_id VARCHAR(36),
+                expires_at DATETIME NOT NULL,
+                revoked BOOLEAN NOT NULL,
+                replaced_by_jti VARCHAR(36),
+                revoked_at DATETIME
+            )
+        """))
+        conn.execute(
+            sa.text("INSERT INTO refresh_sessions (jti, family_id, user_id, expires_at, revoked) VALUES ('j1', 'f1', 'u1', :exp, 0)"),
+            {"exp": expires},
+        )
+
+        ctx = MigrationContext.configure(conn)
+        op = Operations(ctx)
+        monkeypatch.setattr(migration_0004, "op", op)
+        migration_0004.upgrade()
+
+        row = conn.execute(
+            sa.text("SELECT remember_me, device_name, platform, created_at, last_active_at FROM refresh_sessions WHERE jti = 'j1'")
+        ).mappings().one()
+        assert bool(row["remember_me"]) is False
+        assert row["device_name"] is None
+        assert row["platform"] is None
+        assert row["created_at"] is not None
+        assert row["last_active_at"] is not None
+
+        migration_0004.downgrade()
+        col_names = {col["name"] for col in sa.inspect(conn).get_columns("refresh_sessions")}
+        assert "remember_me" not in col_names
+        assert "last_active_at" not in col_names
 
     engine.dispose()

@@ -11,18 +11,18 @@ from app.core.config import settings
 from app.db import get_db
 from app.dependencies import AuthContext, current_auth_context, current_user
 from app.models import Device, RefreshSession, User
-from app.rate_limit import enforce_auth_rate_limits
-from app.schemas import LoginRequest, RegisterRequest, TokenResponse
+from app.rate_limit import enforce_auth_rate_limits, enforce_user_rate_limit
+from app.schemas import SAFE_ID_PATTERN, LoginRequest, RegisterRequest, TokenResponse
 from app.security import DUMMY_PASSWORD_HASH, create_token, decode_token, ensure_utc, hash_password, verify_password
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
 
 
-def attach_refresh_cookie(response: Response, token: str) -> None:
+def attach_refresh_cookie(response: Response, token: str, *, remember_me: bool = False) -> None:
     response.set_cookie(
         "sa_refresh",
         token,
-        max_age=settings.refresh_token_days * 86400,
+        max_age=settings.refresh_token_days * 86400 if remember_me else None,
         httponly=True,
         secure=settings.environment == "production",
         samesite="strict",
@@ -76,8 +76,25 @@ async def issue_tokens(
     *,
     family_id: str | None = None,
     device_id: str | None = None,
+    remember_me: bool = False,
+    device_name: str | None = None,
+    platform: str | None = None,
+    family_created_at: datetime | None = None,
 ) -> tuple[TokenResponse, str, str]:
+    now = datetime.now(timezone.utc)
     session_family = family_id or str(uuid4())
+    refresh_lifetime = (
+        timedelta(days=settings.refresh_token_days)
+        if remember_me
+        else timedelta(hours=settings.session_only_refresh_hours)
+    )
+    if family_created_at is not None:
+        max_family_end = ensure_utc(family_created_at) + refresh_lifetime
+        remaining_lifetime = max_family_end - now
+        if remaining_lifetime.total_seconds() <= 0:
+            raise HTTPException(status_code=401, detail="Refresh session lifetime exceeded")
+        refresh_lifetime = min(refresh_lifetime, remaining_lifetime)
+
     access, _, _ = create_token(
         user.id,
         "access",
@@ -89,7 +106,7 @@ async def issue_tokens(
     refresh, jti, expires = create_token(
         user.id,
         "refresh",
-        timedelta(days=settings.refresh_token_days),
+        refresh_lifetime,
         session_family_id=session_family,
         token_version=user.token_version,
         device_id=device_id,
@@ -100,6 +117,11 @@ async def issue_tokens(
             family_id=session_family,
             user_id=user.id,
             device_id=device_id,
+            remember_me=remember_me,
+            device_name=device_name,
+            platform=platform,
+            created_at=ensure_utc(family_created_at) if family_created_at is not None else now,
+            last_active_at=now,
             expires_at=expires,
         )
     )
@@ -144,9 +166,16 @@ async def login(body: LoginRequest, request: Request, response: Response, db: As
     if not user.is_active:
         raise HTTPException(status_code=401, detail="Account is unavailable")
     device_id = await _validated_device_id(db, user.id, body.device_id)
-    result, refresh, _ = await issue_tokens(db, user, device_id=device_id)
+    result, refresh, _ = await issue_tokens(
+        db,
+        user,
+        device_id=device_id,
+        remember_me=body.remember_me,
+        device_name=body.device_name,
+        platform=body.platform,
+    )
     await db.commit()
-    attach_refresh_cookie(response, refresh)
+    attach_refresh_cookie(response, refresh, remember_me=body.remember_me)
     return result
 
 
@@ -209,17 +238,28 @@ async def refresh(request: Request, response: Response, db: AsyncSession = Depen
             clear_refresh_cookie(error_response)
             return error_response
 
-    result, new_refresh, new_jti = await issue_tokens(
-        db,
-        user,
-        family_id=session.family_id,
-        device_id=session.device_id,
-    )
+    try:
+        result, new_refresh, new_jti = await issue_tokens(
+            db,
+            user,
+            family_id=session.family_id,
+            device_id=session.device_id,
+            remember_me=bool(session.remember_me),
+            device_name=session.device_name,
+            platform=session.platform,
+            family_created_at=session.created_at,
+        )
+    except HTTPException:
+        await _revoke_session_family(db, session.family_id, now)
+        await db.commit()
+        error_response = JSONResponse(status_code=401, content={"detail": "Refresh token has been revoked or expired"})
+        clear_refresh_cookie(error_response)
+        return error_response
     session.revoked = True
     session.revoked_at = now
     session.replaced_by_jti = new_jti
     await db.commit()
-    attach_refresh_cookie(response, new_refresh)
+    attach_refresh_cookie(response, new_refresh, remember_me=bool(session.remember_me))
     return result
 
 
@@ -250,6 +290,123 @@ async def logout(request: Request, response: Response, db: AsyncSession = Depend
     if revoked_any:
         await db.commit()
     clear_refresh_cookie(response)
+
+
+@router.get("/sessions")
+async def list_sessions(
+    request: Request,
+    auth: AuthContext = Depends(current_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
+    await enforce_user_rate_limit(
+        request,
+        scope="devices",
+        user_id=auth.user.id,
+        limit=settings.rate_limit_conversations_per_user,
+    )
+    now = datetime.now(timezone.utc)
+    rows = (
+        await db.execute(
+            select(RefreshSession)
+            .where(RefreshSession.user_id == auth.user.id)
+            .order_by(RefreshSession.last_active_at.desc())
+        )
+    ).scalars().all()
+    devices = (
+        await db.execute(select(Device).where(Device.user_id == auth.user.id))
+    ).scalars().all()
+    device_map = {row.id: row for row in devices}
+
+    latest_by_family: dict[str, RefreshSession] = {}
+    for row in rows:
+        existing = latest_by_family.get(row.family_id)
+        if existing is None or (existing.replaced_by_jti is not None and row.replaced_by_jti is None):
+            latest_by_family[row.family_id] = row
+
+    result = []
+    for family_id, row in latest_by_family.items():
+        bound_device = device_map.get(row.device_id) if row.device_id else None
+        is_expired = ensure_utc(row.expires_at) <= now
+        status_label = "revoked" if row.revoked or (bound_device and bound_device.revoked) else "expired" if is_expired else "active"
+        result.append(
+            {
+                "session_id": family_id,
+                "device_id": row.device_id,
+                "device_name": row.device_name or (bound_device.label if bound_device else None),
+                "platform": row.platform,
+                "remember_me": bool(row.remember_me),
+                "created_at": row.created_at,
+                "last_active_at": row.last_active_at,
+                "expires_at": row.expires_at,
+                "status": status_label,
+                "is_current": family_id == auth.session_family_id,
+            }
+        )
+    return result
+
+
+@router.post("/sessions/revoke-others")
+async def revoke_other_sessions(
+    request: Request,
+    auth: AuthContext = Depends(current_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
+    await enforce_user_rate_limit(
+        request,
+        scope="devices",
+        user_id=auth.user.id,
+        limit=settings.rate_limit_conversations_per_user,
+    )
+    now = datetime.now(timezone.utc)
+    result = await db.execute(
+        update(RefreshSession)
+        .where(
+            RefreshSession.user_id == auth.user.id,
+            RefreshSession.family_id != auth.session_family_id,
+            RefreshSession.revoked.is_(False),
+        )
+        .values(revoked=True, revoked_at=now)
+    )
+    await db.commit()
+    return {"revoked_count": int(result.rowcount or 0)}
+
+
+@router.delete("/sessions/{session_id}", status_code=204)
+async def revoke_session(
+    session_id: str,
+    request: Request,
+    auth: AuthContext = Depends(current_auth_context),
+    db: AsyncSession = Depends(get_db),
+):
+    await enforce_user_rate_limit(
+        request,
+        scope="devices",
+        user_id=auth.user.id,
+        limit=settings.rate_limit_conversations_per_user,
+    )
+    if not SAFE_ID_PATTERN.match(session_id):
+        raise HTTPException(status_code=404, detail="Session not found")
+    existing = (
+        await db.execute(
+            select(RefreshSession.family_id).where(
+                RefreshSession.user_id == auth.user.id,
+                RefreshSession.family_id == session_id,
+            )
+        )
+    ).first()
+    if not existing:
+        raise HTTPException(status_code=404, detail="Session not found")
+    now = datetime.now(timezone.utc)
+    await db.execute(
+        update(RefreshSession)
+        .where(
+            RefreshSession.user_id == auth.user.id,
+            RefreshSession.family_id == session_id,
+            RefreshSession.revoked.is_(False),
+        )
+        .values(revoked=True, revoked_at=now)
+    )
+    await db.commit()
 
 
 @router.post("/logout-all", status_code=204)

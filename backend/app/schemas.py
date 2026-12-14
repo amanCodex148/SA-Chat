@@ -43,11 +43,28 @@ class LoginRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=1, max_length=128)
     device_id: str | None = Field(default=None, max_length=36)
+    remember_me: bool = False
+    device_name: str | None = Field(default=None, max_length=100)
+    platform: str | None = Field(default=None, max_length=64)
 
     @field_validator("device_id")
     @classmethod
     def validate_device_id(cls, value: str | None) -> str | None:
         return _validate_optional_id(value)
+
+    @field_validator("device_name")
+    @classmethod
+    def validate_device_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _clean_non_empty_text(value, field_name="Device name", min_len=1, max_len=100)
+
+    @field_validator("platform")
+    @classmethod
+    def validate_platform(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _clean_non_empty_text(value, field_name="Platform", min_len=1, max_len=64)
 
 
 class TokenResponse(BaseModel):

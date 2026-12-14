@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     access_token_minutes: int = 10
     refresh_token_days: int = 30
+    session_only_refresh_hours: int = 12
     messaging_enabled: bool = False
     legacy_registration_enabled: bool = False
     legacy_registration_invite_token: str = ""
@@ -73,6 +74,8 @@ class Settings(BaseSettings):
             raise ValueError("ACCESS_TOKEN_MINUTES must be between 1 and 60")
         if self.refresh_token_days < 1 or self.refresh_token_days > 90:
             raise ValueError("REFRESH_TOKEN_DAYS must be between 1 and 90")
+        if self.session_only_refresh_hours < 1 or self.session_only_refresh_hours > 72:
+            raise ValueError("SESSION_ONLY_REFRESH_HOURS must be between 1 and 72")
         if self.max_upload_bytes <= 0:
             raise ValueError("MAX_UPLOAD_BYTES must be positive")
         if self.user_storage_quota_bytes <= 0:

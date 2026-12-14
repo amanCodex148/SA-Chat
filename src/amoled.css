@@ -53,6 +53,10 @@ body { color-scheme: dark; }
 .auth-loading, .auth-page { color: var(--amoled-text); background: var(--amoled-black); }
 .auth-card h1 { color: var(--amoled-text); }
 .auth-card form label { color: #d4d4d8; }
+.auth-card form label.auth-remember { background: #090b09; border-color: var(--amoled-border); }
+.auth-card form label.auth-remember strong { color: var(--amoled-text); }
+.auth-card form label.auth-remember small { color: var(--amoled-muted); }
+.auth-card form label.auth-remember input[type="checkbox"] { accent-color: var(--amoled-accent); }
 .auth-card form input { border-color: var(--amoled-border); }
 .auth-notice { background: #0a0c08; border-color: var(--amoled-border); }
 .auth-notice strong { color: #c0d0b6; }

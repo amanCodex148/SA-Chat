@@ -1,4 +1,7 @@
 export const SESSION_STORAGE_KEY = 'sa-chat.matrix-session'
+export const REMEMBERED_SESSION_STORAGE_KEY = 'sa-chat.remembered-matrix-session'
+export const REMEMBERED_DEVICES_STORAGE_KEY = 'sa-chat.remembered-devices'
+export const REMEMBERED_SESSION_MAX_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000
 export const TAB_DEVICE_KEY = 'sa-chat.tab-device-id'
 export const LEGACY_DEVICE_KEY = 'sa-chat.device-id'
 export const SESSION_BROADCAST_CHANNEL = 'sa-chat.session-sync'
@@ -18,6 +21,15 @@ export type SyncedSessionTokens = SessionIdentity & {
   accessToken: string
   refreshToken?: string
   accessTokenExpiresAt?: number
+  rememberMe?: boolean
+  sessionExpiresAt?: number
+  createdAt?: number
+  lastActiveAt?: number
+}
+
+export type PersistedRememberedSession = SyncedSessionTokens & {
+  rememberMe: true
+  sessionExpiresAt: number
 }
 
 export type TabLeadershipRole = 'leader' | 'standby'
@@ -155,6 +167,293 @@ export function saveTabDeviceId(
   } catch {
     // Ignore restricted storage environments.
   }
+}
+
+export function normalizeRememberedUserKey(homeserver: string, userIdOrLocalpart: string): string {
+  const base = homeserver.replace(/\/$/, '').toLowerCase()
+  const trimmed = userIdOrLocalpart.trim().toLowerCase()
+  const localpart = trimmed.startsWith('@')
+    ? trimmed.slice(1).split(':')[0] ?? trimmed
+    : trimmed
+  return `${base}|${localpart}`
+}
+
+/**
+ * Persist only non-secret device ID mapping for an account that opted into Remember Me
+ * or explicitly kept its browser identity, so ordinary restarts or session expiry
+ * do not needlessly rotate the Matrix device ID and orphan the Rust Crypto store.
+ */
+export function rememberDeviceIdForUser(
+  homeserver: string,
+  userIdOrLocalpart: string,
+  deviceId: string,
+  sharedStorage: StorageLike | null | undefined = defaultLocalStorage(),
+  now = Date.now(),
+): void {
+  const cleaned = deviceId.trim()
+  const rawUser = userIdOrLocalpart.trim()
+  if (!cleaned || !sharedStorage) return
+  const key = normalizeRememberedUserKey(homeserver, rawUser)
+  try {
+    const raw = sharedStorage.getItem(REMEMBERED_DEVICES_STORAGE_KEY)
+    const map = raw ? (JSON.parse(raw) as Record<string, { deviceId: string; userId?: string; updatedAt: number }>) : {}
+    map[key] = {
+      deviceId: cleaned,
+      ...(rawUser.startsWith('@') ? { userId: rawUser } : map[key]?.userId ? { userId: map[key].userId } : {}),
+      updatedAt: now,
+    }
+    sharedStorage.setItem(REMEMBERED_DEVICES_STORAGE_KEY, JSON.stringify(map))
+  } catch {
+    // Ignore storage write failures.
+  }
+}
+
+export function getRememberedDeviceInfoForUser(
+  homeserver: string,
+  userIdOrLocalpart: string,
+  sharedStorage: StorageLike | null | undefined = defaultLocalStorage(),
+): { deviceId: string; userId?: string } | null {
+  if (!sharedStorage || !userIdOrLocalpart.trim()) return null
+  const key = normalizeRememberedUserKey(homeserver, userIdOrLocalpart)
+  try {
+    const raw = sharedStorage.getItem(REMEMBERED_DEVICES_STORAGE_KEY)
+    if (!raw) return null
+    const map = JSON.parse(raw) as Record<string, { deviceId?: string; userId?: string }>
+    const entry = map?.[key]
+    const deviceId = entry?.deviceId
+    if (typeof deviceId !== 'string' || !deviceId.trim()) return null
+    return {
+      deviceId: deviceId.trim(),
+      ...(typeof entry?.userId === 'string' && entry.userId.trim() ? { userId: entry.userId.trim() } : {}),
+    }
+  } catch {
+    return null
+  }
+}
+
+export function getRememberedDeviceIdForUser(
+  homeserver: string,
+  userIdOrLocalpart: string,
+  sharedStorage: StorageLike | null | undefined = defaultLocalStorage(),
+): string | null {
+  return getRememberedDeviceInfoForUser(homeserver, userIdOrLocalpart, sharedStorage)?.deviceId ?? null
+}
+
+export function forgetRememberedDeviceId(
+  homeserver: string,
+  userIdOrLocalpart: string,
+  expectedDeviceId?: string,
+  sharedStorage: StorageLike | null | undefined = defaultLocalStorage(),
+): void {
+  if (!sharedStorage) return
+  try {
+    const raw = sharedStorage.getItem(REMEMBERED_DEVICES_STORAGE_KEY)
+    if (!raw) return
+    const map = JSON.parse(raw) as Record<string, { deviceId?: string }>
+    const key = normalizeRememberedUserKey(homeserver, userIdOrLocalpart)
+    if (map[key] && (!expectedDeviceId || map[key].deviceId === expectedDeviceId)) {
+      delete map[key]
+      sharedStorage.setItem(REMEMBERED_DEVICES_STORAGE_KEY, JSON.stringify(map))
+    }
+  } catch {
+    // Ignore storage cleanup failures.
+  }
+}
+
+/**
+ * Persist an allow-listed Matrix session into shared storage only when `rememberMe` is true.
+ * Never persists account passwords, raw recovery keys, or encryption passphrases.
+ */
+export function savePersistentRememberedSession(
+  session: SyncedSessionTokens,
+  sharedStorage: StorageLike | null | undefined = defaultLocalStorage(),
+  now = Date.now(),
+): void {
+  if (!sharedStorage) return
+  if (!session.rememberMe) {
+    try { sharedStorage.removeItem(REMEMBERED_SESSION_STORAGE_KEY) } catch { /* ignore */ }
+    return
+  }
+  const maxAllowedExpiry = (session.createdAt ?? now) + REMEMBERED_SESSION_MAX_LIFETIME_MS
+  const boundedExpiry = typeof session.sessionExpiresAt === 'number' && Number.isFinite(session.sessionExpiresAt)
+    ? Math.min(session.sessionExpiresAt, maxAllowedExpiry)
+    : maxAllowedExpiry
+  const safePayload: PersistedRememberedSession = {
+    homeserver: session.homeserver,
+    userId: session.userId,
+    deviceId: session.deviceId,
+    accessToken: session.accessToken,
+    ...(session.refreshToken ? { refreshToken: session.refreshToken } : {}),
+    ...(typeof session.accessTokenExpiresAt === 'number' ? { accessTokenExpiresAt: session.accessTokenExpiresAt } : {}),
+    rememberMe: true,
+    createdAt: session.createdAt ?? now,
+    lastActiveAt: session.lastActiveAt ?? now,
+    sessionExpiresAt: boundedExpiry,
+  }
+  try {
+    sharedStorage.setItem(REMEMBERED_SESSION_STORAGE_KEY, JSON.stringify(safePayload))
+  } catch {
+    // Ignore storage quota/access failures.
+  }
+}
+
+export function loadPersistentRememberedSession(
+  sharedStorage: StorageLike | null | undefined = defaultLocalStorage(),
+  now = Date.now(),
+): PersistedRememberedSession | null {
+  if (!sharedStorage) return null
+  try {
+    const raw = sharedStorage.getItem(REMEMBERED_SESSION_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<PersistedRememberedSession>
+    if (
+      parsed.rememberMe !== true
+      || typeof parsed.userId !== 'string' || !parsed.userId
+      || typeof parsed.deviceId !== 'string' || !parsed.deviceId
+      || typeof parsed.accessToken !== 'string' || !parsed.accessToken
+      || typeof parsed.homeserver !== 'string' || !parsed.homeserver
+      || typeof parsed.sessionExpiresAt !== 'number'
+      || parsed.sessionExpiresAt <= now
+    ) {
+      sharedStorage.removeItem(REMEMBERED_SESSION_STORAGE_KEY)
+      return null
+    }
+    return {
+      homeserver: parsed.homeserver,
+      userId: parsed.userId,
+      deviceId: parsed.deviceId,
+      accessToken: parsed.accessToken,
+      ...(typeof parsed.refreshToken === 'string' && parsed.refreshToken ? { refreshToken: parsed.refreshToken } : {}),
+      ...(typeof parsed.accessTokenExpiresAt === 'number' ? { accessTokenExpiresAt: parsed.accessTokenExpiresAt } : {}),
+      rememberMe: true,
+      ...(typeof parsed.createdAt === 'number' ? { createdAt: parsed.createdAt } : {}),
+      ...(typeof parsed.lastActiveAt === 'number' ? { lastActiveAt: parsed.lastActiveAt } : {}),
+      sessionExpiresAt: parsed.sessionExpiresAt,
+    }
+  } catch {
+    return null
+  }
+}
+
+export function clearPersistentRememberedSession(
+  sharedStorage: StorageLike | null | undefined = defaultLocalStorage(),
+): void {
+  try {
+    sharedStorage?.removeItem(REMEMBERED_SESSION_STORAGE_KEY)
+  } catch {
+    // Ignore storage removal failures.
+  }
+}
+
+export function loadInitialSession(
+  storage: { sessionStorage?: StorageLike | null; localStorage?: StorageLike | null } = {},
+  now = Date.now(),
+): SyncedSessionTokens | null {
+  const tabStore = storage.sessionStorage !== undefined
+    ? storage.sessionStorage
+    : (() => { try { return typeof sessionStorage !== 'undefined' ? sessionStorage : null } catch { return null } })()
+  const sharedStore = storage.localStorage !== undefined ? storage.localStorage : defaultLocalStorage()
+
+  if (tabStore) {
+    try {
+      const value = tabStore.getItem(SESSION_STORAGE_KEY)
+      if (value) {
+        const parsed = JSON.parse(value) as Partial<SyncedSessionTokens>
+        if (parsed.rememberMe && typeof parsed.sessionExpiresAt === 'number' && parsed.sessionExpiresAt <= now) {
+          tabStore.removeItem(SESSION_STORAGE_KEY)
+          clearPersistentRememberedSession(sharedStore)
+          return null
+        }
+        if (
+          typeof parsed.userId === 'string' && parsed.userId
+          && typeof parsed.deviceId === 'string' && parsed.deviceId
+          && typeof parsed.accessToken === 'string' && parsed.accessToken
+          && typeof parsed.homeserver === 'string' && parsed.homeserver
+        ) {
+          return parsed as SyncedSessionTokens
+        }
+      }
+    } catch {
+      // Fall through to persistent remembered session lookup.
+    }
+  }
+
+  const remembered = loadPersistentRememberedSession(sharedStore, now)
+  if (!remembered) return null
+  if (tabStore) {
+    try {
+      tabStore.setItem(SESSION_STORAGE_KEY, JSON.stringify(remembered))
+    } catch {
+      // Ignore restricted sessionStorage errors.
+    }
+    saveTabDeviceId(remembered.deviceId, tabStore)
+  }
+  return remembered
+}
+
+export async function isDeviceLockActiveInAnotherTab(
+  session: SessionIdentity,
+  locks: LockLike | null | undefined = defaultLocks(),
+  sharedStorage: StorageLike | null | undefined = defaultLocalStorage(),
+  now = Date.now(),
+): Promise<boolean> {
+  const key = sessionCoordinationKey(session)
+  if (locks) {
+    try {
+      return await locks.request(`${CLIENT_LOCK_PREFIX}${key}`, { mode: 'exclusive', ifAvailable: true }, (lock) => lock === null)
+    } catch {
+      return false
+    }
+  }
+  if (sharedStorage) {
+    try {
+      const raw = sharedStorage.getItem(`${FALLBACK_LEASE_PREFIX}${key}`)
+      if (!raw) return false
+      const parsed = JSON.parse(raw) as { expiresAt?: number }
+      return typeof parsed.expiresAt === 'number' && parsed.expiresAt > now
+    } catch {
+      return false
+    }
+  }
+  return false
+}
+
+/**
+ * Choose a Matrix device ID for login/registration:
+ * - Reuse the account's remembered device ID when `reuseRememberedDevice` is true AND no other tab
+ *   currently owns that device's active Matrix client lock (preserving crypto store across restarts/expiry).
+ * - Otherwise allocate/reuse this tab's isolated `sessionStorage` device ID so active tabs never collide.
+ */
+export async function resolveLoginDeviceId(options: {
+  homeserver: string
+  usernameOrUserId: string
+  reuseRememberedDevice?: boolean
+  tabStorage?: StorageLike | null
+  sharedStorage?: StorageLike | null
+  locks?: LockLike | null
+}): Promise<string> {
+  const tabStorage = options.tabStorage === undefined
+    ? (typeof sessionStorage !== 'undefined' ? sessionStorage : null)
+    : options.tabStorage
+  const sharedStorage = options.sharedStorage === undefined ? defaultLocalStorage() : options.sharedStorage
+  if (options.reuseRememberedDevice) {
+    const rememberedInfo = getRememberedDeviceInfoForUser(options.homeserver, options.usernameOrUserId, sharedStorage)
+    if (rememberedInfo) {
+      const normalizedUser = options.usernameOrUserId.trim().startsWith('@')
+        ? options.usernameOrUserId.trim()
+        : rememberedInfo.userId ?? `@${options.usernameOrUserId.trim()}:localhost`
+      const inUseElsewhere = await isDeviceLockActiveInAnotherTab(
+        { homeserver: options.homeserver, userId: normalizedUser, deviceId: rememberedInfo.deviceId },
+        options.locks,
+        sharedStorage,
+      )
+      if (!inUseElsewhere) {
+        saveTabDeviceId(rememberedInfo.deviceId, tabStorage)
+        return rememberedInfo.deviceId
+      }
+    }
+  }
+  return getOrCreateTabDeviceId(tabStorage)
 }
 
 /**

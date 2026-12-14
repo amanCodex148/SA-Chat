@@ -215,3 +215,101 @@ def test_auth_rate_limiting_temporary_window_and_redis_fail_safe(test_env, monke
     outage = client.post("/api/v1/auth/login", json={"email": "carol@example.com", "password": "StrongPassword123!"})
     assert outage.status_code == 503
     assert "redis" not in outage.json()["detail"].lower() or "rate limiting" in outage.json()["detail"].lower()
+
+
+def test_remember_me_cookie_lifetime_and_session_manager_endpoints(test_env):
+    seed_user(test_env, email="dave@example.com", password="StrongPassword123!")
+    seed_user(test_env, email="erin@example.com", password="StrongPassword123!")
+    client = test_env["client"]
+
+    # Remember-me false -> browser session cookie (no Max-Age) and shorter bounded server expiry.
+    client.cookies.clear()
+    short_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "dave@example.com",
+            "password": "StrongPassword123!",
+            "remember_me": False,
+            "device_name": "Temporary Tab",
+            "platform": "Desktop Web",
+        },
+    )
+    assert short_login.status_code == 200
+    short_cookie_header = "; ".join(short_login.headers.get_list("set-cookie"))
+    assert "Max-Age=" not in short_cookie_header
+    short_access = short_login.json()["access_token"]
+
+    # Remember-me true -> persistent Max-Age cookie and longer bounded server expiry.
+    client.cookies.clear()
+    long_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "dave@example.com",
+            "password": "StrongPassword123!",
+            "remember_me": True,
+            "device_name": "Phone Browser",
+            "platform": "Android Chrome",
+        },
+    )
+    assert long_login.status_code == 200
+    long_cookie_header = "; ".join(long_login.headers.get_list("set-cookie"))
+    assert f"Max-Age={settings.refresh_token_days * 86400}" in long_cookie_header
+    long_access = long_login.json()["access_token"]
+
+    # Third session for revoke-one test.
+    client.cookies.clear()
+    extra_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "dave@example.com",
+            "password": "StrongPassword123!",
+            "remember_me": True,
+            "device_name": "Tablet Browser",
+        },
+    )
+    assert extra_login.status_code == 200
+    extra_access = extra_login.json()["access_token"]
+
+    # Another user must never see or revoke Dave's sessions.
+    client.cookies.clear()
+    erin_login = client.post("/api/v1/auth/login", json={"email": "erin@example.com", "password": "StrongPassword123!"})
+    erin_access = erin_login.json()["access_token"]
+
+    listed = client.get("/api/v1/auth/sessions", headers={"Authorization": f"Bearer {long_access}"})
+    assert listed.status_code == 200
+    sessions = listed.json()
+    assert len(sessions) == 3
+    current = next(item for item in sessions if item["is_current"])
+    assert current["remember_me"] is True
+    assert current["device_name"] == "Phone Browser"
+    assert current["platform"] == "Android Chrome"
+    assert current["status"] == "active"
+
+    temp_session = next(item for item in sessions if item["device_name"] == "Temporary Tab")
+    assert temp_session["remember_me"] is False
+
+    # Cross-user revoke fails cleanly.
+    cross_revoke = client.delete(
+        f"/api/v1/auth/sessions/{temp_session['session_id']}",
+        headers={"Authorization": f"Bearer {erin_access}"},
+    )
+    assert cross_revoke.status_code == 404
+
+    # Single-session revoke kills only Temporary Tab.
+    revoke_one = client.delete(
+        f"/api/v1/auth/sessions/{temp_session['session_id']}",
+        headers={"Authorization": f"Bearer {long_access}"},
+    )
+    assert revoke_one.status_code == 204
+    assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {short_access}"}).status_code == 401
+    assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {extra_access}"}).status_code == 200
+
+    # Sign out other sessions kills Tablet Browser while keeping current Phone Browser alive.
+    revoke_others = client.post(
+        "/api/v1/auth/sessions/revoke-others",
+        headers={"Authorization": f"Bearer {long_access}"},
+    )
+    assert revoke_others.status_code == 200
+    assert revoke_others.json()["revoked_count"] >= 1
+    assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {extra_access}"}).status_code == 401
+    assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {long_access}"}).status_code == 200

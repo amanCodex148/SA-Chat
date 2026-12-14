@@ -10,6 +10,7 @@ import {
   computeNextRefreshDelayMs,
   connectMatrix,
   deriveSyncTransitionState,
+  expireLocalAuthSession,
   getCryptoDatabasePrefix,
   getSavedSession,
   isSessionExpiredError,
@@ -21,11 +22,21 @@ import {
   shouldRefreshOnReconnect,
   signOutMatrix,
 } from '../src/matrixChat.ts'
+import { revokeOtherMatrixDevices } from '../src/matrixDevices.ts'
 import {
   clearDeviceIdentifiers,
   getOrCreateTabDeviceId,
+  getRememberedDeviceIdForUser,
   LEGACY_DEVICE_KEY,
+  loadInitialSession,
+  loadPersistentRememberedSession,
   MatrixTabCoordinator,
+  REMEMBERED_DEVICES_STORAGE_KEY,
+  REMEMBERED_SESSION_MAX_LIFETIME_MS,
+  REMEMBERED_SESSION_STORAGE_KEY,
+  rememberDeviceIdForUser,
+  resolveLoginDeviceId,
+  sessionCoordinationKey,
   SESSION_STORAGE_KEY,
   TAB_DEVICE_KEY,
 } from '../src/tabCoordinator.ts'
@@ -704,4 +715,192 @@ test('deriveSyncTransitionState restores cryptoReady when sync resumes from ERRO
   const stopped = deriveSyncTransitionState('ERROR', 'STOPPED', false)
   assert.equal(stopped.syncStatus, 'offline')
   assert.equal(stopped.terminalStop, true)
+})
+
+test('Remember me persists bounded allow-listed session across browser restarts without storing secrets', () => {
+  const { sessionMap, localMap } = setupBrowserEnv()
+  const now = 1_700_000_000_000
+  const rememberedSession = {
+    userId: '@alice:example.test',
+    deviceId: 'SAWEB_KEEPME',
+    accessToken: 'access-1',
+    refreshToken: 'refresh-1',
+    accessTokenExpiresAt: now + 300_000,
+    homeserver: 'https://chat.example.test',
+    rememberMe: true,
+    createdAt: now,
+    lastActiveAt: now,
+    sessionExpiresAt: now + 999 * 24 * 60 * 60 * 1000, // exceeds max lifetime -> must clamp
+    password: 'SHOULD_NEVER_PERSIST',
+    recoveryKey: 'SHOULD_NEVER_PERSIST',
+    passphrase: 'SHOULD_NEVER_PERSIST',
+  }
+
+  saveSession(rememberedSession)
+  const rawStored = localMap.getItem(REMEMBERED_SESSION_STORAGE_KEY)
+  assert.ok(rawStored)
+  assert.equal(rawStored.includes('SHOULD_NEVER_PERSIST'), false)
+  const parsedStored = JSON.parse(rawStored)
+  assert.equal(parsedStored.rememberMe, true)
+  assert.equal(parsedStored.deviceId, 'SAWEB_KEEPME')
+  assert.ok(parsedStored.sessionExpiresAt <= parsedStored.createdAt + REMEMBERED_SESSION_MAX_LIFETIME_MS)
+  assert.equal(getRememberedDeviceIdForUser('https://chat.example.test', '@alice:example.test', localMap), 'SAWEB_KEEPME')
+
+  // Simulate ordinary browser close/reopen (new empty sessionStorage, existing localStorage)
+  const freshTabStorage = createMemoryStorage()
+  globalThis.sessionStorage = freshTabStorage
+  const restored = loadInitialSession({ sessionStorage: freshTabStorage, localStorage: localMap }, now + 10_000)
+  assert.ok(restored)
+  assert.equal(restored.deviceId, 'SAWEB_KEEPME')
+  assert.equal(restored.accessToken, 'access-1')
+  assert.equal(freshTabStorage.getItem(TAB_DEVICE_KEY), 'SAWEB_KEEPME')
+  assert.ok(freshTabStorage.getItem(SESSION_STORAGE_KEY))
+
+  // Saving a session-only session clears prior remembered session and does not survive sessionStorage clear
+  saveSession({
+    userId: '@alice:example.test',
+    deviceId: 'SAWEB_EPHEMERAL',
+    accessToken: 'access-2',
+    homeserver: 'https://chat.example.test',
+    rememberMe: false,
+  })
+  assert.equal(localMap.getItem(REMEMBERED_SESSION_STORAGE_KEY), null)
+  const tab2Storage = createMemoryStorage()
+  assert.equal(loadInitialSession({ sessionStorage: tab2Storage, localStorage: localMap }), null)
+  assert.ok(sessionMap)
+})
+
+test('expired remembered sessions invalidate tokens cleanly while expireLocalAuthSession preserves crypto store and remembered device ID', async () => {
+  const { localMap } = setupBrowserEnv()
+  const expiredSession = {
+    userId: '@alice:example.test',
+    deviceId: 'SAWEB_PRESERVED',
+    accessToken: 'expired-tok',
+    refreshToken: 'expired-ref',
+    homeserver: 'https://chat.example.test',
+    rememberMe: true,
+    createdAt: 1_000,
+    lastActiveAt: 2_000,
+    sessionExpiresAt: 5_000,
+  }
+  localMap.setItem(REMEMBERED_SESSION_STORAGE_KEY, JSON.stringify(expiredSession))
+  rememberDeviceIdForUser('https://chat.example.test', '@alice:example.test', 'SAWEB_PRESERVED', localMap)
+
+  // Past sessionExpiresAt -> null and purges remembered tokens
+  assert.equal(loadPersistentRememberedSession(localMap, 6_000), null)
+  assert.equal(localMap.getItem(REMEMBERED_SESSION_STORAGE_KEY), null)
+
+  let clearStoresCalled = 0
+  const fakeClient = {
+    getUserId: () => '@alice:example.test',
+    getDeviceId: () => 'SAWEB_PRESERVED',
+    getHomeserverUrl: () => 'https://chat.example.test',
+    stopClient: () => {},
+    removeAllListeners: () => {},
+    clearStores: async () => { clearStoresCalled += 1 },
+  }
+
+  // Natural session expiration preserves local Rust Crypto store & remembered device ID
+  await expireLocalAuthSession(fakeClient, expiredSession)
+  assert.equal(clearStoresCalled, 0)
+  assert.equal(getRememberedDeviceIdForUser('https://chat.example.test', '@alice:example.test', localMap), 'SAWEB_PRESERVED')
+
+  // Explicit clearLocalSessionState / logout clears crypto store & remembered device ID
+  await clearLocalSessionState(fakeClient, expiredSession, { clearScheduledMessages: false, clearDeviceId: true })
+  assert.equal(clearStoresCalled, 1)
+  assert.equal(getRememberedDeviceIdForUser('https://chat.example.test', '@alice:example.test', localMap), null)
+})
+
+test('resolveLoginDeviceId reuses remembered device ID only when not actively locked by another tab', async () => {
+  const { sessionMap, localMap } = setupBrowserEnv()
+  rememberDeviceIdForUser('https://chat.example.test', '@alice:example.test', 'SAWEB_PRIMARY', localMap)
+  const locks = createFakeWebLocks()
+
+  // Unlocked remembered device is reused safely across browser restarts (even when signing in with bare localpart)
+  const reused = await resolveLoginDeviceId({
+    homeserver: 'https://chat.example.test',
+    usernameOrUserId: 'alice',
+    reuseRememberedDevice: true,
+    tabStorage: sessionMap,
+    sharedStorage: localMap,
+    locks,
+  })
+  assert.equal(reused, 'SAWEB_PRIMARY')
+
+  // Acquire an active Web Lock representing another open tab using SAWEB_PRIMARY
+  const secondTabStorage = createMemoryStorage()
+  const lockKey = sessionCoordinationKey({
+    homeserver: 'https://chat.example.test',
+    userId: '@alice:example.test',
+    deviceId: 'SAWEB_PRIMARY',
+  })
+  let releaseLock
+  const lockHeld = new Promise((resolve) => {
+    void locks.request(
+      `sa-chat:client:${lockKey}`,
+      { mode: 'exclusive' },
+      () => new Promise((r) => { releaseLock = r; resolve() }),
+    )
+  })
+  await lockHeld
+
+  const freshDevice = await resolveLoginDeviceId({
+    homeserver: 'https://chat.example.test',
+    usernameOrUserId: 'alice',
+    reuseRememberedDevice: true,
+    tabStorage: secondTabStorage,
+    sharedStorage: localMap,
+    locks,
+  })
+  assert.notEqual(freshDevice, 'SAWEB_PRIMARY')
+  assert.match(freshDevice, /^SAWEB_/)
+  assert.ok(localMap.getItem(REMEMBERED_DEVICES_STORAGE_KEY))
+  releaseLock()
+})
+
+test('revokeOtherMatrixDevices signs out other devices via UIA while strictly excluding currentDeviceId', async () => {
+  let deletedBatch = null
+  const refreshedUsers = []
+  const fakeClient = {
+    deleteMultipleDevices: async (deviceIds, auth) => {
+      if (!auth) {
+        throw Object.assign(new Error('UIA required'), {
+          httpStatus: 401,
+          data: { flows: [{ stages: ['m.login.password'] }], session: 'uia-1' },
+        })
+      }
+      deletedBatch = { deviceIds, auth }
+    },
+    getCrypto: () => ({
+      getUserDeviceInfo: async (users) => {
+        refreshedUsers.push(...users)
+        return new Map()
+      },
+    }),
+  }
+
+  const revoked = await revokeOtherMatrixDevices(
+    fakeClient,
+    '@alice:example.test',
+    'CURRENT_DEV',
+    ['CURRENT_DEV', 'OTHER_1', 'OTHER_2', 'OTHER_1'],
+    async () => 'CorrectPass!',
+  )
+
+  assert.deepEqual(revoked, ['OTHER_1', 'OTHER_2'])
+  assert.deepEqual(deletedBatch?.deviceIds, ['OTHER_1', 'OTHER_2'])
+  assert.equal(deletedBatch?.auth?.type, 'm.login.password')
+  assert.deepEqual(refreshedUsers, ['@alice:example.test'])
+
+  // If only current device exists, no deletion call or prompt happens
+  deletedBatch = null
+  const none = await revokeOtherMatrixDevices(
+    fakeClient,
+    '@alice:example.test',
+    'CURRENT_DEV',
+    ['CURRENT_DEV'],
+    async () => { throw new Error('Should not prompt when no other devices exist') },
+  )
+  assert.deepEqual(none, [])
+  assert.equal(deletedBatch, null)
 })

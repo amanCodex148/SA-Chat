@@ -1,16 +1,122 @@
 import * as sdk from 'matrix-js-sdk'
 import { decryptAttachment, encryptAttachment } from 'matrix-encrypt-attachment'
 import type { IEncryptedFile } from 'matrix-encrypt-attachment'
-import { isSecureOrTestContext } from './transportSecurity'
-import { attachSecretStorageKeyStore, MatrixSecretStorageKeyStore, clearSecretStorageKeyStore } from './matrixSecretStorage'
+import { isSecureOrTestContext } from './transportSecurity.ts'
+import { attachSecretStorageKeyStore, MatrixSecretStorageKeyStore, clearSecretStorageKeyStore } from './matrixSecretStorage.ts'
+import { clearScheduledMessages } from './scheduledMessages.ts'
+import {
+  clearDeviceIdentifiers,
+  cryptoDatabasePrefixFor,
+  getOrCreateTabDeviceId,
+  SESSION_STORAGE_KEY,
+  saveTabDeviceId,
+  type MatrixTabCoordinator,
+} from './tabCoordinator.ts'
 
 export type MatrixSession = {
   userId: string
   accessToken: string
   refreshToken?: string
+  accessTokenExpiresAt?: number
   deviceId: string
   homeserver: string
 }
+
+export class SessionExpiredError extends Error {
+  constructor(message = 'Your SA Chat session expired. Please sign in again. Your conversations remain on the homeserver.') {
+    super(message)
+    this.name = 'SessionExpiredError'
+  }
+}
+
+export function isSessionExpiredError(error: unknown): boolean {
+  if (error instanceof SessionExpiredError) return true
+  if (!error || typeof error !== 'object') return false
+  const candidate = error as { errcode?: string; httpStatus?: number; data?: { errcode?: string } }
+  const errcode = candidate.errcode ?? candidate.data?.errcode
+  return errcode === 'M_UNKNOWN_TOKEN' || errcode === 'M_USER_DEACTIVATED' || candidate.httpStatus === 401
+}
+
+export type ConnectMatrixOptions = {
+  coordinator?: MatrixTabCoordinator
+  onTokenRefresh?: (session: MatrixSession) => void
+  createClientFn?: typeof sdk.createClient
+}
+
+export type RefreshSessionOptions = {
+  coordinator?: MatrixTabCoordinator
+  onTokenRefresh?: (session: MatrixSession) => void
+  force?: boolean
+}
+
+export type LoggedOutRecoveryResult =
+  | { recovered: true; session: MatrixSession }
+  | { recovered: false; error: unknown }
+
+export type SyncTransitionState = {
+  syncStatus: 'connected' | 'offline' | null
+  cryptoReady: boolean | null
+  authReady: boolean
+  recoveredFromDrop: boolean
+  refreshSecurityStatus: boolean
+  terminalStop: boolean
+}
+
+/**
+ * Derive React connection and crypto readiness updates across Matrix `SyncState` transitions,
+ * restoring `cryptoReady` cleanly when sync resumes into `SYNCING` after `ERROR` or `RECONNECTING`.
+ */
+export function deriveSyncTransitionState(
+  previousState: sdk.SyncState | string | null,
+  nextState: sdk.SyncState | string,
+  cryptoAvailable: boolean,
+): SyncTransitionState {
+  const recoveredFromDrop = (previousState === 'RECONNECTING' || previousState === 'ERROR')
+    && (nextState === 'PREPARED' || nextState === 'SYNCING')
+
+  if (nextState === 'PREPARED' || nextState === 'SYNCING') {
+    return {
+      syncStatus: 'connected',
+      cryptoReady: cryptoAvailable,
+      authReady: true,
+      recoveredFromDrop,
+      refreshSecurityStatus: nextState === 'PREPARED' || recoveredFromDrop,
+      terminalStop: false,
+    }
+  }
+
+  if (nextState === 'RECONNECTING' || nextState === 'ERROR' || nextState === 'STOPPED') {
+    return {
+      syncStatus: 'offline',
+      cryptoReady: false,
+      authReady: true,
+      recoveredFromDrop: false,
+      refreshSecurityStatus: false,
+      terminalStop: nextState === 'STOPPED',
+    }
+  }
+
+  return {
+    syncStatus: null,
+    cryptoReady: null,
+    authReady: false,
+    recoveredFromDrop: false,
+    refreshSecurityStatus: false,
+    terminalStop: false,
+  }
+}
+
+export type SignOutResult = {
+  serverLoggedOut: boolean
+  storesCleared: boolean
+  scheduledClearedCount: number
+  warnings: string[]
+}
+
+const DEFAULT_REFRESH_INTERVAL_MS = 3 * 60 * 1000
+const MIN_REFRESH_INTERVAL_MS = 15 * 1000
+const RECONNECT_REFRESH_BUFFER_MS = 120 * 1000
+const inFlightRefreshes = new WeakMap<sdk.MatrixClient, Promise<MatrixSession>>()
 
 export type ChatMessage = {
   id: string
@@ -25,8 +131,7 @@ export type ChatMessage = {
   read?: boolean
 }
 
-const STORAGE_KEY = 'sa-chat.matrix-session'
-const DEVICE_KEY = 'sa-chat.device-id'
+const STORAGE_KEY = SESSION_STORAGE_KEY
 export const MatrixEvents = {
   Sync: sdk.ClientEvent.Sync,
   Event: sdk.ClientEvent.Event,
@@ -36,6 +141,7 @@ export const MatrixEvents = {
   Receipt: sdk.RoomEvent.Receipt,
   Decrypted: sdk.MatrixEventEvent.Decrypted,
   Typing: sdk.RoomMemberEvent.Typing,
+  SessionLoggedOut: sdk.HttpApiEvent.SessionLoggedOut,
 }
 
 function requireSecureContext() {
@@ -55,98 +161,205 @@ export function getSavedSession(): MatrixSession | null {
   } catch { return null }
 }
 
-function saveSession(session: MatrixSession) {
+export function saveSession(session: MatrixSession) {
   sessionStorage.setItem(STORAGE_KEY, JSON.stringify(session))
-  localStorage.setItem(DEVICE_KEY, session.deviceId)
+  saveTabDeviceId(session.deviceId)
 }
 
 export function clearSavedSession() {
   sessionStorage.removeItem(STORAGE_KEY)
 }
 
-function deviceId() {
-  const saved = localStorage.getItem(DEVICE_KEY)
-  if (saved) return saved
-  // randomUUID is restricted to secure contexts; getRandomValues still works
-  // on a plain HTTP LAN origin and remains cryptographically strong.
-  const random = new Uint8Array(10)
-  crypto.getRandomValues(random)
-  const created = `SAWEB_${Array.from(random, (value) => value.toString(16).padStart(2, '0')).join('')}`
-  localStorage.setItem(DEVICE_KEY, created)
-  return created
+export function getCryptoDatabasePrefix(session: Pick<MatrixSession, 'userId' | 'deviceId'>): string {
+  return cryptoDatabasePrefixFor(session)
 }
 
-export async function connectMatrix(session: MatrixSession) {
+export function computeNextRefreshDelayMs(session: Pick<MatrixSession, 'accessTokenExpiresAt'>, now = Date.now()): number {
+  if (typeof session.accessTokenExpiresAt !== 'number' || !Number.isFinite(session.accessTokenExpiresAt)) {
+    return DEFAULT_REFRESH_INTERVAL_MS
+  }
+  const remaining = session.accessTokenExpiresAt - now
+  if (remaining <= 10_000) return 1_000
+  if (remaining <= 60_000) return Math.max(2_000, Math.floor(remaining * 0.5))
+  return Math.min(DEFAULT_REFRESH_INTERVAL_MS, Math.max(MIN_REFRESH_INTERVAL_MS, Math.floor(remaining * 0.65)))
+}
+
+export function shouldRefreshOnReconnect(session: Pick<MatrixSession, 'refreshToken' | 'accessTokenExpiresAt'>, now = Date.now()): boolean {
+  if (!session.refreshToken) return false
+  if (typeof session.accessTokenExpiresAt !== 'number' || !Number.isFinite(session.accessTokenExpiresAt)) return true
+  return session.accessTokenExpiresAt - now <= RECONNECT_REFRESH_BUFFER_MS
+}
+
+function expiresAtFromLifetimeMs(expiresInMs?: number, now = Date.now()): number | undefined {
+  if (typeof expiresInMs === 'number' && Number.isFinite(expiresInMs) && expiresInMs > 0) {
+    return now + expiresInMs
+  }
+  return undefined
+}
+
+export async function connectMatrix(session: MatrixSession, options: ConnectMatrixOptions = {}) {
   requireSecureContext()
+  let activeSession = session
   const secretStorageKeyStore = new MatrixSecretStorageKeyStore()
-  const client = sdk.createClient({
+  const makeClient = options.createClientFn ?? sdk.createClient
+  const client = makeClient({
     baseUrl: session.homeserver || matrixBaseUrl(),
     accessToken: session.accessToken,
     refreshToken: session.refreshToken,
+    onTokenRefresh: (tokens) => {
+      const updated: MatrixSession = {
+        ...activeSession,
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken ?? activeSession.refreshToken,
+        ...(tokens.expiry ? { accessTokenExpiresAt: tokens.expiry.getTime() } : {}),
+      }
+      activeSession = updated
+      saveSession(updated)
+      options.onTokenRefresh?.(updated)
+    },
     userId: session.userId,
     deviceId: session.deviceId,
     verificationMethods: ['m.sas.v1'],
     cryptoCallbacks: secretStorageKeyStore.callbacks,
   })
   attachSecretStorageKeyStore(client, secretStorageKeyStore)
-  if (session.refreshToken) {
-    try {
-      const refreshed = await client.refreshToken(session.refreshToken)
-      session = { ...session, accessToken: refreshed.access_token, refreshToken: refreshed.refresh_token }
-      client.setAccessToken(refreshed.access_token)
-      client.http.opts.refreshToken = refreshed.refresh_token
-      saveSession(session)
-    } catch (error) {
-      const errcode = (error as { errcode?: string })?.errcode
-      if (errcode === 'M_UNKNOWN_TOKEN') {
-        throw new Error('Your SA Chat session expired. Please sign in again. Your conversations remain on the homeserver.')
-      }
-      throw error
-    }
-  } else {
-    try {
-      await client.whoami()
-    } catch (error) {
-      if ((error as { errcode?: string })?.errcode === 'M_UNKNOWN_TOKEN') {
-        throw new Error('Your SA Chat session expired. Please sign in again. Your conversations remain on the homeserver.')
-      }
-      throw error
-    }
-  }
-  const storageId = `${session.userId}-${session.deviceId}`.replace(/[^a-zA-Z0-9_-]/g, '_')
   try {
-    await client.initRustCrypto({ cryptoDatabasePrefix: `sa-chat-${storageId}` })
+    if (activeSession.refreshToken) {
+      const nearExpiry = typeof activeSession.accessTokenExpiresAt !== 'number'
+        || activeSession.accessTokenExpiresAt - Date.now() <= 60_000
+      if (nearExpiry) {
+        activeSession = await refreshMatrixSession(client, activeSession, {
+          coordinator: options.coordinator,
+          onTokenRefresh: options.onTokenRefresh,
+        })
+      } else {
+        try {
+          await client.whoami()
+        } catch (error) {
+          if (isSessionExpiredError(error)) {
+            activeSession = await refreshMatrixSession(client, activeSession, {
+              coordinator: options.coordinator,
+              onTokenRefresh: options.onTokenRefresh,
+              force: true,
+            })
+          } else {
+            throw error
+          }
+        }
+      }
+    } else {
+      try {
+        await client.whoami()
+      } catch (error) {
+        if (isSessionExpiredError(error)) {
+          throw new SessionExpiredError()
+        }
+        throw error
+      }
+    }
+    await client.initRustCrypto({ cryptoDatabasePrefix: getCryptoDatabasePrefix(activeSession) })
   } catch (error) {
+    try { client.stopClient() } catch { /* ignore teardown failures */ }
     clearSecretStorageKeyStore(client)
     throw error
   }
   return client
 }
 
-export async function refreshMatrixSession(client: sdk.MatrixClient, session: MatrixSession) {
-  const refreshToken = client.getRefreshToken() || session.refreshToken
-  if (!refreshToken) {
-    try { await client.whoami(); return session }
-    catch (error) {
-      if ((error as { errcode?: string })?.errcode === 'M_UNKNOWN_TOKEN') {
-        throw new Error('Your SA Chat session expired. Please sign in again. Your conversations remain on the homeserver.')
+export async function refreshMatrixSession(
+  client: sdk.MatrixClient,
+  session: MatrixSession,
+  options: RefreshSessionOptions = {},
+): Promise<MatrixSession> {
+  const existing = inFlightRefreshes.get(client)
+  if (existing) return await existing
+
+  const execute = async (): Promise<MatrixSession> => {
+    const saved = getSavedSession()
+    const matchingSaved = saved && saved.userId === session.userId && saved.deviceId === session.deviceId ? saved : null
+    if (
+      !options.force
+      && matchingSaved?.refreshToken
+      && matchingSaved.refreshToken !== session.refreshToken
+      && typeof matchingSaved.accessTokenExpiresAt === 'number'
+      && matchingSaved.accessTokenExpiresAt - Date.now() > 60_000
+    ) {
+      client.setAccessToken(matchingSaved.accessToken)
+      if (client.http?.opts) client.http.opts.refreshToken = matchingSaved.refreshToken
+      options.onTokenRefresh?.(matchingSaved)
+      return matchingSaved
+    }
+
+    const activeRefreshToken = matchingSaved?.refreshToken || client.getRefreshToken() || session.refreshToken
+    if (!activeRefreshToken) {
+      try {
+        await client.whoami()
+        return matchingSaved ?? session
+      } catch (error) {
+        if (isSessionExpiredError(error)) {
+          throw new SessionExpiredError()
+        }
+        throw error
+      }
+    }
+
+    try {
+      const refreshed = await client.refreshToken(activeRefreshToken)
+      const accessTokenExpiresAt = expiresAtFromLifetimeMs(refreshed.expires_in_ms)
+      const next: MatrixSession = {
+        ...session,
+        accessToken: refreshed.access_token,
+        refreshToken: refreshed.refresh_token,
+        ...(accessTokenExpiresAt !== undefined ? { accessTokenExpiresAt } : {}),
+      }
+      client.setAccessToken(refreshed.access_token)
+      if (client.http?.opts) client.http.opts.refreshToken = refreshed.refresh_token
+      saveSession(next)
+      options.onTokenRefresh?.(next)
+      options.coordinator?.broadcastTokensUpdated(next)
+      return next
+    } catch (error) {
+      if (isSessionExpiredError(error)) {
+        throw new SessionExpiredError()
       }
       throw error
     }
   }
+
+  const runPromise = (options.coordinator ? options.coordinator.withRefreshLock(execute) : execute())
+    .finally(() => {
+      if (inFlightRefreshes.get(client) === runPromise) {
+        inFlightRefreshes.delete(client)
+      }
+    })
+  inFlightRefreshes.set(client, runPromise)
+  return await runPromise
+}
+
+/**
+ * Attempt single-flight refresh recovery when `HttpApiEvent.SessionLoggedOut` fires for a session
+ * with a refresh token, distinguishing recoverable access-token expiry from terminal revocation.
+ */
+export async function recoverSessionAfterLoggedOutEvent(
+  client: sdk.MatrixClient,
+  session: MatrixSession | null,
+  options: RefreshSessionOptions = {},
+): Promise<LoggedOutRecoveryResult> {
+  if (!session?.refreshToken && !client.getRefreshToken()) {
+    return { recovered: false, error: new SessionExpiredError() }
+  }
   try {
-    const refreshed = await client.refreshToken(refreshToken)
-    const next = { ...session, accessToken: refreshed.access_token, refreshToken: refreshed.refresh_token }
-    client.setAccessToken(refreshed.access_token)
-    client.http.opts.refreshToken = refreshed.refresh_token
-    saveSession(next)
-    return next
-  } catch (error) {
-    const errcode = (error as { errcode?: string })?.errcode
-    if (errcode === 'M_UNKNOWN_TOKEN') {
-      throw new Error('Your SA Chat session expired. Please sign in again. Your conversations remain on the homeserver.')
+    const effective = session ?? {
+      userId: client.getUserId() ?? '',
+      deviceId: client.getDeviceId() ?? '',
+      accessToken: client.getAccessToken() ?? '',
+      refreshToken: client.getRefreshToken() ?? undefined,
+      homeserver: matrixBaseUrl(),
     }
-    throw error
+    const next = await refreshMatrixSession(client, effective, { ...options, force: true })
+    return { recovered: true, session: next }
+  } catch (error) {
+    return { recovered: false, error }
   }
 }
 
@@ -157,11 +370,19 @@ export async function signInMatrix(username: string, password: string): Promise<
     type: 'm.login.password',
     identifier: { type: 'm.id.user', user: username.trim() },
     password,
-    device_id: deviceId(),
+    device_id: getOrCreateTabDeviceId(),
     initial_device_display_name: 'SA Chat Web',
     refresh_token: true,
-  })
-  const session = { userId: result.user_id, accessToken: result.access_token, refreshToken: result.refresh_token, deviceId: result.device_id, homeserver: matrixBaseUrl() }
+  }) as sdk.LoginResponse & { refresh_token?: string; expires_in_ms?: number }
+  const accessTokenExpiresAt = expiresAtFromLifetimeMs(result.expires_in_ms)
+  const session: MatrixSession = {
+    userId: result.user_id,
+    accessToken: result.access_token,
+    refreshToken: result.refresh_token,
+    ...(accessTokenExpiresAt !== undefined ? { accessTokenExpiresAt } : {}),
+    deviceId: result.device_id,
+    homeserver: matrixBaseUrl(),
+  }
   saveSession(session)
   return session
 }
@@ -172,6 +393,7 @@ export async function registerMatrix(username: string, password: string, display
   const request = {
     username: username.trim(),
     password,
+    device_id: getOrCreateTabDeviceId(),
     initial_device_display_name: 'SA Chat Web',
     refresh_token: true,
   }
@@ -195,12 +417,25 @@ export async function registerMatrix(username: string, password: string, display
     },
     requestEmailToken: async () => { throw new Error('Email verification is not configured for SA Chat.') },
   })
-  const result = await interactiveAuth.attemptAuth()
+  const result = await interactiveAuth.attemptAuth() as Awaited<ReturnType<typeof client.registerRequest>> & { refresh_token?: string; expires_in_ms?: number }
   if (!result.access_token || !result.device_id) throw new Error('The homeserver registered the account but did not return a usable device session.')
-  const session = { userId: result.user_id, accessToken: result.access_token, refreshToken: result.refresh_token, deviceId: result.device_id, homeserver: matrixBaseUrl() }
+  const accessTokenExpiresAt = expiresAtFromLifetimeMs(result.expires_in_ms)
+  const session: MatrixSession = {
+    userId: result.user_id,
+    accessToken: result.access_token,
+    refreshToken: result.refresh_token,
+    ...(accessTokenExpiresAt !== undefined ? { accessTokenExpiresAt } : {}),
+    deviceId: result.device_id,
+    homeserver: matrixBaseUrl(),
+  }
   saveSession(session)
   const authenticated = sdk.createClient({ baseUrl: session.homeserver, accessToken: session.accessToken, userId: session.userId, deviceId: session.deviceId })
-  await authenticated.setDisplayName(displayName.trim())
+  try {
+    await authenticated.setDisplayName(displayName.trim())
+  } finally {
+    authenticated.stopClient()
+    authenticated.removeAllListeners?.()
+  }
   return session
 }
 
@@ -443,7 +678,83 @@ export async function importEncryptedRoomKeys(client: sdk.MatrixClient, fileCont
   return keyCount
 }
 
-export async function signOutMatrix(client: sdk.MatrixClient) {
-  client.stopClient()
-  try { await client.logout() } finally { clearSavedSession() }
+export async function clearLocalSessionState(
+  client: sdk.MatrixClient | null,
+  session?: Pick<MatrixSession, 'userId' | 'deviceId'> | null,
+  options: { clearScheduledMessages?: boolean; clearDeviceId?: boolean } = {},
+): Promise<{ storesCleared: boolean; scheduledClearedCount: number; warnings: string[] }> {
+  const warnings: string[] = []
+  let storesCleared = false
+  let scheduledClearedCount = 0
+
+  const effectiveUserId = session?.userId || client?.getUserId() || ''
+  const effectiveDeviceId = session?.deviceId || client?.getDeviceId() || ''
+
+  if (client) {
+    try { client.stopClient() } catch { /* ignore stopClient error */ }
+    try { client.removeAllListeners?.() } catch { /* ignore listener teardown error */ }
+    clearSecretStorageKeyStore(client)
+    if (typeof client.clearStores === 'function') {
+      try {
+        const prefix = effectiveUserId && effectiveDeviceId
+          ? getCryptoDatabasePrefix({ userId: effectiveUserId, deviceId: effectiveDeviceId })
+          : undefined
+        await client.clearStores(prefix ? { cryptoDatabasePrefix: prefix } : undefined)
+        storesCleared = true
+      } catch (error) {
+        warnings.push(error instanceof Error ? error.message : 'Local encrypted device store could not be cleared completely.')
+      }
+    }
+  }
+
+  clearSavedSession()
+  if (options.clearDeviceId !== false) {
+    clearDeviceIdentifiers(undefined, undefined, effectiveDeviceId || undefined)
+  }
+
+  if (options.clearScheduledMessages !== false && effectiveUserId) {
+    try {
+      scheduledClearedCount = await clearScheduledMessages(effectiveUserId)
+    } catch (error) {
+      warnings.push(error instanceof Error ? error.message : 'Scheduled messages on this device could not be cleared.')
+    }
+  }
+
+  return { storesCleared, scheduledClearedCount, warnings }
+}
+
+export async function signOutMatrix(
+  client: sdk.MatrixClient,
+  session?: MatrixSession | null,
+  options: { skipServerLogout?: boolean; clearScheduledMessages?: boolean; coordinator?: MatrixTabCoordinator; reason?: string } = {},
+): Promise<SignOutResult> {
+  const warnings: string[] = []
+  let serverLoggedOut = false
+
+  if (!options.skipServerLogout) {
+    try {
+      await client.logout(true)
+      serverLoggedOut = true
+    } catch (error) {
+      if (!isSessionExpiredError(error)) {
+        warnings.push('Could not reach the homeserver to revoke the session remotely; local keys and session data were still cleared.')
+      }
+    }
+  }
+
+  const cleanup = await clearLocalSessionState(client, session, {
+    clearScheduledMessages: options.clearScheduledMessages !== false,
+    clearDeviceId: true,
+  })
+  warnings.push(...cleanup.warnings)
+
+  options.coordinator?.broadcastSessionTerminated(options.reason)
+  options.coordinator?.dispose()
+
+  return {
+    serverLoggedOut,
+    storesCleared: cleanup.storesCleared,
+    scheduledClearedCount: cleanup.scheduledClearedCount,
+    warnings,
+  }
 }

@@ -28,6 +28,31 @@ max_upload_size: 110M
 signing_key_path: /data/sa-chat.signing.key
 registration_shared_secret_path: /data/registration_shared_secret
 
+# Session & token lifecycle policy (Synapse v1.166.0).
+# Short-lived refreshable access tokens rotate smoothly via SA Chat's refresh engine
+# without disconnecting active users or prematurely invalidating existing sessions.
+refreshable_access_token_lifetime: 5m
+nonrefreshable_access_token_lifetime: 24h
+refresh_token_lifetime: 30d
+session_lifetime: 90d
+
+# Explicit authentication & messaging rate limits calibrated to deter brute force and
+# message spam while avoiding false lockouts behind local reverse proxies.
+rc_login:
+  address:
+    per_second: 0.17
+    burst_count: 5
+  account:
+    per_second: 0.17
+    burst_count: 5
+  failed_attempts:
+    per_second: 0.1
+    burst_count: 5
+
+rc_message:
+  per_second: 0.5
+  burst_count: 20
+
 enable_registration: true
 enable_registration_without_verification: false
 registration_requires_token: true

@@ -12,11 +12,11 @@
 .verification-section-heading small { color: #929292; font-size: 9px; line-height: 1.45; }
 .verification-muted { margin: 0; color: #a1a1aa; font-size: 10px; line-height: 1.55; }
 .verification-device-list { display: flex; flex-direction: column; gap: 6px; }
-.verification-device-row { display: grid; grid-template-columns: 30px minmax(0, 1fr) auto auto; align-items: center; gap: 8px; min-height: 48px; padding: 7px 8px; border: 1px solid #232323; border-radius: 9px; background: #0a0a0a; }
+.verification-device-row { display: grid; grid-template-columns: 30px minmax(0, 1fr) auto; align-items: start; gap: 8px 10px; min-height: 48px; padding: 9px 10px; border: 1px solid #232323; border-radius: 9px; background: #0a0a0a; }
 .verification-device-icon { display: grid; width: 28px; height: 28px; place-items: center; border: 1px solid #303030; border-radius: 8px; color: #a9b99e; }
 .verification-device-copy { display: flex; min-width: 0; flex-direction: column; gap: 3px; }
 .verification-device-copy strong { overflow: hidden; color: #e5e7eb; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
-.verification-device-copy small { overflow: hidden; color: #828282; font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
+.verification-device-copy small { color: #969c95; font-size: 8.5px; line-height: 1.4; white-space: normal; word-break: break-word; }
 .verification-device-status { display: inline-flex; align-items: center; gap: 5px; color: #ddb66a; font-size: 9px; white-space: nowrap; }
 .verification-device-status > span { display: flex; flex-direction: column; gap: 2px; }
 .verification-device-status strong { font-size: 9px; font-weight: 600; }
@@ -71,11 +71,24 @@
 .setup-actions { justify-content: space-between; }
 .setup-actions > .auth-submit { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .security-setup-complete { display: inline-flex; align-items: center; gap: 6px; color: #96bb8b; font-size: 10px; }
+.verification-device-item { display: flex; flex-direction: column; gap: 8px; }
+.verification-device-meta { display: block; word-break: break-word; }
+.verification-device-actions { grid-column: 2 / -1; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 6px; padding-top: 2px; }
+.verification-device-actions .chat-header-action { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px; font-size: 9px; }
+.verification-revoke-btn { color: #f1a7a1; border-color: #9b4f4a66; }
+.verification-device-rename { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px; background: #141914; border: 1px solid #2b352c; }
+.verification-device-rename input { flex: 1 1 180px; min-width: 0; height: 34px; border: 1px solid #354137; border-radius: 8px; padding: 0 10px; background: #0e110f; color: #eef2ee; font: 400 10px inherit; outline: 0; }
+.verification-device-rename input:focus { border-color: #829b76; box-shadow: 0 0 0 2px #829b7630; }
+.verification-device-rename .auth-submit { margin: 0; height: 32px; padding: 0 14px; }
+.verification-device-revoke-confirm { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: 10px; background: #261414; border: 1px solid #964b46; color: #f3b5b0; font-size: 9.5px; line-height: 1.5; }
+.verification-inline-prompt h3 { margin: 0; display: flex; align-items: center; gap: 7px; font-size: 11px; color: #f2f4f2; }
+.verification-inline-prompt code { color: #dce7d8; }
+.standby-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin: 12px 16px 0; padding: 12px 14px; border-radius: 12px; border: 1px solid #3a463c; background: #141915; color: #d8e2d7; font-size: 10px; line-height: 1.5; }
 @media (max-width: 600px) {
   .verification-scrim { align-items: end; padding: 0; }
   .verification-modal { width: 100%; max-height: 94dvh; padding: 18px 16px calc(18px + env(safe-area-inset-bottom)); border-radius: 18px 18px 0 0; }
   .verification-device-row { grid-template-columns: 28px minmax(0, 1fr) auto; }
-  .verification-device-row > .chat-header-action { grid-column: 2 / -1; justify-self: start; }
+  .verification-device-row > .chat-header-action, .verification-device-actions { grid-column: 2 / -1; justify-self: start; }
   .verification-device-status { font-size: 8px; }
   .verification-sas-emojis { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .verification-sas-emojis > span { min-height: 62px; }

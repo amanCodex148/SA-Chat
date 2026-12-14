@@ -13,18 +13,36 @@ type StoredKey = { id: 'encryption-key'; key: CryptoKey }
 
 const databaseName = 'sa-chat-scheduled-messages'
 let databasePromise: Promise<IDBDatabase> | undefined
+let cachedIndexedDb: IDBFactory | undefined
 
 function openDatabase() {
-  databasePromise ??= new Promise((resolve, reject) => {
+  if (cachedIndexedDb !== indexedDB) {
+    databasePromise = undefined
+    cachedIndexedDb = indexedDB
+  }
+  databasePromise ??= new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open(databaseName, 1)
     request.onupgradeneeded = () => {
       const database = request.result
       if (!database.objectStoreNames.contains('messages')) database.createObjectStore('messages', { keyPath: 'id' })
       if (!database.objectStoreNames.contains('keys')) database.createObjectStore('keys', { keyPath: 'id' })
     }
-    request.onsuccess = () => resolve(request.result)
-    request.onerror = () => reject(request.error ?? new Error('Could not open local scheduled-message storage.'))
-    request.onblocked = () => reject(new Error('Scheduled-message storage is blocked by another tab.'))
+    request.onsuccess = () => {
+      const db = request.result
+      db.onversionchange = () => {
+        db.close?.()
+        databasePromise = undefined
+      }
+      resolve(db)
+    }
+    request.onerror = () => {
+      databasePromise = undefined
+      reject(request.error ?? new Error('Could not open local scheduled-message storage.'))
+    }
+    request.onblocked = () => {
+      databasePromise = undefined
+      reject(new Error('Scheduled-message storage is blocked by another tab.'))
+    }
   })
   return databasePromise
 }
@@ -90,4 +108,36 @@ export async function loadScheduledMessages(userId: string) {
 export async function removeScheduledMessage(id: string) {
   const database = await openDatabase()
   await requestResult(database.transaction('messages', 'readwrite').objectStore('messages').delete(id))
+}
+
+/**
+ * Remove pending scheduled messages for a signed-out user (or all users when omitted)
+ * and purge the local AES wrapping key if no scheduled messages remain.
+ */
+export async function clearScheduledMessages(userId?: string): Promise<number> {
+  if (typeof indexedDB === 'undefined') return 0
+  const database = await openDatabase()
+  const records = await requestResult(database.transaction('messages', 'readonly').objectStore('messages').getAll()) as StoredItem[]
+  const targets = userId ? records.filter((record) => record.userId === userId) : records
+  if (!targets.length && records.length) {
+    database.close?.()
+    databasePromise = undefined
+    return 0
+  }
+  const transaction = database.transaction(['messages', 'keys'], 'readwrite')
+  const messageStore = transaction.objectStore('messages')
+  for (const record of targets) {
+    messageStore.delete(record.id)
+  }
+  if (targets.length === records.length) {
+    transaction.objectStore('keys').clear()
+  }
+  await new Promise<void>((resolve, reject) => {
+    transaction.oncomplete = () => resolve()
+    transaction.onerror = () => reject(transaction.error ?? new Error('Could not clear scheduled messages.'))
+    transaction.onabort = () => reject(transaction.error ?? new Error('Clearing scheduled messages was aborted.'))
+  })
+  database.close?.()
+  databasePromise = undefined
+  return targets.length
 }

@@ -4,12 +4,9 @@ import type {
   GeneratedSecretStorageKey,
   SecretStorageStatus,
 } from 'matrix-js-sdk/lib/crypto-api/index.js'
-import type { AuthDict, UIAuthCallback } from 'matrix-js-sdk/lib/interactive-auth.js'
 import type { SecretStorageKeyDescription } from 'matrix-js-sdk/lib/secret-storage.js'
-import { MatrixSecretStorageKeyStore } from './matrixSecretStorage.ts'
-import { decodeRecoveryKey } from 'matrix-js-sdk/lib/crypto-api/recovery-key.js'
-
-const PASSWORD_AUTH = 'm.login.password'
+import { MatrixSecretStorageKeyStore, unlockSecretStorageWithRecoveryPrompt } from './matrixSecretStorage.ts'
+import { createPasswordUiAuthCallback } from './matrixUia.ts'
 
 export type SecuritySetupStatus = {
   crossSigningReady: boolean
@@ -136,84 +133,22 @@ export class MatrixSecuritySetup {
     secretName: string,
     prompts: SecuritySetupPrompts,
   ): Promise<[string, Uint8Array<ArrayBuffer>] | null> {
-    const input = await prompts.requestRecoveryKey(secretName)
-    if (!input) return null
-    const defaultKey = await this.client.secretStorage.getKey()
-    if (!defaultKey) throw new Error('This account has no default Secret Storage key.')
-    const [keyId, keyInfo] = defaultKey
-    if (!Object.hasOwn(requestedKeys, keyId)) throw new Error('The account default recovery key was not requested by Matrix Secret Storage.')
-    let decoded: Uint8Array<ArrayBuffer>
-    try {
-      decoded = decodeRecoveryKey(input.trim())
-    } catch {
-      throw new Error('That recovery key format is invalid. Check all characters and try again.')
-    }
-    try {
-      if (!await this.client.secretStorage.checkKey(decoded, keyInfo)) throw new Error('That recovery key is incorrect.')
-      this.keyStore.cacheSecretStorageKey(keyId, keyInfo, decoded)
-      return [keyId, decoded.slice()]
-    } finally {
-      decoded.fill(0)
-    }
+    return await unlockSecretStorageWithRecoveryPrompt(
+      this.client,
+      this.keyStore,
+      requestedKeys,
+      secretName,
+      (name) => prompts.requestRecoveryKey(name),
+      { maxAttempts: 1 },
+    )
   }
 
-  private createPasswordAuthCallback(prompts: SecuritySetupPrompts): UIAuthCallback<void> {
-    return async (makeRequest) => {
-      try { return await makeRequest(null) }
-      catch (error) {
-        let currentError: unknown = error
-        let attemptError: string | undefined
-        for (let attempt = 0; attempt < 5; attempt += 1) {
-          const details = currentError as {
-            errcode?: unknown
-            httpStatus?: unknown
-            data?: { errcode?: unknown; error?: unknown; session?: unknown; flows?: Array<{ stages?: string[] }> }
-          }
-          const flows = details?.data?.flows
-          const isUiaChallenge = (details?.errcode === 'M_UNAUTHORIZED' || details?.errcode === 'M_FORBIDDEN' || details?.httpStatus === 401)
-            && Array.isArray(flows)
-          if (!isUiaChallenge) throw currentError
-          if (typeof details.data?.session !== 'string' || !details.data.session) {
-            throw new Error('The homeserver did not provide an interactive authentication session.')
-          }
-          const supportsDummyOnly = flows.some((flow) => flow.stages?.length === 1 && flow.stages[0] === 'm.login.dummy')
-          const supportsPassword = flows.some((flow) => flow.stages?.includes(PASSWORD_AUTH))
-          if (supportsDummyOnly && !attemptError) {
-            try {
-              return await makeRequest({ type: 'm.login.dummy', session: details.data.session })
-            } catch (dummyError) {
-              currentError = dummyError
-              continue
-            }
-          }
-          if (!supportsPassword) {
-            throw new Error('The homeserver requires an interactive authentication method SA Chat cannot complete. No authentication was bypassed.')
-          }
-          let password = await prompts.requestPassword(attemptError)
-          if (!password) throw new Error('Cross-signing setup was cancelled during homeserver authentication.')
-          const auth: AuthDict & { password?: string } = {
-            type: PASSWORD_AUTH,
-            identifier: { type: 'm.id.user', user: this.userId },
-            password,
-            session: details.data.session,
-          }
-          try {
-            return await makeRequest(auth)
-          } catch (retryError) {
-            currentError = retryError
-            const retryDetails = retryError as { errcode?: unknown; httpStatus?: unknown; data?: { errcode?: unknown; flows?: Array<{ stages?: string[] }> } }
-            const canRetry = (retryDetails?.httpStatus === 401 || retryDetails?.errcode === 'M_FORBIDDEN' || retryDetails?.data?.errcode === 'M_FORBIDDEN')
-              && Array.isArray(retryDetails?.data?.flows)
-            if (!canRetry) throw retryError
-            attemptError = 'Incorrect password. Please try again.'
-          } finally {
-            password = ''
-            auth.password = ''
-          }
-        }
-        throw currentError
-      }
-    }
+  private createPasswordAuthCallback(prompts: SecuritySetupPrompts) {
+    return createPasswordUiAuthCallback<void>(
+      this.userId,
+      (attemptError) => prompts.requestPassword(attemptError),
+      { cancelledMessage: 'Cross-signing setup was cancelled during homeserver authentication.' },
+    )
   }
 
   private requireCrypto() {

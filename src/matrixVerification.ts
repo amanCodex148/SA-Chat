@@ -10,6 +10,9 @@ import {
   type VerificationRequest,
   type Verifier,
 } from 'matrix-js-sdk/lib/crypto-api/verification.js'
+import { fetchMatrixDevicesMetadata, renameMatrixDevice, revokeMatrixDevice } from './matrixDevices.ts'
+import { getSecretStorageKeyStore, unlockSecretStorageWithRecoveryPrompt, type RecoveryKeyAttemptPrompt } from './matrixSecretStorage.ts'
+import type { PasswordPrompt } from './matrixUia.ts'
 
 export type VerificationDirection = 'incoming' | 'outgoing'
 
@@ -40,6 +43,8 @@ export type DeviceView = {
   userId: string
   deviceId: string
   displayName?: string
+  lastSeenIp?: string
+  lastSeenTs?: number
   isCurrent: boolean
   trust: DeviceTrust
   locallyVerified: boolean
@@ -93,6 +98,7 @@ type FlowRecord = {
 export type MatrixVerificationOptions = {
   isSecureContext?: () => boolean
   onSnapshot: (snapshot: MatrixVerificationSnapshot) => void
+  requestRecoveryKey?: RecoveryKeyAttemptPrompt
 }
 
 const SAS_METHOD = 'm.sas.v1'
@@ -138,6 +144,7 @@ export class MatrixVerificationService {
   private readonly ownDeviceId: string
   private readonly secureContext: () => boolean
   private readonly onSnapshot: (snapshot: MatrixVerificationSnapshot) => void
+  private readonly requestRecoveryKey?: RecoveryKeyAttemptPrompt
   private readonly requests = new Map<string, FlowRecord>()
   private readonly requestIds = new WeakMap<VerificationRequest, string>()
   private readonly dedupeIds = new Map<string, string>()
@@ -166,6 +173,7 @@ export class MatrixVerificationService {
     this.crypto = crypto
     this.secureContext = options.isSecureContext ?? defaultSecureContext
     this.onSnapshot = options.onSnapshot
+    this.requestRecoveryKey = options.requestRecoveryKey
     this.watchedUsers.add(ownUserId)
     this.logDiagnostic('service-created', {
       cryptoAvailable: true,
@@ -238,7 +246,7 @@ export class MatrixVerificationService {
       const hasServerIdentity = typeof this.crypto.userHasCrossSigningKeys === 'function'
         ? await this.crypto.userHasCrossSigningKeys(this.ownUserId, true).catch(() => false)
         : false
-      const [deviceMap, crossSigningReady, secretStorageReady, ownKeys] = await Promise.all([
+      const [deviceMap, crossSigningReady, secretStorageReady, ownKeys, ownServerDevices] = await Promise.all([
         this.crypto.getUserDeviceInfo(userIds, true),
         this.crypto.isCrossSigningReady().catch(() => false),
         typeof this.crypto.isSecretStorageReady === 'function'
@@ -247,6 +255,9 @@ export class MatrixVerificationService {
         typeof this.crypto.getUserCrossSigningKeys === 'function'
           ? this.crypto.getUserCrossSigningKeys(this.ownUserId).catch(() => null)
           : Promise.resolve(null),
+        typeof this.client.getDevices === 'function'
+          ? fetchMatrixDevicesMetadata(this.client).catch(() => new Map())
+          : Promise.resolve(new Map()),
       ])
       const users = await Promise.all(userIds.map(async (userId): Promise<UserDevicesView> => {
         let trust: UserTrustView | null = null
@@ -255,6 +266,10 @@ export class MatrixVerificationService {
         catch { error = 'Could not read this user’s verification status.' }
         const devices = [...(deviceMap.get(userId)?.values() ?? [])]
         const deviceViews = await Promise.all(devices.map(async (device): Promise<DeviceView> => {
+          const meta = userId === this.ownUserId ? ownServerDevices.get(device.deviceId) : undefined
+          const displayName = device.displayName ?? meta?.displayName
+          const lastSeenIp = meta?.lastSeenIp
+          const lastSeenTs = meta?.lastSeenTs
           try {
             const status = await this.crypto.getDeviceVerificationStatus(userId, device.deviceId)
             const isCurrent = userId === this.ownUserId && device.deviceId === this.ownDeviceId
@@ -265,7 +280,9 @@ export class MatrixVerificationService {
             return {
               userId,
               deviceId: device.deviceId,
-              ...(device.displayName ? { displayName: device.displayName } : {}),
+              ...(displayName ? { displayName } : {}),
+              ...(lastSeenIp ? { lastSeenIp } : {}),
+              ...(typeof lastSeenTs === 'number' ? { lastSeenTs } : {}),
               isCurrent,
               trust: !status ? 'unknown' : blocked ? 'blocked' : verified ? 'verified' : 'unverified',
               locallyVerified: Boolean(status?.localVerified),
@@ -276,7 +293,9 @@ export class MatrixVerificationService {
             return {
               userId,
               deviceId: device.deviceId,
-              ...(device.displayName ? { displayName: device.displayName } : {}),
+              ...(displayName ? { displayName } : {}),
+              ...(lastSeenIp ? { lastSeenIp } : {}),
+              ...(typeof lastSeenTs === 'number' ? { lastSeenTs } : {}),
               isCurrent: userId === this.ownUserId && device.deviceId === this.ownDeviceId,
               trust: 'unknown',
               locallyVerified: false,
@@ -386,17 +405,110 @@ export class MatrixVerificationService {
     } catch (error) { this.logDiagnostic('sas-start-error', diagnosticError(error)); this.setError(flow, error, 'Could not start SAS verification.') }
   }
 
-  async confirmSas(id: string) {
+  async renameDevice(deviceId: string, displayName: string): Promise<string> {
+    this.requireSecureTransport()
+    const normalizedName = await renameMatrixDevice(this.client, deviceId, displayName)
+    this.logDiagnostic('device-renamed', { targetIsCurrent: deviceId === this.ownDeviceId })
+    await this.refreshDevices()
+    return normalizedName
+  }
+
+  async revokeDevice(
+    deviceId: string,
+    requestPassword: PasswordPrompt,
+  ): Promise<{ revokedCurrentDevice: boolean }> {
+    this.requireSecureTransport()
+    await revokeMatrixDevice(this.client, this.ownUserId, deviceId, requestPassword)
+    const revokedCurrentDevice = deviceId === this.ownDeviceId
+    this.logDiagnostic('device-revoked', { targetIsCurrent: revokedCurrentDevice })
+    if (!revokedCurrentDevice) {
+      await this.refreshDevices()
+    }
+    return { revokedCurrentDevice }
+  }
+
+  async confirmSas(id: string, promptOverride?: RecoveryKeyAttemptPrompt) {
     this.requireSecureTransport()
     const flow = this.getFlow(id)
     if (!flow.sasCallbacks) throw new Error('There is no SAS comparison waiting for confirmation.')
     const callbacks = flow.sasCallbacks
+    const recoveryPrompt = promptOverride ?? this.requestRecoveryKey
+    const keyStore = getSecretStorageKeyStore(this.client)
+
+    try {
+      await this.ensureCrossSigningUnlockedIfNeeded(keyStore, recoveryPrompt)
+    } catch (error) {
+      this.logDiagnostic('sas-secret-storage-unlock-error', diagnosticError(error))
+      this.setError(flow, error, 'Could not unlock cross-signing keys from Secret Storage.')
+      throw error
+    }
+
+    flow.error = undefined
     flow.sasCallbacks = undefined
     flow.sasConfirmed = true
     this.logDiagnostic('sas-match-confirmed', this.flowSummary(flow))
     this.publish()
-    try { await callbacks.confirm(); this.publish() }
-    catch (error) { this.logDiagnostic('sas-confirm-error', diagnosticError(error)); this.setError(flow, error, 'Could not confirm the matching SAS values.') }
+    try {
+      if (keyStore && recoveryPrompt) {
+        await keyStore.withRecoveryKeyPrompt(
+          (requestedKeys, secretName) => this.runRecoveryPrompt(keyStore, requestedKeys, secretName, recoveryPrompt),
+          () => callbacks.confirm(),
+        )
+      } else {
+        await callbacks.confirm()
+      }
+      void this.refreshDevices()
+      this.publish()
+    } catch (error) {
+      this.logDiagnostic('sas-confirm-error', diagnosticError(error))
+      this.setError(flow, error, 'Could not confirm the matching SAS values.')
+    }
+  }
+
+  private async ensureCrossSigningUnlockedIfNeeded(
+    keyStore: ReturnType<typeof getSecretStorageKeyStore>,
+    recoveryPrompt?: RecoveryKeyAttemptPrompt,
+  ) {
+    if (!keyStore || !recoveryPrompt || typeof this.crypto.getCrossSigningStatus !== 'function') return
+    const status = await this.crypto.getCrossSigningStatus().catch(() => null)
+    if (!status?.privateKeysInSecretStorage) return
+    const hasAllLocal = status.privateKeysCachedLocally.masterKey
+      && status.privateKeysCachedLocally.selfSigningKey
+      && status.privateKeysCachedLocally.userSigningKey
+    if (hasAllLocal) return
+    if (typeof this.crypto.bootstrapCrossSigning !== 'function') return
+
+    await keyStore.withRecoveryKeyPrompt(
+      (requestedKeys, secretName) => this.runRecoveryPrompt(keyStore, requestedKeys, secretName, recoveryPrompt),
+      async () => {
+        const verifiedStatus = await this.crypto.getCrossSigningStatus()
+        if (!verifiedStatus.privateKeysInSecretStorage) return
+        // Safe restore-only call: privateKeysInSecretStorage === true ensures CrossSigningIdentity
+        // imports existing keys from Secret Storage without resetting keys.
+        await this.crypto.bootstrapCrossSigning!({})
+      },
+    )
+    await this.refreshDevices()
+  }
+
+  private async runRecoveryPrompt(
+    keyStore: NonNullable<ReturnType<typeof getSecretStorageKeyStore>>,
+    requestedKeys: Parameters<typeof unlockSecretStorageWithRecoveryPrompt>[2],
+    secretName: string,
+    recoveryPrompt: RecoveryKeyAttemptPrompt,
+  ) {
+    const unlocked = await unlockSecretStorageWithRecoveryPrompt(
+      this.client,
+      keyStore,
+      requestedKeys,
+      secretName,
+      recoveryPrompt,
+      { maxAttempts: 5 },
+    )
+    if (!unlocked) {
+      throw new Error('Recovery key unlock was cancelled. Enter your recovery key and choose Match again to complete verification.')
+    }
+    return unlocked
   }
 
   mismatchSas(id: string) {

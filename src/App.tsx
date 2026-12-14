@@ -12,6 +12,7 @@ import { MatrixVerificationService, type MatrixVerificationSnapshot } from './ma
 import { MatrixSecuritySetup, type SecuritySetupPrompts, type SecuritySetupStatus } from './matrixSecuritySetup'
 import { clearSecretStorageKeyStore, getSecretStorageKeyStore } from './matrixSecretStorage'
 import { MatrixSecuritySetupDialog } from './components/MatrixSecuritySetupDialog'
+import type { TabLeadershipRole } from './tabCoordinator'
 import './device-verification.css'
 
 const EmojiPicker = lazy(() => import('emoji-picker-react'))
@@ -63,6 +64,7 @@ export default function App() {
   const [verificationBusy, setVerificationBusy] = useState(false)
   const [securitySetupBusy, setSecuritySetupBusy] = useState(false)
   const [securitySetupStatus, setSecuritySetupStatus] = useState<SecuritySetupStatus | null>(null)
+  const [tabRole, setTabRole] = useState<TabLeadershipRole>('leader')
   const [verificationSnapshot, setVerificationSnapshot] = useState<MatrixVerificationSnapshot>(() => ({
     flows: [], users: [], crossSigningReady: null, secretStorageReady: null, identityExists: null,
     secureTransport: typeof window !== 'undefined' && window.isSecureContext,
@@ -105,6 +107,10 @@ export default function App() {
   const socketClient = useRef<sdk.MatrixClient | null>(null)
   const verificationServiceRef = useRef<MatrixVerificationService | null>(null)
   const securitySetupRef = useRef<MatrixSecuritySetup | null>(null)
+  const coordinatorRef = useRef<import('./tabCoordinator').MatrixTabCoordinator | null>(null)
+  const sessionRef = useRef<MatrixSession | null>(session)
+  sessionRef.current = session
+  const loggingOutRef = useRef(false)
   const autoOpenedIncomingRequests = useRef(new Set<string>())
   const activeRoomRef = useRef('')
   const focusComposerAfterSend = useRef(false)
@@ -225,156 +231,408 @@ export default function App() {
     }
   }, [])
 
+  const sessionIdentityKey = session ? `${session.homeserver}|${session.userId}|${session.deviceId}` : ''
+
   useEffect(() => {
-    if (!session) { setAuthReady(true); return }
+    const initialSession = sessionRef.current
+    if (!sessionIdentityKey || !initialSession) {
+      setTabRole('leader')
+      setAuthReady(true)
+      return
+    }
     let mounted = true
+    let sessionEnded = false
+    let activeClientStarting = false
     let matrix: sdk.MatrixClient | null = null
     let verificationService: MatrixVerificationService | null = null
+    let coordinator: import('./tabCoordinator').MatrixTabCoordinator | null = null
     let refreshTimer: number | undefined
     let accountDataTimer: number | undefined
+    let takeoverRetryTimer: number | undefined
+    let removeRuntimeListeners: (() => void) | null = null
+    let runActiveRefresh: ((force: boolean) => Promise<void>) | null = null
+    let startActiveClientRef: (() => Promise<void>) | null = null
+
     setAuthReady(false)
     setCryptoReady(false)
     setSyncStatus('starting')
     setSyncError('')
+
+    function stopTimers() {
+      if (refreshTimer !== undefined) { window.clearTimeout(refreshTimer); refreshTimer = undefined }
+      if (accountDataTimer !== undefined) { window.clearTimeout(accountDataTimer); accountDataTimer = undefined }
+      if (takeoverRetryTimer !== undefined) { window.clearTimeout(takeoverRetryTimer); takeoverRetryTimer = undefined }
+    }
+
+    function teardownActiveMatrix() {
+      stopTimers()
+      runActiveRefresh = null
+      verificationService?.dispose()
+      if (verificationServiceRef.current === verificationService) verificationServiceRef.current = null
+      verificationService = null
+      securitySetupRef.current = null
+      const oldMatrix = matrix
+      matrix = null
+      if (oldMatrix) {
+        clearSecretStorageKeyStore(oldMatrix)
+        try { oldMatrix.stopClient() } catch { /* ignore stopClient failures */ }
+        try { oldMatrix.removeAllListeners() } catch { /* ignore listener cleanup failures */ }
+      }
+      if (socketClient.current === oldMatrix) socketClient.current = null
+      setClient((currentClient) => currentClient === oldMatrix ? null : currentClient)
+      setCryptoReady(false)
+    }
+
     void (async () => {
-      try {
-        const matrixApi = await import('./matrixChat')
-        matrix = await matrixApi.connectMatrix(session)
-        if (!mounted) { matrix.stopClient(); return }
-        verificationService = new MatrixVerificationService(matrix, session.userId, session.deviceId, {
-          isSecureContext: () => window.isSecureContext,
-          onSnapshot: (snapshot) => {
-            if (!mounted) return
-            setVerificationSnapshot(snapshot)
-            const newIncoming = snapshot.flows.find((flow) => flow.direction === 'incoming' && !autoOpenedIncomingRequests.current.has(flow.id))
-            if (newIncoming) {
-              autoOpenedIncomingRequests.current.add(newIncoming.id)
-              setShowVerificationDialog(true)
-            }
-          },
+      const [matrixApi, { MatrixTabCoordinator }] = await Promise.all([
+        import('./matrixChat'),
+        import('./tabCoordinator'),
+      ])
+      if (!mounted) return
+
+      const updateActiveSession = (next: MatrixSession) => {
+        if (!mounted || sessionEnded) return
+        sessionRef.current = next
+        setSession(next)
+      }
+
+      const finishForcedSessionEnd = async (message: string, { broadcast = false }: { broadcast?: boolean } = {}) => {
+        if (!mounted || sessionEnded) return
+        sessionEnded = true
+        stopTimers()
+        removeRuntimeListeners?.()
+        removeRuntimeListeners = null
+        runActiveRefresh = null
+        const oldMatrix = matrix
+        matrix = null
+        verificationService?.dispose()
+        if (verificationServiceRef.current === verificationService) verificationServiceRef.current = null
+        verificationService = null
+        securitySetupRef.current = null
+        await matrixApi.clearLocalSessionState(oldMatrix, sessionRef.current ?? initialSession, {
+          clearScheduledMessages: false,
+          clearDeviceId: true,
         })
-        verificationServiceRef.current = verificationService
-        verificationService.start()
-        const secretStorageKeyStore = getSecretStorageKeyStore(matrix)
-        if (!secretStorageKeyStore) throw new Error('Secret Storage callbacks are unavailable for this Matrix session.')
-        const securitySetup = new MatrixSecuritySetup(matrix, session.userId, secretStorageKeyStore, () => window.isSecureContext)
-        securitySetupRef.current = securitySetup
-        socketClient.current = matrix
-        setClient(matrix)
-        const refreshSession = async () => {
-          try {
-            await matrixApi.refreshMatrixSession(matrix!, session)
-            if (mounted) refreshTimer = window.setTimeout(() => void refreshSession(), 3 * 60 * 1000)
-          } catch (error) {
-            if (!mounted) return
-            const message = humanError(error)
-            if (message.includes('Please sign in again.')) {
-              matrix!.stopClient()
-              matrixApi.clearSavedSession()
-              resetWorkspace()
-              setDialogError(message)
-              setSession(null)
-            } else {
-              notify(`Could not refresh your session: ${message}`)
-              refreshTimer = window.setTimeout(() => void refreshSession(), 30 * 1000)
-            }
-          }
-        }
-        refreshTimer = window.setTimeout(() => void refreshSession(), 3 * 60 * 1000)
-        const observedTypingMembers = new WeakSet<sdk.RoomMember>()
-        const attachRoomTyping = (room: sdk.Room) => room.getMembers().forEach((member) => {
-          if (observedTypingMembers.has(member)) return
-          observedTypingMembers.add(member)
-          member.on(matrixApi.MatrixEvents.Typing, (_event: sdk.MatrixEvent, changedMember: sdk.RoomMember) => {
-            if (!typingEnabledRef.current || changedMember.roomId !== activeRoomRef.current || changedMember.userId === session.userId) return
-            setTypingUser(changedMember.typing ? changedMember.name || changedMember.userId : '')
+        if (broadcast) coordinator?.broadcastSessionTerminated(message)
+        coordinator?.dispose()
+        if (coordinatorRef.current === coordinator) coordinatorRef.current = null
+        clearInsecureLanTestMode()
+        setInsecureTestMode(false)
+        resetWorkspace()
+        setDialogError(message)
+        setSession(null)
+        setAuthReady(true)
+      }
+
+      const startActiveClient = async () => {
+        const latestSession = sessionRef.current
+        if (!mounted || sessionEnded || activeClientStarting || matrix || !latestSession) return
+        activeClientStarting = true
+        setSyncStatus('starting')
+        setSyncError('')
+        try {
+          const connectedMatrix = await matrixApi.connectMatrix(latestSession, {
+            coordinator: coordinator ?? undefined,
+            onTokenRefresh: updateActiveSession,
           })
-        })
-        const syncListener = (state: sdk.SyncState) => {
-          if (!mounted) return
-          if (state === 'PREPARED' || state === 'SYNCING') {
-            setSyncStatus('connected')
-            setSyncError('')
-            if (state === 'PREPARED') {
-              setCryptoReady(true); setAuthReady(true)
-              void securitySetup.getStatus().then(setSecuritySetupStatus).catch(() => setSecuritySetupStatus(null))
-            }
-            refreshRooms(matrix!)
-            matrix!.getRooms().forEach(attachRoomTyping)
-            const selected = matrix!.getRoom(activeRoomRef.current)
-            if (selected) void import('./matrixChat').then(({ roomMessages }) => setMessages(roomMessages(selected)))
-          } else if (state === 'ERROR' || state === 'STOPPED') {
-            verificationService?.reportConnectionLoss(state)
-            setSyncStatus('offline')
-            setCryptoReady(false)
-            setSyncError('The homeserver connection was interrupted. SA Chat will try to reconnect; your conversations remain on the server.')
-            setAuthReady(true)
-            if (state === 'STOPPED') {
-              verificationService?.dispose()
-              if (verificationServiceRef.current === verificationService) verificationServiceRef.current = null
-              clearSecretStorageKeyStore(matrix!)
-              securitySetupRef.current = null
+          if (!mounted || sessionEnded || coordinator?.currentRole !== 'leader') {
+            connectedMatrix.stopClient()
+            connectedMatrix.removeAllListeners()
+            clearSecretStorageKeyStore(connectedMatrix)
+            return
+          }
+          matrix = connectedMatrix
+          const refreshedSaved = matrixApi.getSavedSession()
+          if (refreshedSaved && refreshedSaved.userId === latestSession.userId && refreshedSaved.deviceId === latestSession.deviceId) {
+            updateActiveSession(refreshedSaved)
+          }
+
+          verificationService = new MatrixVerificationService(connectedMatrix, latestSession.userId, latestSession.deviceId, {
+            isSecureContext: () => window.isSecureContext,
+            onSnapshot: (snapshot) => {
+              if (!mounted) return
+              setVerificationSnapshot(snapshot)
+              const newIncoming = snapshot.flows.find((flow) => flow.direction === 'incoming' && !autoOpenedIncomingRequests.current.has(flow.id))
+              if (newIncoming) {
+                autoOpenedIncomingRequests.current.add(newIncoming.id)
+                setShowVerificationDialog(true)
+              }
+            },
+          })
+          verificationServiceRef.current = verificationService
+          verificationService.start()
+          const secretStorageKeyStore = getSecretStorageKeyStore(connectedMatrix)
+          if (!secretStorageKeyStore) throw new Error('Secret Storage callbacks are unavailable for this Matrix session.')
+          const securitySetup = new MatrixSecuritySetup(connectedMatrix, latestSession.userId, secretStorageKeyStore, () => window.isSecureContext)
+          securitySetupRef.current = securitySetup
+          socketClient.current = connectedMatrix
+          setClient(connectedMatrix)
+
+          const scheduleRefresh = (targetSession: MatrixSession) => {
+            if (!mounted || sessionEnded) return
+            if (refreshTimer !== undefined) window.clearTimeout(refreshTimer)
+            const delay = matrixApi.computeNextRefreshDelayMs(targetSession)
+            refreshTimer = window.setTimeout(() => void runRefresh(false), delay)
+          }
+
+          const runRefresh = async (force: boolean) => {
+            const currentSession = sessionRef.current
+            if (!mounted || sessionEnded || !matrix || !currentSession || coordinator?.currentRole !== 'leader') return
+            try {
+              const next = await matrixApi.refreshMatrixSession(matrix, currentSession, {
+                coordinator: coordinator ?? undefined,
+                onTokenRefresh: updateActiveSession,
+                force,
+              })
+              updateActiveSession(next)
+              scheduleRefresh(next)
+            } catch (error) {
+              if (!mounted || sessionEnded) return
+              const message = humanError(error)
+              if (matrixApi.isSessionExpiredError(error)) {
+                await finishForcedSessionEnd(message, { broadcast: true })
+              } else {
+                notify(`Could not refresh your session: ${message}`)
+                refreshTimer = window.setTimeout(() => void runRefresh(false), 30_000)
+              }
             }
           }
-        }
-        const updateRoom = (room: sdk.Room) => {
-          if (!mounted) return
-          refreshRooms(matrix!)
-          if (room.roomId === activeRoomRef.current) void import('./matrixChat').then(({ roomMessages }) => setMessages(roomMessages(room)))
-        }
-        const roomTimelineListener = (event: sdk.MatrixEvent, room: sdk.Room) => {
-          event.on(matrixApi.MatrixEvents.Decrypted, () => updateRoom(room))
-          if (readReceiptsEnabledRef.current && room.roomId === activeRoomRef.current && event.getSender() !== session.userId && (event.getType() === 'm.room.message' || event.getType() === 'm.room.encrypted')) {
-            void matrix!.sendReadReceipt(event).catch(() => undefined)
+          runActiveRefresh = runRefresh
+
+          const onSessionLoggedOut = async () => {
+            if (!mounted || sessionEnded || loggingOutRef.current) return
+            const currentSession = sessionRef.current
+            if (matrix) {
+              const recovery = await matrixApi.recoverSessionAfterLoggedOutEvent(matrix, currentSession, {
+                coordinator: coordinator ?? undefined,
+                onTokenRefresh: updateActiveSession,
+              })
+              if (recovery.recovered) {
+                updateActiveSession(recovery.session)
+                scheduleRefresh(recovery.session)
+                return
+              }
+            }
+            await finishForcedSessionEnd(
+              'Your Matrix session expired or was signed out from another device. Please sign in again.',
+              { broadcast: true },
+            )
           }
-          updateRoom(room)
-        }
-        const attachRoomTimeline = (room: sdk.Room) => {
-          room.on(matrixApi.MatrixEvents.RoomTimeline, roomTimelineListener)
-          room.on(matrixApi.MatrixEvents.Receipt, () => updateRoom(room))
-        }
-        matrix.getRooms().forEach(attachRoomTimeline)
-        matrix.getRooms().forEach(attachRoomTyping)
-        const newRoomListener = (room: sdk.Room) => { attachRoomTimeline(room); attachRoomTyping(room) }
-        const eventListener = (event: sdk.MatrixEvent) => {
-          const roomId = event.getRoomId()
-          const room = roomId ? matrix!.getRoom(roomId) : null
-          if (room) updateRoom(room)
-        }
-        matrix.on(matrixApi.MatrixEvents.Sync, syncListener)
-        matrix.on(matrixApi.MatrixEvents.Event, eventListener)
-        const accountDataListener = (event: sdk.MatrixEvent) => { if (!mounted) return; const type = event.getType(); if (type.startsWith('m.secret_storage.') || type.startsWith('m.cross_signing.')) { if (accountDataTimer !== undefined) window.clearTimeout(accountDataTimer); accountDataTimer = window.setTimeout(() => { accountDataTimer = undefined; if (!mounted) return; void securitySetup.getStatus().then(setSecuritySetupStatus).catch(() => undefined); void verificationService?.refreshDevices() }, 100) } }
-        matrix.on(matrixApi.MatrixEvents.Room, newRoomListener)
-        matrix.on(matrixApi.MatrixEvents.AccountData, accountDataListener)
-        await matrixApi.startMatrixSync(matrix)
-      } catch (error) {
-        if (mounted) {
+
+          scheduleRefresh(sessionRef.current ?? latestSession)
+
+          const observedTypingMembers = new WeakSet<sdk.RoomMember>()
+          const attachRoomTyping = (room: sdk.Room) => room.getMembers().forEach((member) => {
+            if (observedTypingMembers.has(member)) return
+            observedTypingMembers.add(member)
+            member.on(matrixApi.MatrixEvents.Typing, (_event: sdk.MatrixEvent, changedMember: sdk.RoomMember) => {
+              if (!typingEnabledRef.current || changedMember.roomId !== activeRoomRef.current || changedMember.userId === latestSession.userId) return
+              setTypingUser(changedMember.typing ? changedMember.name || changedMember.userId : '')
+            })
+          })
+          let lastSyncState: sdk.SyncState | null = null
+          const syncListener = (state: sdk.SyncState) => {
+            if (!mounted || sessionEnded || !matrix) return
+            const transition = matrixApi.deriveSyncTransitionState(lastSyncState, state, Boolean(matrix.getCrypto()))
+            lastSyncState = state
+            if (transition.syncStatus === 'connected') {
+              setSyncStatus('connected')
+              setSyncError('')
+              if (transition.cryptoReady !== null) setCryptoReady(transition.cryptoReady)
+              if (transition.authReady) setAuthReady(true)
+              if (transition.refreshSecurityStatus) {
+                void securitySetup.getStatus().then(setSecuritySetupStatus).catch(() => setSecuritySetupStatus(null))
+              }
+              if (transition.recoveredFromDrop && sessionRef.current && matrixApi.shouldRefreshOnReconnect(sessionRef.current)) {
+                void runRefresh(false)
+              }
+              refreshRooms(matrix)
+              matrix.getRooms().forEach(attachRoomTyping)
+              const selected = matrix.getRoom(activeRoomRef.current)
+              if (selected) void import('./matrixChat').then(({ roomMessages }) => setMessages(roomMessages(selected)))
+            } else if (transition.syncStatus === 'offline') {
+              verificationService?.reportConnectionLoss(state)
+              setSyncStatus('offline')
+              if (transition.cryptoReady !== null) setCryptoReady(transition.cryptoReady)
+              setSyncError('The homeserver connection was interrupted. SA Chat will try to reconnect; your conversations remain on the server.')
+              if (transition.authReady) setAuthReady(true)
+              if (transition.terminalStop) {
+                verificationService?.dispose()
+                if (verificationServiceRef.current === verificationService) verificationServiceRef.current = null
+                clearSecretStorageKeyStore(matrix)
+                securitySetupRef.current = null
+              }
+            }
+          }
+          const updateRoom = (room: sdk.Room) => {
+            if (!mounted || !matrix) return
+            refreshRooms(matrix)
+            if (room.roomId === activeRoomRef.current) void import('./matrixChat').then(({ roomMessages }) => setMessages(roomMessages(room)))
+          }
+          const roomTimelineListener = (event: sdk.MatrixEvent, room: sdk.Room) => {
+            event.on(matrixApi.MatrixEvents.Decrypted, () => updateRoom(room))
+            if (matrix && readReceiptsEnabledRef.current && room.roomId === activeRoomRef.current && event.getSender() !== latestSession.userId && (event.getType() === 'm.room.message' || event.getType() === 'm.room.encrypted')) {
+              void matrix.sendReadReceipt(event).catch(() => undefined)
+            }
+            updateRoom(room)
+          }
+          const attachRoomTimeline = (room: sdk.Room) => {
+            room.on(matrixApi.MatrixEvents.RoomTimeline, roomTimelineListener)
+            room.on(matrixApi.MatrixEvents.Receipt, () => updateRoom(room))
+          }
+          connectedMatrix.getRooms().forEach(attachRoomTimeline)
+          connectedMatrix.getRooms().forEach(attachRoomTyping)
+          const newRoomListener = (room: sdk.Room) => { attachRoomTimeline(room); attachRoomTyping(room) }
+          const eventListener = (event: sdk.MatrixEvent) => {
+            if (!matrix) return
+            const roomId = event.getRoomId()
+            const room = roomId ? matrix.getRoom(roomId) : null
+            if (room) updateRoom(room)
+          }
+          const accountDataListener = (event: sdk.MatrixEvent) => {
+            if (!mounted) return
+            const type = event.getType()
+            if (type.startsWith('m.secret_storage.') || type.startsWith('m.cross_signing.')) {
+              if (accountDataTimer !== undefined) window.clearTimeout(accountDataTimer)
+              accountDataTimer = window.setTimeout(() => {
+                accountDataTimer = undefined
+                if (!mounted) return
+                void securitySetup.getStatus().then(setSecuritySetupStatus).catch(() => undefined)
+                void verificationService?.refreshDevices()
+              }, 100)
+            }
+          }
+          connectedMatrix.on(matrixApi.MatrixEvents.Sync, syncListener)
+          connectedMatrix.on(matrixApi.MatrixEvents.Event, eventListener)
+          connectedMatrix.on(matrixApi.MatrixEvents.Room, newRoomListener)
+          connectedMatrix.on(matrixApi.MatrixEvents.AccountData, accountDataListener)
+          connectedMatrix.on(matrixApi.MatrixEvents.SessionLoggedOut, () => void onSessionLoggedOut())
+          await matrixApi.startMatrixSync(connectedMatrix)
+        } catch (error) {
+          if (!mounted || sessionEnded) return
           const message = humanError(error)
           setAuthReady(true)
           setSyncStatus('offline')
           setSyncError(message)
-          if (message.includes('Please sign in again.')) {
-            const matrixApi = await import('./matrixChat')
-            matrixApi.clearSavedSession()
-            resetWorkspace()
-            setDialogError(message)
-            setSession(null)
-          } else notify(message)
+          if (matrixApi.isSessionExpiredError(error)) {
+            await finishForcedSessionEnd(message, { broadcast: true })
+          } else {
+            notify(message)
+          }
+        } finally {
+          activeClientStarting = false
         }
       }
+      startActiveClientRef = startActiveClient
+
+      const onOnlineReconnect = () => {
+        const currentSession = sessionRef.current
+        if (!mounted || sessionEnded || !currentSession || coordinator?.currentRole !== 'leader') return
+        if (!matrix && !activeClientStarting) {
+          void startActiveClientRef?.()
+          return
+        }
+        if (matrixApi.shouldRefreshOnReconnect(currentSession)) {
+          void runActiveRefresh?.(false)
+        }
+      }
+
+      const onVisibilityChange = () => {
+        if (document.visibilityState !== 'visible') return
+        const currentSession = sessionRef.current
+        if (!mounted || sessionEnded || !currentSession || coordinator?.currentRole !== 'leader') return
+        if (matrix && matrixApi.shouldRefreshOnReconnect(currentSession)) {
+          void runActiveRefresh?.(false)
+        }
+      }
+
+      coordinator = new MatrixTabCoordinator(
+        { homeserver: initialSession.homeserver, userId: initialSession.userId, deviceId: initialSession.deviceId },
+        {
+          onRoleChange: (role) => {
+            if (!mounted || sessionEnded) return
+            setTabRole(role)
+            if (role === 'leader') {
+              void startActiveClient()
+            } else {
+              teardownActiveMatrix()
+              setAuthReady(true)
+              setSyncStatus('offline')
+              setSyncError('This Matrix device session is active in another browser tab.')
+            }
+          },
+          onTokensSynced: (synced) => {
+            const current = sessionRef.current
+            if (!mounted || sessionEnded || !current) return
+            const merged: MatrixSession = {
+              ...current,
+              accessToken: synced.accessToken,
+              ...(synced.refreshToken !== undefined ? { refreshToken: synced.refreshToken } : {}),
+              ...(synced.accessTokenExpiresAt !== undefined ? { accessTokenExpiresAt: synced.accessTokenExpiresAt } : {}),
+            }
+            matrixApi.saveSession(merged)
+            updateActiveSession(merged)
+            if (matrix) {
+              matrix.setAccessToken(merged.accessToken)
+              if (matrix.http?.opts && merged.refreshToken) {
+                matrix.http.opts.refreshToken = merged.refreshToken
+              }
+            }
+          },
+          onSessionTerminated: (reason) => {
+            void finishForcedSessionEnd(reason || 'Your Matrix session ended in another tab. Please sign in again.')
+          },
+          onTakeoverRequested: () => {
+            if (!mounted || sessionEnded) return
+            teardownActiveMatrix()
+            setTabRole('standby')
+            setSyncStatus('offline')
+            setSyncError('Control moved to another browser tab.')
+            setAuthReady(true)
+            coordinator?.release()
+            takeoverRetryTimer = window.setTimeout(() => {
+              takeoverRetryTimer = undefined
+              if (mounted && !sessionEnded) void coordinator?.start()
+            }, 60)
+          },
+        },
+      )
+      coordinatorRef.current = coordinator
+
+      const onPageHide = () => {
+        teardownActiveMatrix()
+        coordinator?.release()
+      }
+
+      window.addEventListener('online', onOnlineReconnect)
+      document.addEventListener('visibilitychange', onVisibilityChange)
+      window.addEventListener('pagehide', onPageHide)
+      removeRuntimeListeners = () => {
+        window.removeEventListener('online', onOnlineReconnect)
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+        window.removeEventListener('pagehide', onPageHide)
+      }
+
+      const initialRole = await coordinator.start()
+      if (!mounted || sessionEnded) return
+      setTabRole(initialRole)
+      if (initialRole === 'standby') {
+        setAuthReady(true)
+        setSyncStatus('offline')
+        setSyncError('This Matrix device session is active in another browser tab.')
+      }
     })()
+
     return () => {
       mounted = false
-      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer)
-      if (accountDataTimer !== undefined) window.clearTimeout(accountDataTimer)
-      verificationService?.dispose()
-      if (verificationServiceRef.current === verificationService) verificationServiceRef.current = null
-      securitySetupRef.current = null
-      if (matrix) clearSecretStorageKeyStore(matrix)
-      if (matrix) { matrix.stopClient(); matrix.removeAllListeners() }
-      if (socketClient.current === matrix) socketClient.current = null
+      sessionEnded = true
+      removeRuntimeListeners?.()
+      removeRuntimeListeners = null
+      teardownActiveMatrix()
+      coordinator?.dispose()
+      if (coordinatorRef.current === coordinator) coordinatorRef.current = null
     }
-  }, [session, refreshRooms])
+  }, [sessionIdentityKey, refreshRooms])
 
   useEffect(() => {
     verificationServiceRef.current?.setObservedUsers([session?.userId, peerUserId])
@@ -763,13 +1021,38 @@ export default function App() {
   }
 
   async function logout() {
+    if (loggingOutRef.current) return
+    loggingOutRef.current = true
     const current = client ?? socketClient.current
-    const { clearSavedSession } = await import('./matrixChat')
-    clearSavedSession()
-    clearInsecureLanTestMode(); setInsecureTestMode(false)
-    resetWorkspace()
-    setSession(null); setAuthReady(true)
-    if (current) try { const { signOutMatrix } = await import('./matrixChat'); await signOutMatrix(current) } catch { /* local session is already removed */ }
+    const currentSession = sessionRef.current
+    const currentCoordinator = coordinatorRef.current
+    setBusy(true)
+    try {
+      const matrixApi = await import('./matrixChat')
+      if (current) {
+        const result = await matrixApi.signOutMatrix(current, currentSession, {
+          coordinator: currentCoordinator ?? undefined,
+          clearScheduledMessages: true,
+        })
+        if (result.warnings.length) notify(result.warnings[0])
+      } else {
+        await matrixApi.clearLocalSessionState(null, currentSession, {
+          clearScheduledMessages: true,
+          clearDeviceId: true,
+        })
+        currentCoordinator?.broadcastSessionTerminated('Signed out in another tab.')
+        currentCoordinator?.dispose()
+      }
+    } finally {
+      coordinatorRef.current = null
+      clearInsecureLanTestMode()
+      setInsecureTestMode(false)
+      resetWorkspace()
+      setSession(null)
+      setAuthReady(true)
+      setBusy(false)
+      loggingOutRef.current = false
+    }
   }
 
   const joinedRooms = useMemo(() => rooms.filter((room) => room.getMyMembership() === 'join' && roomTitle(room, session?.userId ?? '').toLowerCase().includes(filter.toLowerCase())), [rooms, session?.userId, filter])
@@ -798,6 +1081,7 @@ export default function App() {
       {active && messages.some((message) => message.body.includes('Unable to decrypt: DecryptionError')) && <div className="key-recovery-alert" role="status"><span>Some messages need room keys from the device that originally decrypted them.</span><button type="button" onClick={() => { setKeyRecoveryStatus(''); setShowKeyRecovery(true) }}>Recover message keys</button></div>}
       <header className="chat-header"><button className="mobile-back-btn" aria-label="Back to chats" onClick={() => setMobileView('chats')}><ArrowLeft size={20}/></button>{active ? <div className="contact-heading"><Avatar name={roomTitle(active, session.userId)}/><div><h1>{roomTitle(active, session.userId)}</h1><div className="presence"><i className={syncStatus === 'connected' ? 'is-online' : ''}/>{syncStatus === 'connected' ? 'Connected' : syncStatus === 'starting' ? 'Connecting…' : 'Reconnecting…'}</div></div></div> : <div><h1>SA Chat</h1><div className="presence">Start a direct conversation</div></div>}<div className="header-actions"><button type="button" className="verification-header-button" aria-label="Device verification and trust" title="Device verification and trust" onClick={() => { setShowVerificationDialog(true); void verificationServiceRef.current?.refreshDevices(); void refreshSecuritySetupStatus() }}><ShieldCheck size={16} color={active?.hasEncryptionStateEvent() ? '#748c68' : '#bc8854'}/></button>{active && <><GlassButton material="clear" size="sm" className="chat-header-action chat-search-header glass-header-action" aria-label="Search this conversation" title="Search this conversation" onClick={() => setShowChatSearch((value) => !value)}><Search size={15}/></GlassButton><button className="chat-header-action" disabled={!isSecureOrTestContext() || sending} onClick={() => { setSelectingMessages((value) => !value); setSelectedMessages([]) }}>{selectingMessages ? 'Cancel' : 'Select'}</button>{selectingMessages && <button className="chat-header-action chat-delete-action" disabled={!selectedMessages.length || sending} onClick={() => { if (window.confirm(`Redact ${selectedMessages.length} selected message(s)? Uploaded encrypted files may remain on the server.`)) void deleteMessages(selectedMessages) }}><Trash2 size={14}/>{selectedMessages.length || ''}</button>}<button className="chat-header-action chat-delete-action" disabled={!isSecureOrTestContext() || busy} aria-label="Delete chat" title="Remove chat from my account" onClick={() => setConfirmDeleteChat(true)}><Trash2 size={15}/></button></>}</div></header>
       <div className="security-banner"><LockKeyhole size={15}/><span><strong>{insecureTestMode ? 'Insecure HTTP test mode' : !window.isSecureContext ? 'Secure HTTPS connection required' : active?.hasEncryptionStateEvent() ? 'End-to-end encryption is on' : 'Encrypted direct chats only'}</strong><span className="banner-separator">·</span> {insecureTestMode ? 'Your password/session are exposed on this LAN, and the page could be modified. Use only a throwaway account on trusted Wi-Fi; never send sensitive chats.' : !window.isSecureContext ? 'This HTTP address cannot safely protect account credentials or chat sessions. Sending is disabled.' : active && !peerJoined ? 'Waiting for the other person to accept the invitation before you can send.' : !cryptoReady ? 'Preparing this device’s encryption keys…' : 'SAS device verification is available, but two-device security testing is incomplete. Do not use this build for sensitive messages.'}</span></div>
+      {tabRole === 'standby' && <div className="standby-banner" role="status"><span>This Matrix device session is active in another open browser tab. To protect your encrypted store and refresh tokens, syncing is paused here.</span><button type="button" className="auth-submit" onClick={() => coordinatorRef.current?.requestTakeover()}>Use in this tab</button></div>}
       {active ? <div className="timeline" key={active.roomId} ref={timelineRef} onScroll={(event) => { const element = event.currentTarget; autoScrollTimeline.current = element.scrollHeight - element.scrollTop - element.clientHeight < 120 }}><div className="messages">{active.oldState.paginationToken !== null && <button className="load-earlier" type="button" disabled={loadingEarlier} onClick={() => void loadEarlierMessages()}>{loadingEarlier ? "Loading earlier messages…" : "Load earlier messages"}</button>}{visibleMessages.map((message) => <ChatMessageRow
           key={message.id}
           message={message}
@@ -870,10 +1154,62 @@ export default function App() {
       onRequestOwn={() => void runVerificationAction((service) => service.requestOwnUserVerification())}
       onRequestDevice={(userId, deviceId) => void runVerificationAction((service) => service.requestDeviceVerification(userId, deviceId))}
       onRequestPeer={(userId, roomId) => void runVerificationAction((service) => service.requestVerificationDM(userId, roomId))}
+      onRenameDevice={async (deviceId, displayName) => {
+        const service = verificationServiceRef.current
+        if (!service || !window.isSecureContext || syncStatus !== 'connected') {
+          throw new Error('Wait for a secure, connected Matrix session before renaming devices.')
+        }
+        setVerificationBusy(true)
+        try {
+          await service.renameDevice(deviceId, displayName)
+          setVerificationSnapshot(service.getSnapshot())
+          notify('Device name updated.')
+        } finally {
+          setVerificationBusy(false)
+        }
+      }}
+      onRevokeDevice={async (deviceId, requestPassword) => {
+        const service = verificationServiceRef.current
+        if (!service || !window.isSecureContext || syncStatus !== 'connected') {
+          throw new Error('Wait for a secure, connected Matrix session before revoking devices.')
+        }
+        setVerificationBusy(true)
+        try {
+          const outcome = await service.revokeDevice(deviceId, requestPassword)
+          if (outcome.revokedCurrentDevice) {
+            const current = client ?? socketClient.current
+            const currentSession = sessionRef.current
+            const matrixApi = await import('./matrixChat')
+            await matrixApi.clearLocalSessionState(current, currentSession, {
+              clearScheduledMessages: true,
+              clearDeviceId: true,
+            })
+            coordinatorRef.current?.broadcastSessionTerminated('This device was revoked.')
+            coordinatorRef.current?.dispose()
+            coordinatorRef.current = null
+            clearInsecureLanTestMode()
+            setInsecureTestMode(false)
+            resetWorkspace()
+            setDialogError('You revoked this device session. Please sign in again.')
+            setSession(null)
+            setAuthReady(true)
+          } else {
+            setVerificationSnapshot(service.getSnapshot())
+            notify('Device revoked. Its active Matrix session has been terminated.')
+          }
+        } finally {
+          setVerificationBusy(false)
+        }
+      }}
       onAccept={(id) => void runVerificationAction((service) => service.acceptRequest(id))}
       onReject={(id) => void runVerificationAction((service) => service.rejectRequest(id))}
       onStartSas={(id) => void runVerificationAction((service) => service.startSas(id))}
-      onConfirmSas={(id) => void runVerificationAction((service) => service.confirmSas(id))}
+      onConfirmSas={async (id, requestRecoveryKey) => {
+        await runVerificationAction(async (service) => {
+          await service.confirmSas(id, requestRecoveryKey)
+          await refreshSecuritySetupStatus()
+        })
+      }}
       onMismatchSas={(id) => void runVerificationAction((service) => service.mismatchSas(id))}
       onCancel={(id) => void runVerificationAction((service) => service.cancel(id))}
       onDismiss={(id) => void runVerificationAction((service) => service.dismiss(id))}

@@ -51,11 +51,15 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml build
 
 ## 3. Controlled Migration & Startup Sequence
 
-1. **Take pre-migration PostgreSQL backups** (if upgrading an existing deployment):
+1. **Take pre-migration PostgreSQL backups** (recommended: run `ops\scripts\backup-sachat.ps1`, or dump inside the container with `-f` and copy out—never use PowerShell `>` redirection on binary `-Fc` dumps in Windows PowerShell 5.1):
    ```powershell
    $ts = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
-   docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T postgres pg_dump -U sa_chat -d sa_chat -Fc > "sa_chat_$ts.dump"
-   docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T matrix-postgres pg_dump -U synapse -d synapse -Fc > "synapse_$ts.dump"
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T postgres pg_dump -U sa_chat -d sa_chat -Fc -f "/tmp/sa_chat_$ts.dump"
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml cp "postgres:/tmp/sa_chat_$ts.dump" ".\sa_chat_$ts.dump"
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T postgres rm -f "/tmp/sa_chat_$ts.dump"
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T matrix-postgres pg_dump -U synapse -d synapse -Fc -f "/tmp/synapse_$ts.dump"
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml cp "matrix-postgres:/tmp/synapse_$ts.dump" ".\synapse_$ts.dump"
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T matrix-postgres rm -f "/tmp/synapse_$ts.dump"
    ```
 2. **Start database & Redis dependencies and run `migrate` explicitly**:
    ```powershell

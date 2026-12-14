@@ -1,0 +1,20 @@
+services:
+  synapse:
+    ports: !reset []
+  api:
+    ports: !reset []
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:?Set ENVIRONMENT=production in .env.staging}
+  web:
+    ports: !reset []
+  caddy:
+    environment:
+      SA_CHAT_STAGING_PORT: ${SA_CHAT_STAGING_PORT:-9443}
+    ports: !override
+      - "127.0.0.1:9080:8080"
+      - "127.0.0.1:9443:8443"
+    volumes:
+      - ./ops/caddy/Caddyfile.staging:/etc/caddy/Caddyfile:ro
+      - ./ops/caddy/entrypoint.sh:/entrypoint.sh:ro
+      - caddy_data:/data
+      - caddy_config:/config

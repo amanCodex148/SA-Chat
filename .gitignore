@@ -6,6 +6,9 @@ dist/
 __pycache__/
 *.py[cod]
 .env
+.env.*
+!.env.example
+!.env.staging.example
 backend/var/
 backend/.pytest_cache/
 
@@ -13,7 +16,7 @@ backend/.pytest_cache/
 .env
 .env.*
 !.env.example
-!.env.*.example
+!.env.staging.example
 
 # Private keys and certificates
 *.pem

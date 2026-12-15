@@ -187,6 +187,7 @@ export default function App() {
   const sessionRef = useRef<MatrixSession | null>(session)
   sessionRef.current = session
   const loggingOutRef = useRef(false)
+  const loggedOutClientsRef = useRef(new WeakSet<sdk.MatrixClient>())
   const authSubmittingRef = useRef(false)
   const autoOpenedIncomingRequests = useRef(new Set<string>())
   const activeRoomRef = useRef('')
@@ -243,6 +244,8 @@ export default function App() {
     setVerificationSnapshot({ flows: [], users: [], crossSigningReady: null, secretStorageReady: null, identityExists: null, secureTransport: typeof window !== 'undefined' && window.isSecureContext })
     setShowVerificationDialog(false)
     setShowSecuritySetup(false); setSecuritySetupStatus(null)
+    setShowAccount(false); setShowKeyRecovery(false); setShowNewChat(false)
+    setReplyingTo(null); setConfirmDeleteChat(false); setFilter(''); setToast('')
     setBackupSnapshot(null)
     setRecoveryProgress({ active: false, stage: 'idle' })
   }
@@ -1053,7 +1056,11 @@ export default function App() {
 
   useEffect(() => {
     const roomId = activeId
-    return () => { if (client && roomId) void client.sendTyping(roomId, false, 0).catch(() => undefined) }
+    return () => {
+      if (client && roomId && !loggingOutRef.current && !loggedOutClientsRef.current.has(client)) {
+        void client.sendTyping(roomId, false, 0).catch(() => undefined)
+      }
+    }
   }, [activeId, client])
 
   function notify(text: string) { setToast(text); window.setTimeout(() => setToast(''), 3200) }
@@ -1797,6 +1804,7 @@ export default function App() {
     if (loggingOutRef.current) return
     loggingOutRef.current = true
     const current = client ?? socketClient.current
+    if (current) loggedOutClientsRef.current.add(current)
     const currentSession = sessionRef.current
     const currentCoordinator = coordinatorRef.current
     setBusy(true)
@@ -2089,6 +2097,7 @@ export default function App() {
           const outcome = await service.revokeDevice(deviceId, requestPassword, options)
           if (outcome.revokedCurrentDevice) {
             const current = client ?? socketClient.current
+    if (current) loggedOutClientsRef.current.add(current)
             const currentSession = sessionRef.current
             const matrixApi = await import('./matrixChat')
             await matrixApi.clearLocalSessionState(current, currentSession, {

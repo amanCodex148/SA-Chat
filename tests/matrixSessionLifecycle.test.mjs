@@ -904,3 +904,72 @@ test('revokeOtherMatrixDevices signs out other devices via UIA while strictly ex
   assert.deepEqual(none, [])
   assert.equal(deletedBatch, null)
 })
+
+test('signOutMatrix clears local state and crypto stores even when offline', async () => {
+  const prevWindow = globalThis.window
+  const prevLocal = globalThis.localStorage
+  const prevSession = globalThis.sessionStorage
+  const localMap = new Map()
+  const sessionMap = new Map()
+  globalThis.window = { isSecureContext: true, location: { origin: 'https://chat.example.test', hostname: 'chat.example.test' } }
+  globalThis.localStorage = {
+    getItem: (k) => localMap.get(k) ?? null,
+    setItem: (k, v) => localMap.set(k, String(v)),
+    removeItem: (k) => localMap.delete(k),
+  }
+  globalThis.sessionStorage = {
+    getItem: (k) => sessionMap.get(k) ?? null,
+    setItem: (k, v) => sessionMap.set(k, String(v)),
+    removeItem: (k) => sessionMap.delete(k),
+  }
+  try {
+    const calls = []
+    saveSession({
+      userId: '@alice:chat.example.test',
+      accessToken: 'syt_offline_test',
+      deviceId: 'DEV_OFFLINE',
+      homeserver: 'https://chat.example.test',
+      rememberMe: true,
+      sessionExpiresAt: Date.now() + 60_000,
+    })
+    const offlineClient = {
+      getUserId: () => '@alice:chat.example.test',
+      getDeviceId: () => 'DEV_OFFLINE',
+      getHomeserverUrl: () => 'https://chat.example.test',
+      stopClient() { calls.push('stopClient') },
+      removeAllListeners() { calls.push('removeAllListeners') },
+      async logout() {
+        calls.push('logout')
+        throw new Error('Failed to fetch')
+      },
+      async clearStores() { calls.push('clearStores') },
+    }
+    const result = await signOutMatrix(offlineClient, {
+      userId: '@alice:chat.example.test',
+      accessToken: 'syt_offline_test',
+      deviceId: 'DEV_OFFLINE',
+      homeserver: 'https://chat.example.test',
+    })
+    assert.equal(result.serverLoggedOut, false)
+    assert.equal(result.storesCleared, true)
+    assert.equal(result.warnings.length, 1)
+    assert.equal(calls.includes('logout'), true)
+    assert.equal(calls.includes('stopClient'), true)
+    assert.equal(calls.includes('clearStores'), true)
+    assert.equal(getSavedSession(), null)
+    assert.equal(localMap.get('sa-chat.remembered-matrix-session'), undefined)
+    assert.equal(sessionMap.size, 0)
+  } finally {
+    globalThis.window = prevWindow
+    globalThis.localStorage = prevLocal
+    globalThis.sessionStorage = prevSession
+  }
+})
+
+test('App.tsx guards post-logout sendTyping cleanup with loggedOutClientsRef and resets modal/filter state', () => {
+  const appSource = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8')
+  assert.match(appSource, /loggedOutClientsRef/)
+  assert.match(appSource, /!loggedOutClientsRef\.current\.has\(client\)/)
+  assert.match(appSource, /setShowAccount\(false\)/)
+  assert.match(appSource, /setFilter\(''\)/)
+})

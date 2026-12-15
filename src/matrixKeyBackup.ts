@@ -43,6 +43,7 @@ export type KeyBackupSnapshot = {
   lastSyncedAt: number | null
   lastRecoveredAt?: number | null
   error?: string
+  diagnostic?: string
 }
 
 export type RecoveryProgressStage =
@@ -67,6 +68,7 @@ export type RecoveryProgress = {
   completedAt?: number
   message?: string
   error?: string
+  diagnostic?: string
 }
 
 export type BackupSetupResult = {
@@ -81,6 +83,70 @@ const DEFAULT_UPLOAD_POLL_MS = 800
 
 function safeErrorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback
+}
+
+function mapRecoveryError(error: unknown, fallback = 'Could not restore encrypted room keys.'): {
+  message: string
+  diagnostic?: string
+} {
+  const raw = safeErrorMessage(error, fallback)
+  const diagnostic = error instanceof Error ? `${error.name || 'Error'}: ${raw}` : raw
+
+  if (/loadSessionBackupPrivateKeyFromSecretStorage|missing decryption key in secret storage/i.test(raw)) {
+    return {
+      message: 'Backup decryption key is missing from Secret Storage. Import your backup recovery key directly or verify from another trusted device.',
+      diagnostic,
+    }
+  }
+  if (/Invalid Matrix recovery key|Invalid recovery key|decodeRecoveryKey/i.test(raw)) {
+    return {
+      message: 'Recovery key is invalid. Check that you entered the complete Matrix recovery key.',
+      diagnostic,
+    }
+  }
+  if (/passphrase.*(does not match|incorrect)|incorrect.*passphrase/i.test(raw) || (/does not match/i.test(raw) && /passphrase/i.test(raw))) {
+    return {
+      message: 'Recovery passphrase is incorrect.',
+      diagnostic,
+    }
+  }
+  if (/does not match/i.test(raw)) {
+    return {
+      message: 'Recovery key does not match this account’s Secret Storage or server key backup.',
+      diagnostic,
+    }
+  }
+  if (/Secret Storage is locked/i.test(raw)) {
+    return {
+      message: 'Secret Storage is locked. Enter your recovery key or recovery passphrase to unlock it.',
+      diagnostic,
+    }
+  }
+  if (/not signed by a trusted|not trusted|verification failed/i.test(raw)) {
+    return {
+      message: 'Backup verification failed: the server backup is not signed by a trusted cross-signing identity.',
+      diagnostic,
+    }
+  }
+  if (/No encrypted message-key backup|No backup/i.test(raw)) {
+    return {
+      message: 'Existing server backup is unavailable on the homeserver.',
+      diagnostic,
+    }
+  }
+  if (/network|failed to fetch|fetch|timeout|ECONNREFUSED|ENOTFOUND/i.test(raw)) {
+    return {
+      message: 'Network connection interrupted while contacting the homeserver. Check your connection and try again.',
+      diagnostic,
+    }
+  }
+  if (/abort|cancel|interrupted/i.test(raw)) {
+    return {
+      message: 'Recovery was interrupted before completion. You can safely retry.',
+      diagnostic,
+    }
+  }
+  return { message: raw, diagnostic }
 }
 
 function backupStatusMessage(state: KeyBackupState): string {
@@ -143,6 +209,7 @@ export class MatrixKeyBackupService {
   private readonly onRecoveryProgress?: (progress: RecoveryProgress) => void
   private readonly uploadWaitTimeoutMs: number
   private readonly uploadPollIntervalMs: number
+  private statusGeneration = 0
 
   private snapshot: KeyBackupSnapshot = {
     state: 'not_configured',
@@ -294,6 +361,7 @@ export class MatrixKeyBackupService {
   }
 
   async refreshStatus(options: { forceServerCheck?: boolean; silentCacheUnlock?: boolean } = {}): Promise<KeyBackupSnapshot> {
+    const generation = ++this.statusGeneration
     const crypto = this.client.getCrypto()
     if (!crypto) {
       this.snapshot = {
@@ -380,6 +448,9 @@ export class MatrixKeyBackupService {
         ? (this.snapshot.lastSyncedAt ?? Date.now())
         : this.snapshot.lastSyncedAt
 
+      if (generation !== this.statusGeneration || this.disposed) {
+        return this.snapshot
+      }
       this.snapshot = {
         state,
         version: backupInfo?.version ?? null,
@@ -399,10 +470,15 @@ export class MatrixKeyBackupService {
       this.emitBackupSnapshot()
       return this.snapshot
     } catch (error) {
+      if (generation !== this.statusGeneration || this.disposed) {
+        return this.snapshot
+      }
+      const mapped = mapRecoveryError(error, 'Could not inspect server key backup status.')
       this.snapshot = {
         ...this.snapshot,
         state: 'sync_error',
-        error: safeErrorMessage(error, 'Could not inspect server key backup status.'),
+        error: mapped.message,
+        diagnostic: mapped.diagnostic,
       }
       this.emitBackupSnapshot()
       return this.snapshot
@@ -429,99 +505,132 @@ export class MatrixKeyBackupService {
     if (this.inFlightSetup) return await this.inFlightSetup
 
     const run = async (): Promise<BackupSetupResult> => {
+      this.statusGeneration += 1
       const crypto = this.requireCrypto()
-      this.snapshot = { ...this.snapshot, state: 'setting_up', error: undefined }
+      this.snapshot = { ...this.snapshot, state: 'setting_up', error: undefined, diagnostic: undefined }
       this.emitBackupSnapshot()
 
-      if (options.unlockCredential?.recoveryKey) {
-        await this.keyStore.validateAndCacheRecoveryKey(this.client, options.unlockCredential.recoveryKey)
-      } else if (options.unlockCredential?.passphrase) {
-        await unlockSecretStorageWithPassphrase(this.client, this.keyStore, options.unlockCredential.passphrase)
-      }
-
-      const existingInfo = await crypto.getKeyBackupInfo()
-      if (!existingInfo) {
-        const secretStorageReady = await crypto.isSecretStorageReady().catch(() => false)
-        const defaultKey = await this.client.secretStorage.getKey().catch(() => null)
-        if (!secretStorageReady && !defaultKey) {
-          throw new Error('Set up Cross-Signing & Secret Storage first so your backup decryption key can be protected safely.')
+      try {
+        if (options.unlockCredential?.recoveryKey) {
+          await this.keyStore.validateAndCacheRecoveryKey(this.client, options.unlockCredential.recoveryKey)
+        } else if (options.unlockCredential?.passphrase) {
+          await unlockSecretStorageWithPassphrase(this.client, this.keyStore, options.unlockCredential.passphrase)
         }
-        await crypto.resetKeyBackup()
-      } else {
-        const trust = await crypto.isKeyBackupTrusted(existingInfo)
-        if (!trust.trusted) {
+
+        const existingInfo = await crypto.getKeyBackupInfo()
+        if (!existingInfo) {
+          const secretStorageReady = await crypto.isSecretStorageReady().catch(() => false)
+          const defaultKey = await this.client.secretStorage.getKey().catch(() => null)
+          if (!secretStorageReady && !defaultKey) {
+            throw new Error('Set up Cross-Signing & Secret Storage first so your backup decryption key can be protected safely.')
+          }
+          await crypto.resetKeyBackup()
+        } else {
+          const trust = await crypto.isKeyBackupTrusted(existingInfo)
+          if (!trust.trusted) {
+            this.snapshot = {
+              ...this.snapshot,
+              state: 'untrusted',
+              version: existingInfo.version,
+              trusted: false,
+              error: 'The existing server key backup is not trusted by your verified cross-signing identity.',
+            }
+            this.emitBackupSnapshot()
+            throw new Error('The existing server key backup is not trusted by your verified identity. Verify this device or audit trusted devices first; SA Chat will not replace the existing backup automatically.')
+          }
+          if (!trust.matchesDecryptionKey) {
+            const storedSecret = await this.client.secretStorage.isStored('m.megolm_backup.v1').catch(() => null)
+            if (!storedSecret || Object.keys(storedSecret).length === 0) {
+              throw new Error(
+                `Backup decryption key (m.megolm_backup.v1) is missing from Secret Storage for backup v${existingInfo.version}. Import your backup recovery key directly or verify from another trusted device.`,
+              )
+            }
+            if (!this.keyStore.hasCachedKey()) {
+              throw new Error('Secret Storage is locked. Enter your recovery key or recovery passphrase to unlock backup.')
+            }
+            await crypto.loadSessionBackupPrivateKeyFromSecretStorage()
+          }
+        }
+
+        const checked = await crypto.checkKeyBackupAndEnable()
+        if (!checked?.backupInfo?.version || !checked.trustInfo.trusted) {
+          throw new Error('Key backup could not be verified after setup.')
+        }
+
+        const localBefore = await this.countLocalRoomKeys(crypto)
+        this.statusGeneration += 1
+        this.snapshot = {
+          ...this.snapshot,
+          state: localBefore && localBefore > 0 ? 'uploading_keys' : 'enabled_verified',
+          version: checked.backupInfo.version,
+          trusted: true,
+          matchesDecryptionKey: checked.trustInfo.matchesDecryptionKey,
+          localSessionCount: localBefore,
+          serverSessionCount: checked.backupInfo.count,
+        }
+        this.emitBackupSnapshot()
+
+        const deadline = Date.now() + this.uploadWaitTimeoutMs
+        let latestSnapshot = await this.refreshStatus({ forceServerCheck: true })
+        while (
+          !this.disposed
+          && (latestSnapshot.localSessionCount ?? 0) > 0
+          && Date.now() < deadline
+        ) {
+          const remainingDone = latestSnapshot.remainingToUpload === 0
+          const countCovered = (latestSnapshot.serverSessionCount ?? 0) >= (latestSnapshot.localSessionCount ?? 0)
+          if (remainingDone && (latestSnapshot.serverSessionCount ?? 0) > 0) break
+          if (countCovered) break
+          await new Promise((resolve) => setTimeout(resolve, this.uploadPollIntervalMs))
+          latestSnapshot = await this.refreshStatus({ forceServerCheck: true })
+        }
+
+        latestSnapshot = {
+          ...latestSnapshot,
+          lastSyncedAt: latestSnapshot.state === 'enabled_verified' ? Date.now() : latestSnapshot.lastSyncedAt,
+        }
+        this.snapshot = latestSnapshot
+        this.emitBackupSnapshot()
+
+        const serverCount = latestSnapshot.serverSessionCount ?? 0
+        const localCount = latestSnapshot.localSessionCount ?? 0
+        const uploadedVerified = Boolean(
+          latestSnapshot.version
+          && latestSnapshot.trusted
+          && latestSnapshot.matchesDecryptionKey
+          && (localCount === 0 || serverCount > 0),
+        )
+
+        if (!uploadedVerified && localCount > 0) {
+          throw new Error('Backup version was created, but local historical room keys have not finished uploading yet. Keep this tab open and check backup status again.')
+        }
+
+        return {
+          snapshot: latestSnapshot,
+          uploadedVerified,
+          version: latestSnapshot.version ?? checked.backupInfo.version,
+          serverSessionCount: serverCount,
+        }
+      } catch (error) {
+        const mapped = mapRecoveryError(error, 'Could not complete encrypted key backup setup.')
+        const refreshed = await this.refreshStatus({ forceServerCheck: true }).catch(() => null)
+        if (!refreshed || refreshed.state === 'setting_up') {
           this.snapshot = {
             ...this.snapshot,
-            state: 'untrusted',
-            version: existingInfo.version,
-            trusted: false,
-            error: 'The existing server key backup is not trusted by your verified cross-signing identity.',
+            state: 'sync_error',
+            error: mapped.message,
+            diagnostic: mapped.diagnostic,
           }
           this.emitBackupSnapshot()
-          throw new Error('The existing server key backup is not trusted by your verified identity. Verify this device or audit trusted devices first; SA Chat will not replace the existing backup automatically.')
+        } else {
+          this.snapshot = {
+            ...refreshed,
+            error: mapped.message,
+            diagnostic: mapped.diagnostic,
+          }
+          this.emitBackupSnapshot()
         }
-        if (!trust.matchesDecryptionKey) {
-          await crypto.loadSessionBackupPrivateKeyFromSecretStorage()
-        }
-      }
-
-      const checked = await crypto.checkKeyBackupAndEnable()
-      if (!checked?.backupInfo?.version || !checked.trustInfo.trusted) {
-        throw new Error('Key backup could not be verified after setup.')
-      }
-
-      const localBefore = await this.countLocalRoomKeys(crypto)
-      this.snapshot = {
-        ...this.snapshot,
-        state: localBefore && localBefore > 0 ? 'uploading_keys' : 'enabled_verified',
-        version: checked.backupInfo.version,
-        trusted: true,
-        matchesDecryptionKey: checked.trustInfo.matchesDecryptionKey,
-        localSessionCount: localBefore,
-        serverSessionCount: checked.backupInfo.count,
-      }
-      this.emitBackupSnapshot()
-
-      const deadline = Date.now() + this.uploadWaitTimeoutMs
-      let latestSnapshot = await this.refreshStatus({ forceServerCheck: true })
-      while (
-        !this.disposed
-        && (latestSnapshot.localSessionCount ?? 0) > 0
-        && Date.now() < deadline
-      ) {
-        const remainingDone = latestSnapshot.remainingToUpload === 0
-        const countCovered = (latestSnapshot.serverSessionCount ?? 0) >= (latestSnapshot.localSessionCount ?? 0)
-        if (remainingDone && (latestSnapshot.serverSessionCount ?? 0) > 0) break
-        if (countCovered) break
-        await new Promise((resolve) => setTimeout(resolve, this.uploadPollIntervalMs))
-        latestSnapshot = await this.refreshStatus({ forceServerCheck: true })
-      }
-
-      latestSnapshot = {
-        ...latestSnapshot,
-        lastSyncedAt: latestSnapshot.state === 'enabled_verified' ? Date.now() : latestSnapshot.lastSyncedAt,
-      }
-      this.snapshot = latestSnapshot
-      this.emitBackupSnapshot()
-
-      const serverCount = latestSnapshot.serverSessionCount ?? 0
-      const localCount = latestSnapshot.localSessionCount ?? 0
-      const uploadedVerified = Boolean(
-        latestSnapshot.version
-        && latestSnapshot.trusted
-        && latestSnapshot.matchesDecryptionKey
-        && (localCount === 0 || serverCount > 0),
-      )
-
-      if (!uploadedVerified && localCount > 0) {
-        throw new Error('Backup version was created, but local historical room keys have not finished uploading yet. Keep this tab open and check backup status again.')
-      }
-
-      return {
-        snapshot: latestSnapshot,
-        uploadedVerified,
-        version: latestSnapshot.version ?? checked.backupInfo.version,
-        serverSessionCount: serverCount,
+        throw new Error(mapped.message)
       }
     }
 
@@ -550,13 +659,13 @@ export class MatrixKeyBackupService {
       try {
         const matchedSecretStorage = await tryUnlockSecretStorageWithRecoveryKey(this.client, this.keyStore, trimmed)
         if (matchedSecretStorage) {
-          await this.restoreCrossSigningIfStoredAndMissing(crypto)
-          const stored = await this.client.secretStorage.isStored('m.megolm_backup.v1').catch(() => null)
-          if (stored && Object.keys(stored).length > 0) {
+          await this.restoreCrossSigningIfStoredAndMissing(crypto).catch(() => undefined)
+          const secretValue = await this.client.secretStorage.get('m.megolm_backup.v1').catch(() => null)
+          if (typeof secretValue === 'string' && secretValue.length > 0) {
             await crypto.loadSessionBackupPrivateKeyFromSecretStorage()
             return
           }
-          // Secret Storage unlocked, but m.megolm_backup.v1 is missing: check if the key itself is the backup key.
+          // Secret Storage unlocked, but m.megolm_backup.v1 is missing or encrypted under another key: check direct backup key.
           if (typeof crypto.storeSessionBackupPrivateKey === 'function') {
             await crypto.storeSessionBackupPrivateKey(decoded, info.version).catch(() => undefined)
             const trust = await crypto.isKeyBackupTrusted(info)
@@ -613,9 +722,9 @@ export class MatrixKeyBackupService {
       const passphraseKey = await findPassphraseSecretStorageKey(this.client).catch(() => null)
       if (passphraseKey) {
         await unlockSecretStorageWithPassphrase(this.client, this.keyStore, passphrase)
-        await this.restoreCrossSigningIfStoredAndMissing(crypto)
-        const stored = await this.client.secretStorage.isStored('m.megolm_backup.v1').catch(() => null)
-        if (stored && Object.keys(stored).length > 0) {
+        await this.restoreCrossSigningIfStoredAndMissing(crypto).catch(() => undefined)
+        const secretValue = await this.client.secretStorage.get('m.megolm_backup.v1').catch(() => null)
+        if (typeof secretValue === 'string' && secretValue.length > 0) {
           await crypto.loadSessionBackupPrivateKeyFromSecretStorage()
           return
         }
@@ -711,7 +820,16 @@ export class MatrixKeyBackupService {
         }
 
         if (!trust.matchesDecryptionKey) {
-          await crypto.loadSessionBackupPrivateKeyFromSecretStorage()
+          const secretValue = this.keyStore.hasCachedKey()
+            ? await this.client.secretStorage.get('m.megolm_backup.v1').catch(() => null)
+            : null
+          if (typeof secretValue === 'string' && secretValue.length > 0) {
+            await crypto.loadSessionBackupPrivateKeyFromSecretStorage()
+          } else {
+            throw new Error(
+              `Backup v${info.version} decryption key (m.megolm_backup.v1) is missing from Secret Storage. Import your backup recovery key directly or verify from another trusted device.`,
+            )
+          }
         }
         const verifiedAfterLoad = await crypto.isKeyBackupTrusted(info)
         if (!verifiedAfterLoad.trusted || !verifiedAfterLoad.matchesDecryptionKey) {
@@ -790,15 +908,16 @@ export class MatrixKeyBackupService {
         this.updateRecovery(finalState)
         return finalState
       } catch (error) {
-        const message = safeErrorMessage(error, 'Could not restore encrypted room keys.')
+        const mapped = mapRecoveryError(error, 'Could not restore encrypted room keys.')
         this.updateRecovery({
           active: false,
           method,
           stage: 'error',
-          error: message,
-          message,
+          error: mapped.message,
+          diagnostic: mapped.diagnostic,
+          message: mapped.message,
         })
-        throw error
+        throw new Error(mapped.message)
       }
     }
 

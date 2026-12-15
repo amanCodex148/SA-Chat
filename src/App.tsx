@@ -1104,7 +1104,9 @@ export default function App() {
       const verification = verificationServiceRef.current
       if (verification) setVerificationSnapshot(verification.getSnapshot())
       if (!preSetupHasBackup && keyBackupServiceRef.current) {
-        await keyBackupServiceRef.current.setupAndUploadHistoricalBackup().catch(() => undefined)
+        await keyBackupServiceRef.current.setupAndUploadHistoricalBackup().catch((backupError) => {
+          notify(humanError(backupError))
+        })
       } else {
         await keyBackupServiceRef.current?.refreshStatus({ forceServerCheck: true, silentCacheUnlock: true }).catch(() => undefined)
       }

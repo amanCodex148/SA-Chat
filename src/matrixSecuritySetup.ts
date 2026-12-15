@@ -16,8 +16,17 @@ export type SecuritySetupStatus = {
   crossSigningReady: boolean
   secretStorageReady: boolean
   identityExists: boolean
+  cachedPrivateKeysCount: number
+  crossSigningInSecretStorage: boolean
+  secretStorageKeyExists: boolean
+  secretStorageUnlocked: boolean
+  backupSecretStored: boolean
+  backupPrivateKeyAvailable: boolean
+  passphraseMetadataExists: boolean
   passphraseConfigured: boolean
   keyBackupExists: boolean
+  keyBackupTrusted: boolean
+  keyBackupVersion: string | null
   crossSigning: CrossSigningStatus
   secretStorage: SecretStorageStatus
 }
@@ -52,7 +61,17 @@ export class MatrixSecuritySetup {
       ? await crypto.userHasCrossSigningKeys(this.userId, true)
       : false
     await crypto.getUserDeviceInfo([this.userId], true)
-    const [crossSigningReady, secretStorageReady, crossSigning, secretStorage, keys, passphraseKey, backupInfo] = await Promise.all([
+    const [
+      crossSigningReady,
+      secretStorageReady,
+      crossSigning,
+      secretStorage,
+      keys,
+      passphraseKey,
+      backupInfo,
+      backupSecretStoredMap,
+      storedBackupKey,
+    ] = await Promise.all([
       crypto.isCrossSigningReady(),
       crypto.isSecretStorageReady(),
       crypto.getCrossSigningStatus(),
@@ -60,13 +79,36 @@ export class MatrixSecuritySetup {
       crypto.getUserCrossSigningKeys(this.userId),
       findPassphraseSecretStorageKey(this.client).catch(() => null),
       typeof crypto.getKeyBackupInfo === 'function' ? crypto.getKeyBackupInfo().catch(() => null) : Promise.resolve(null),
+      typeof this.client.secretStorage?.isStored === 'function'
+        ? this.client.secretStorage.isStored('m.megolm_backup.v1').catch(() => null)
+        : Promise.resolve(null),
+      typeof crypto.getSessionBackupPrivateKey === 'function' ? crypto.getSessionBackupPrivateKey().catch(() => null) : Promise.resolve(null),
     ])
+    const backupTrust = backupInfo && typeof crypto.isKeyBackupTrusted === 'function'
+      ? await crypto.isKeyBackupTrusted(backupInfo).catch(() => null)
+      : null
+    const cachedPrivateKeysCount = Object.values(crossSigning.privateKeysCachedLocally).filter(Boolean).length
+    const backupSecretStored = Boolean(backupSecretStoredMap && Object.keys(backupSecretStoredMap).length > 0)
+    const keyBackupTrusted = Boolean(backupTrust?.trusted)
+    const backupPrivateKeyAvailable = Boolean(backupTrust?.matchesDecryptionKey || (storedBackupKey && keyBackupTrusted))
+    const secretStorageKeyExists = Boolean(secretStorage.defaultKeyId)
+    const secretStorageUnlocked = this.keyStore.hasCachedKey()
+    const passphraseMetadataExists = Boolean(passphraseKey)
     return {
-      crossSigningReady,
-      secretStorageReady,
+      crossSigningReady: Boolean(crossSigningReady && cachedPrivateKeysCount === 3),
+      secretStorageReady: Boolean(secretStorageReady && secretStorageKeyExists),
       identityExists: Boolean(serverHasIdentity || (keys && Object.values(keys).some(Boolean))),
-      passphraseConfigured: Boolean(passphraseKey),
+      cachedPrivateKeysCount,
+      crossSigningInSecretStorage: Boolean(crossSigning.privateKeysInSecretStorage),
+      secretStorageKeyExists,
+      secretStorageUnlocked,
+      backupSecretStored,
+      backupPrivateKeyAvailable,
+      passphraseMetadataExists,
+      passphraseConfigured: Boolean(passphraseMetadataExists && (!backupInfo?.version || backupSecretStored)),
       keyBackupExists: Boolean(backupInfo?.version),
+      keyBackupTrusted,
+      keyBackupVersion: backupInfo?.version ?? null,
       crossSigning,
       secretStorage,
     }

@@ -105,7 +105,10 @@ export function EncryptionRecoveryModal({
     setActiveTab(initialTab)
     setActionError('')
     setActionNotice('')
-  }, [open, initialTab])
+    if (connected) {
+      void onRefreshBackup()
+    }
+  }, [open, initialTab, connected])
 
   if (!open) return null
 
@@ -334,7 +337,13 @@ export function EncryptionRecoveryModal({
               </div>
               <div>
                 <span>Recovery passphrase</span>
-                <strong>{backupSnapshot.passphraseConfigured ? 'Configured' : 'Recovery key only'}</strong>
+                <strong>
+                  {backupSnapshot.passphraseConfigured
+                    ? (backupSnapshot.backupSecretStored || !backupSnapshot.version
+                      ? 'Configured'
+                      : 'Metadata only (backup key missing)')
+                    : 'Recovery key only'}
+                </strong>
               </div>
               <div>
                 <span>Last synced</span>
@@ -676,7 +685,7 @@ export function EncryptionRecoveryModal({
                   {recoveryProgress.stage === 'done'
                     ? 'Recovery completed'
                     : recoveryProgress.stage === 'error'
-                      ? 'Recovery stopped'
+                      ? 'Recovery needs attention'
                       : 'Restoring encrypted history'}
                 </span>
               </strong>
@@ -709,6 +718,12 @@ export function EncryptionRecoveryModal({
         )}
 
         {actionError && <p className="auth-error" role="alert">{actionError}</p>}
+        {(recoveryProgress.diagnostic || backupSnapshot?.diagnostic) && (
+          <details className="recovery-diagnostic">
+            <summary>Developer diagnostics</summary>
+            <code>{recoveryProgress.diagnostic || backupSnapshot?.diagnostic}</code>
+          </details>
+        )}
         {actionNotice && <div className="key-recovery-status" role="status">{actionNotice}</div>}
 
         <div className="account-security">

@@ -103,7 +103,7 @@ export function MatrixSecuritySetupDialog({ open, connected, busy, status, onClo
   const prompt = activePrompt
   const isReady = Boolean(status?.crossSigningReady && status.secretStorageReady)
   const isWorking = working || busy
-  const cachedPrivateKeys = status ? Object.values(status.crossSigning.privateKeysCachedLocally).filter(Boolean).length : 0
+  const cachedPrivateKeys = status?.cachedPrivateKeysCount ?? 0
 
   return <div className="modal-scrim verification-scrim setup-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !isWorking && !prompt) closeDialog() }}>
     <section className="account-modal verification-modal setup-modal" role="dialog" aria-modal="true" aria-labelledby="security-setup-title">
@@ -118,11 +118,11 @@ export function MatrixSecuritySetupDialog({ open, connected, busy, status, onClo
       </div>
 
       <div className="security-setup-status" aria-live="polite">
-        <div><span>Cross-signing identity</span><strong className={status?.crossSigningReady ? 'is-ready' : ''}>{status ? status.crossSigningReady ? 'Ready' : status.identityExists ? 'Existing identity needs access' : 'Not set up' : 'Checking…'}</strong></div>
-        <div><span>Secret Storage</span><strong className={status?.secretStorageReady ? 'is-ready' : ''}>{status ? status.secretStorageReady ? 'Ready' : status.secretStorage.defaultKeyId ? 'Key exists; setup incomplete' : 'Not set up' : 'Checking…'}</strong></div>
-        <div><span>Encrypted key backup</span><strong className={status?.keyBackupExists ? 'is-ready' : ''}>{status ? status.keyBackupExists ? 'Configured on homeserver' : status.secretStorageReady ? 'Not configured' : 'Created automatically on setup' : 'Checking…'}</strong></div>
-        <div><span>Recovery passphrase</span><strong className={status?.passphraseConfigured ? 'is-ready' : ''}>{status ? status.passphraseConfigured ? 'Configured' : 'Recovery key only' : 'Checking…'}</strong></div>
-        {status && <small>Private signing keys available in this browser: {cachedPrivateKeys} of 3. Existing Matrix key state is preserved.</small>}
+        <div><span>Cross-signing identity</span><strong className={status?.crossSigningReady ? 'is-ready' : ''}>{status ? status.crossSigningReady ? 'Ready (3 of 3 signing keys cached)' : status.identityExists ? 'Public identity exists; signing keys missing' : 'Not set up' : 'Checking…'}</strong></div>
+        <div><span>Secret Storage</span><strong className={status?.secretStorageReady && status?.secretStorageUnlocked ? 'is-ready' : ''}>{status ? status.secretStorageReady ? (status.secretStorageUnlocked ? 'Unlocked and ready' : 'Configured (locked)') : status.secretStorageKeyExists ? (status.backupSecretStored ? 'Key exists; setup incomplete' : 'Key exists; backup secret missing') : 'Not set up' : 'Checking…'}</strong></div>
+        <div><span>Encrypted key backup</span><strong className={status?.keyBackupExists && status?.backupPrivateKeyAvailable && status?.keyBackupTrusted ? 'is-ready' : ''}>{status ? status.keyBackupExists ? (status.backupPrivateKeyAvailable && status.keyBackupTrusted ? `Synced (v${status.keyBackupVersion ?? '1'})` : status.backupSecretStored ? `On homeserver (v${status.keyBackupVersion ?? '1'}; locked)` : `On homeserver (v${status.keyBackupVersion ?? '1'}; key missing from Secret Storage)`) : status.secretStorageReady ? 'Not configured' : 'Created automatically on setup' : 'Checking…'}</strong></div>
+        <div><span>Recovery passphrase</span><strong className={status?.passphraseConfigured ? 'is-ready' : ''}>{status ? status.passphraseConfigured ? 'Configured and usable' : status.passphraseMetadataExists ? 'Metadata exists; backup secret missing' : 'Recovery key only' : 'Checking…'}</strong></div>
+        {status && <small>Private signing keys cached locally: {status.cachedPrivateKeysCount} of 3 · Cross-signing in Secret Storage: {status.crossSigningInSecretStorage ? 'Stored' : 'Missing'} · Backup secret (m.megolm_backup.v1): {status.backupSecretStored ? 'Stored' : 'Missing'}.</small>}
       </div>
 
       {canCreatePassphrase && !prompt && <div className="setup-mode-panel">

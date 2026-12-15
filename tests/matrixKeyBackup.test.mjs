@@ -279,7 +279,7 @@ test('MatrixKeyBackupService startup auto-check handles missing, unavailable, un
   const svcUntrusted = new MatrixKeyBackupService(untrustedHarness.client, userId, { keyStore: untrustedHarness.keyStore })
   const untrustedSnap = await svcUntrusted.checkOnStartupOrReconnect()
   assert.equal(untrustedSnap.state, 'untrusted')
-  await assert.rejects(() => svcUntrusted.setupAndUploadHistoricalBackup(), /not trusted/i)
+  await assert.rejects(() => svcUntrusted.setupAndUploadHistoricalBackup(), /not signed by a trusted|Backup verification failed/i)
   assert.equal(untrustedHarness.state.resetBackupCalls, 0)
 
   // 3. Trusted backup without local cached key -> key_unavailable (never pops prompt)
@@ -400,7 +400,7 @@ test('restoreWithRecoveryKey validates key, restores cross-signing and room keys
   const emptySvc = new MatrixKeyBackupService(emptySvcHarness.client, userId, { keyStore: emptySvcHarness.keyStore })
   await assert.rejects(
     () => emptySvc.restoreWithRecoveryKey(good.encoded),
-    /No encrypted message-key backup is available for this account/i,
+    /Existing server backup is unavailable on the homeserver/i,
   )
 })
 
@@ -627,4 +627,26 @@ test('describeKeyBackupState distinguishes missing m.megolm_backup.v1 vs locked 
     lastRecoveredAt: null,
   })
   assert.match(storedSecretMsg, /Secret Storage is locked/i)
+})
+
+test('setupAndUploadHistoricalBackup never remains stuck in setting_up when backup key is missing or Secret Storage is locked', async () => {
+  const secretStorageKey = createRandomKeyMaterial()
+  const keyInfo = { algorithm: 'm.secret_storage.v1.aes-hmac-sha2', iv: 'iv-s', mac: 'mac-s' }
+  const harness = createFakeSecretStorageClient({
+    initialKeys: new Map([['key-default', { raw: secretStorageKey.raw, info: keyInfo }]]),
+    secrets: new Map(),
+    secretKeyMap: new Map(),
+    backupInfo: { version: '1', count: 9 },
+    backupTrusted: true,
+    backupMatchesKey: false,
+  })
+  const svc = new MatrixKeyBackupService(harness.client, userId, { keyStore: harness.keyStore })
+  await assert.rejects(
+    () => svc.setupAndUploadHistoricalBackup(),
+    /Backup decryption key \(m\.megolm_backup\.v1\) is missing from Secret Storage/i,
+  )
+  const snap = svc.getBackupSnapshot()
+  assert.notEqual(snap.state, 'setting_up')
+  assert.equal(snap.state, 'key_unavailable')
+  assert.ok(snap.error && !snap.error.includes('loadSessionBackupPrivateKeyFromSecretStorage'))
 })

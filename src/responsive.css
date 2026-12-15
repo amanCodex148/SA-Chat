@@ -155,6 +155,7 @@
 .message-status-badge.status-failed { color: #f09e96; }
 .message-status-badge.status-queued { color: #d5c18b; }
 .message-status-badge.status-cancelled { color: #8c8c96; }
+.bubble > span { white-space: pre-wrap; overflow-wrap: anywhere; }
 .message-row.is-sending .bubble, .message-row.is-queued .bubble { opacity: .85; }
 .message-row.is-failed .bubble { border: 1px solid #6b2e2a; }
 .message-status-error { margin-top: 4px; padding: 5px 8px; border: 1px solid #4d2624; border-radius: 7px; background: #190d0c; color: #f0b3ad; font-size: 10px; line-height: 1.35; }

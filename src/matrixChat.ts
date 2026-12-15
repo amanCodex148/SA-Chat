@@ -1066,6 +1066,7 @@ function runSingleFlightTxn<T>(client: sdk.MatrixClient, txnId: string, fn: () =
 export async function sendEncryptedText(client: sdk.MatrixClient, room: sdk.Room, body: string, replyToEventId?: string, transactionId?: string) {
   requireSecureContext()
   if (!room.hasEncryptionStateEvent()) throw new Error('Sending is blocked because this conversation is not encrypted.')
+  if (!body.trim() || body.length > 10_000) throw new Error('Messages must contain 1–10,000 characters.')
   const txnId = transactionId || createTransactionId()
   if (replyToEventId) {
     return runSingleFlightTxn(client, txnId, () =>

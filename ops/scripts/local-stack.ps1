@@ -74,7 +74,11 @@ switch ($Action) {
     "restart" {
         Write-Host "[$Mode] Safely restarting application services..." -ForegroundColor Cyan
         Invoke-Dc @("restart", "api", "web", "synapse", "caddy")
-        Start-Sleep -Seconds 3
+        for ($i = 0; $i -lt 15; $i++) {
+            & docker compose @ComposeArgs exec -T api python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)" 2>$null
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep -Seconds 2
+        }
         Test-LocalDiagnostics
     }
     "status" {

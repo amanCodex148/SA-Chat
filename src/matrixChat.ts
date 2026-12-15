@@ -596,6 +596,103 @@ export async function signInMatrix(username: string, password: string, options: 
   return session
 }
 
+const MATRIX_REGISTER_USERNAME_PATTERN = /^[a-z0-9._=\-/+]+$/
+
+/**
+ * Validate display name, localpart username, password, and invitation token before
+ * sending a Matrix registration request.
+ */
+export function validateMatrixRegistrationInput(
+  username: string,
+  password: string,
+  displayName: string,
+  registrationToken: string,
+): { username: string; password: string; displayName: string; registrationToken: string } {
+  const trimmedDisplayName = displayName.trim()
+  if (!trimmedDisplayName || trimmedDisplayName.length > 80) {
+    throw new Error('Enter a display name (1 to 80 characters).')
+  }
+  const trimmedUsername = username.trim()
+  if (!trimmedUsername) {
+    throw new Error('Enter a username.')
+  }
+  if (!MATRIX_REGISTER_USERNAME_PATTERN.test(trimmedUsername)) {
+    throw new Error("Username can only use lowercase letters, numbers, and '._=-/+' characters (without @ or :domain).")
+  }
+  if (password.length < 12) {
+    throw new Error('Password must be at least 12 characters.')
+  }
+  if (password.length > 128) {
+    throw new Error('Password must be 128 characters or fewer.')
+  }
+  const trimmedToken = registrationToken.trim()
+  if (!trimmedToken) {
+    throw new Error('Enter the invitation token from your SA Chat admin.')
+  }
+  return {
+    username: trimmedUsername,
+    password,
+    displayName: trimmedDisplayName,
+    registrationToken: trimmedToken,
+  }
+}
+
+/**
+ * Map Matrix registration and UIA errors to safe, user-facing messages
+ * without exposing homeserver URLs or internal protocol details.
+ */
+export function formatMatrixRegistrationError(error: unknown): string {
+  if (!error || typeof error !== 'object') {
+    return 'Unable to create your account right now. Please try again.'
+  }
+  const candidate = error as {
+    name?: string
+    message?: string
+    errcode?: string
+    httpStatus?: number
+    data?: { errcode?: string; error?: string }
+  }
+  const errcode = candidate.errcode ?? candidate.data?.errcode
+  const httpStatus = candidate.httpStatus
+  const rawMessage = typeof candidate.message === 'string' ? candidate.message : ''
+
+  if (errcode === 'M_USER_IN_USE') {
+    return 'That username is already taken. Choose another username or sign in.'
+  }
+  if (errcode === 'M_INVALID_USERNAME') {
+    return "Username can only use lowercase letters, numbers, and '._=-/+' characters."
+  }
+  if (errcode === 'M_WEAK_PASSWORD') {
+    return 'Choose a stronger password (at least 12 characters).'
+  }
+  if (errcode === 'M_EXCLUSIVE') {
+    return 'That username is reserved by the homeserver.'
+  }
+  if (errcode === 'M_UNAUTHORIZED' || errcode === 'M_FORBIDDEN' || httpStatus === 401 || httpStatus === 403 || /invalid registration token/i.test(rawMessage)) {
+    return 'The invitation token is invalid or expired.'
+  }
+  if (errcode === 'M_LIMIT_EXCEEDED' || httpStatus === 429) {
+    return 'Too many registration attempts. Please wait a moment and try again.'
+  }
+  if (errcode === 'M_INVALID_PARAM' || errcode === 'M_BAD_JSON' || errcode === 'M_NOT_JSON' || errcode === 'M_UNKNOWN' || httpStatus === 400) {
+    return 'Please check your registration details and try again.'
+  }
+  if (typeof httpStatus === 'number' && httpStatus >= 500) {
+    return 'The Matrix homeserver is currently unavailable. Please try again.'
+  }
+  if (
+    candidate.name === 'ConnectionError'
+    || candidate.name === 'AbortError'
+    || /failed to fetch|networkerror|load failed|fetch failed|econnrefused|enotfound|etimedout|network/i.test(rawMessage)
+  ) {
+    return 'Cannot reach the Matrix homeserver. Check your connection and try again.'
+  }
+  if (rawMessage && !/MatrixError:|https?:\/\//i.test(rawMessage)) {
+    return rawMessage
+  }
+  return 'Unable to create your account right now. Please try again.'
+}
+
 export async function registerMatrix(
   username: string,
   password: string,
@@ -604,23 +701,24 @@ export async function registerMatrix(
   options: SignInOptions = {},
 ): Promise<MatrixSession> {
   requireSecureContext()
+  const validated = validateMatrixRegistrationInput(username, password, displayName, registrationToken)
   const baseUrl = matrixBaseUrl()
   const rememberMe = Boolean(options.rememberMe)
   const deviceId = await resolveLoginDeviceId({
     homeserver: baseUrl,
-    usernameOrUserId: username,
+    usernameOrUserId: validated.username,
     reuseRememberedDevice: rememberMe,
   })
-  const client = sdk.createClient({ baseUrl })
+  const makeClient = options.createClientFn ?? sdk.createClient
+  const client = makeClient({ baseUrl })
   const request = {
-    username: username.trim(),
-    password,
+    username: validated.username,
+    password: validated.password,
     device_id: deviceId,
     initial_device_display_name: options.initialDeviceName?.trim() || 'SA Chat Web',
     refresh_token: true,
   }
-  const token = registrationToken.trim()
-  if (!token) throw new Error('Enter the invitation token from your SA Chat admin.')
+  const token = validated.registrationToken
   let interactiveAuth!: sdk.InteractiveAuth<Awaited<ReturnType<typeof client.registerRequest>>>
   interactiveAuth = new sdk.InteractiveAuth({
     matrixClient: client,
@@ -629,7 +727,7 @@ export async function registerMatrix(
     doRequest: (auth) => client.registerRequest(auth ? { ...request, auth } : request),
     stateUpdated: (stage, status) => {
       if (status.errcode || status.error) {
-        throw new Error(status.error || 'The homeserver rejected the invitation token.')
+        throw new Error(formatMatrixRegistrationError(status))
       }
       if (stage === 'm.login.registration_token' || stage === 'org.matrix.msc3231.login.registration_token') {
         void interactiveAuth.submitAuthDict({ type: stage, token })
@@ -639,8 +737,15 @@ export async function registerMatrix(
     },
     requestEmailToken: async () => { throw new Error('Email verification is not configured for SA Chat.') },
   })
-  const result = await interactiveAuth.attemptAuth() as Awaited<ReturnType<typeof client.registerRequest>> & { refresh_token?: string; expires_in_ms?: number }
-  if (!result.access_token || !result.device_id) throw new Error('The homeserver registered the account but did not return a usable device session.')
+  let result: Awaited<ReturnType<typeof client.registerRequest>> & { refresh_token?: string; expires_in_ms?: number }
+  try {
+    result = await interactiveAuth.attemptAuth() as Awaited<ReturnType<typeof client.registerRequest>> & { refresh_token?: string; expires_in_ms?: number }
+  } catch (error) {
+    throw new Error(formatMatrixRegistrationError(error))
+  }
+  if (!result?.user_id || !result?.access_token || !result?.device_id) {
+    throw new Error('The homeserver registered the account but did not return a usable device session.')
+  }
   const now = Date.now()
   const accessTokenExpiresAt = expiresAtFromLifetimeMs(result.expires_in_ms, now)
   const session: MatrixSession = {
@@ -660,9 +765,11 @@ export async function registerMatrix(
       : {}),
   }
   saveSession(session)
-  const authenticated = sdk.createClient({ baseUrl: session.homeserver, accessToken: session.accessToken, userId: session.userId, deviceId: session.deviceId })
+  const authenticated = makeClient({ baseUrl: session.homeserver, accessToken: session.accessToken, userId: session.userId, deviceId: session.deviceId })
   try {
-    await authenticated.setDisplayName(displayName.trim())
+    await authenticated.setDisplayName(validated.displayName)
+  } catch {
+    // Non-fatal: the account and session are already registered; display name can be updated later.
   } finally {
     authenticated.stopClient()
     authenticated.removeAllListeners?.()

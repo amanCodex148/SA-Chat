@@ -231,15 +231,23 @@ export function getSavedSession(): MatrixSession | null {
   try {
     const value = sessionStorage.getItem(STORAGE_KEY)
     if (value) {
-      const parsed = JSON.parse(value) as MatrixSession
+      const parsed = JSON.parse(value) as Partial<MatrixSession>
       if (parsed.rememberMe && typeof parsed.sessionExpiresAt === 'number' && parsed.sessionExpiresAt <= now) {
         clearSavedSession({ clearPersistent: true })
         return null
       }
-      return parsed
+      if (
+        typeof parsed.userId === 'string' && parsed.userId
+        && typeof parsed.deviceId === 'string' && parsed.deviceId
+        && typeof parsed.accessToken === 'string' && parsed.accessToken
+        && typeof parsed.homeserver === 'string' && parsed.homeserver
+      ) {
+        return parsed as MatrixSession
+      }
+      sessionStorage.removeItem(STORAGE_KEY)
     }
   } catch {
-    // Fall through to persistent remembered session lookup.
+    try { sessionStorage.removeItem(STORAGE_KEY) } catch { /* ignore storage cleanup errors */ }
   }
 
   const remembered = loadPersistentRememberedSession(undefined, now)

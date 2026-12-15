@@ -331,6 +331,7 @@ export function loadPersistentRememberedSession(
       sessionExpiresAt: parsed.sessionExpiresAt,
     }
   } catch {
+    try { sharedStorage.removeItem(REMEMBERED_SESSION_STORAGE_KEY) } catch { /* ignore */ }
     return null
   }
 }

@@ -1247,6 +1247,39 @@ function linkAbortSignals(external?: AbortSignal): { controller: AbortController
   return { controller, timedOut: () => didTimeout, armTimeout, clear }
 }
 
+const SUPPORTED_ATTACHMENT_EXTENSIONS = new Set([
+  '.gif', '.pdf', '.txt', '.json', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
+  '.zip', '.rar', '.7z', '.csv', '.odt', '.ods', '.odp', '.rtf', '.xml', '.yaml', '.yml', '.md', '.bin',
+])
+const BLOCKED_ATTACHMENT_EXTENSIONS = new Set([
+  '.exe', '.dll', '.bat', '.cmd', '.ps1', '.sh', '.msi', '.vbs', '.js', '.mjs', '.cjs', '.html', '.htm', '.svg',
+])
+
+/**
+ * Validate attachment size and type before encrypting and uploading to Matrix media.
+ */
+export function validateEncryptedAttachmentFile(file: Pick<File, 'name' | 'size' | 'type'>): void {
+  if (file.size <= 0) {
+    throw new Error('Empty files cannot be sent.')
+  }
+  if (file.size > MAX_ATTACHMENT_BYTES) {
+    throw new Error('Files must be smaller than 100 MB.')
+  }
+  const lowerName = file.name.trim().toLowerCase()
+  const dotIndex = lowerName.lastIndexOf('.')
+  const ext = dotIndex >= 0 ? lowerName.slice(dotIndex) : ''
+  const mime = (file.type || '').trim().toLowerCase()
+  if (BLOCKED_ATTACHMENT_EXTENSIONS.has(ext) || mime === 'image/svg+xml' || mime === 'text/html' || mime.includes('javascript') || mime === 'application/x-msdownload') {
+    throw new Error('Unsupported file type.')
+  }
+  const safeMediaMime = (mime.startsWith('image/') && mime !== 'image/svg+xml')
+    || mime.startsWith('video/')
+    || mime.startsWith('audio/')
+  if (!safeMediaMime && !SUPPORTED_ATTACHMENT_EXTENSIONS.has(ext)) {
+    throw new Error('Unsupported file type.')
+  }
+}
+
 export async function sendEncryptedFile(
   client: sdk.MatrixClient,
   room: sdk.Room,
@@ -1259,7 +1292,7 @@ export async function sendEncryptedFile(
   requireSecureContext()
   if (!globalThis.crypto?.subtle) throw new Error('Encrypted file attachments require HTTPS. Text testing mode does not enable insecure file encryption.')
   if (!room.hasEncryptionStateEvent()) throw new Error('Sending is blocked because this conversation is not encrypted.')
-  if (file.size > MAX_ATTACHMENT_BYTES) throw new Error('Files must be smaller than 100 MB.')
+  validateEncryptedAttachmentFile(file)
 
   const txnId = options.transactionId || createTransactionId()
   if (activeAttachmentUploadControllers.has(txnId)) {

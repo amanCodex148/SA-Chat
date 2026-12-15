@@ -1659,10 +1659,12 @@ export default function App() {
     let uploaded = 0
     const failures: string[] = []
     try {
-      const { sendEncryptedFile } = await import('./matrixChat')
+      const { sendEncryptedFile, validateEncryptedAttachmentFile } = await import('./matrixChat')
       for (const [index, file] of files.entries()) {
-        if (file.size > 100 * 1024 * 1024) {
-          failures.push(`${file.name}: Files must be smaller than 100 MB.`)
+        try {
+          validateEncryptedAttachmentFile(file)
+        } catch (validationError) {
+          failures.push(`${file.name}: ${humanError(validationError)}`)
           continue
         }
         const txnId = createTransactionId()

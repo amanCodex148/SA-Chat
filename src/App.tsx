@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type FormEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import type * as sdk from 'matrix-js-sdk'
 import { ArrowLeft, Bell, BellOff, CalendarClock, Clock, Copy, Eye, EyeOff, File, FileText, ImagePlus, Info, LockKeyhole, LogOut, Inbox, MessageCircle, MessageSquareReply, MoreVertical, Pencil, Plus, RotateCcw, Search, Send, ShieldCheck, Smile, Trash2, UserRound, X } from 'lucide-react'
 import { createPortal } from 'react-dom'
@@ -30,6 +30,7 @@ import {
   computeRoomUnreadCount,
   formatTypingSummary,
   formatUnreadBadge,
+  isEmojiOnlyText,
   isRoomMuted,
   loadNotificationPreferences,
   NotificationDeduplicator,
@@ -45,6 +46,8 @@ import {
 } from './matrixNotifications'
 import { handleComposerKeyDown } from './composerInput'
 import { AnchoredEmojiPicker } from './components/AnchoredEmojiPicker'
+import { ImageViewerModal, type ViewerImageItem } from './components/ImageViewerModal'
+import { extractClipboardImageFiles, readImageDimensions, revokePendingPastedImages, type PendingPastedImage } from './clipboardImagePaste'
 import { InvitationsView } from './components/InvitationsView'
 import {
   acceptMatrixInvitation,
@@ -191,6 +194,11 @@ export default function App() {
   const [downloads, setDownloads] = useState<Record<string, string>>({})
   const [downloadingIds, setDownloadingIds] = useState<Record<string, boolean>>({})
   const [downloadErrors, setDownloadErrors] = useState<Record<string, string>>({})
+  const [pendingImages, setPendingImages] = useState<PendingPastedImage[]>([])
+  const pendingImagesRef = useRef<PendingPastedImage[]>([])
+  pendingImagesRef.current = pendingImages
+  const [viewerImageId, setViewerImageId] = useState<string | null>(null)
+  const autoDecryptAttemptedRef = useRef(new Set<string>())
   const [keyPassphrase, setKeyPassphrase] = useState('')
   const [keyRecoveryStatus, setKeyRecoveryStatus] = useState('')
   const downloadUrls = useRef(new Set<string>())
@@ -271,6 +279,11 @@ export default function App() {
     setUploadStatus('')
     setDownloadingIds({})
     setDownloadErrors({})
+    revokePendingPastedImages(pendingImagesRef.current)
+    pendingImagesRef.current = []
+    setPendingImages([])
+    setViewerImageId(null)
+    autoDecryptAttemptedRef.current.clear()
     setDownloads({}); setClient(null); setRooms([]); setActiveId(''); setMessages([])
     setCryptoReady(false); setSyncError(''); setMobileView('chats'); setEditingMessage(null); setDraft(''); setSelectedMessages([]); setSelectingMessages(false)
     setVerificationSnapshot({ flows: [], users: [], crossSigningReady: null, secretStorageReady: null, identityExists: null, secureTransport: typeof window !== 'undefined' && window.isSecureContext })
@@ -296,7 +309,33 @@ export default function App() {
     downloadAbortControllers.current.forEach((controller) => controller.abort())
     downloadAbortControllers.current.clear()
     downloadUrls.current.forEach((url) => URL.revokeObjectURL(url))
+    revokePendingPastedImages(pendingImagesRef.current)
   }, [])
+
+  useEffect(() => {
+    if (pendingImagesRef.current.length > 0) {
+      revokePendingPastedImages(pendingImagesRef.current)
+      setPendingImages([])
+    }
+    setViewerImageId(null)
+  }, [activeId])
+
+  useEffect(() => {
+    if (!client || !session || !window.crypto?.subtle) return
+    for (const message of messages) {
+      if (
+        message.kind === 'm.image'
+        && message.attachment
+        && !downloads[message.id]
+        && !downloadingIds[message.id]
+        && !downloadErrors[message.id]
+        && !autoDecryptAttemptedRef.current.has(message.id)
+      ) {
+        autoDecryptAttemptedRef.current.add(message.id)
+        void decryptAttachmentToCache(message, { autoDownload: false, silentError: true })
+      }
+    }
+  }, [client, downloadErrors, downloadingIds, downloads, messages, session])
 
   useEffect(() => {
     typingEnabledRef.current = typingEnabled
@@ -1589,10 +1628,58 @@ export default function App() {
     finally { setBusy(false) }
   }
 
+  function removePendingImage(imageId: string) {
+    setPendingImages((current) => {
+      const target = current.find((item) => item.id === imageId)
+      if (target) URL.revokeObjectURL(target.previewUrl)
+      return current.filter((item) => item.id !== imageId)
+    })
+  }
+
+  async function handleComposerPaste(event: ReactClipboardEvent<HTMLTextAreaElement>) {
+    if (!canSend || Boolean(editingMessage)) return
+    const { files, unsupportedTypes, hasText } = extractClipboardImageFiles(event.clipboardData)
+    if (files.length === 0) {
+      if (unsupportedTypes.length > 0 && !hasText) {
+        notify('Unsupported clipboard image format. Supported: PNG, JPEG, WebP.')
+      }
+      return
+    }
+    event.preventDefault()
+    if (!window.crypto?.subtle) {
+      notify('Encrypted attachments require HTTPS.')
+      return
+    }
+    const { validateEncryptedAttachmentFile } = await import('./matrixChat')
+    const added: PendingPastedImage[] = []
+    for (const file of files) {
+      try {
+        validateEncryptedAttachmentFile(file)
+      } catch (error) {
+        notify(`${file.name}: ${humanError(error)}`)
+        continue
+      }
+      const previewUrl = URL.createObjectURL(file)
+      const id = createTransactionId()
+      added.push({ id, file, previewUrl, width: null, height: null })
+      void readImageDimensions(previewUrl).then((dims) => {
+        if (!dims) return
+        setPendingImages((current) =>
+          current.map((item) => (item.id === id ? { ...item, width: dims.width, height: dims.height } : item)),
+        )
+      })
+    }
+    if (added.length > 0) {
+      setPendingImages((current) => [...current, ...added])
+    }
+  }
+
   async function sendMessage(event: FormEvent) {
     event.preventDefault()
     const trimmed = draft.trim()
-    if (!client || !active || !session || !canSend || !trimmed) return
+    const imagesToSend = pendingImages
+    if (!client || !active || !session || !canSend || (!trimmed && imagesToSend.length === 0)) return
+    if (editingMessage && !trimmed) return
     stopTyping(active.roomId)
     focusComposerAfterSend.current = true
     if (editingMessage) {
@@ -1612,6 +1699,27 @@ export default function App() {
         setSending(false)
       }
       return
+    }
+
+    if (imagesToSend.length > 0) {
+      if (!window.crypto?.subtle) {
+        notify('Encrypted attachments require HTTPS.')
+        return
+      }
+      if (uploadingTxnId) return
+      const { failedFiles } = await sendFiles(imagesToSend.map((item) => item.file))
+      setPendingImages((current) => {
+        const next: PendingPastedImage[] = []
+        for (const item of current) {
+          if (imagesToSend.some((sent) => sent.id === item.id) && !failedFiles.has(item.file)) {
+            URL.revokeObjectURL(item.previewUrl)
+          } else {
+            next.push(item)
+          }
+        }
+        return next
+      })
+      if (!trimmed) return
     }
 
     const txnId = createTransactionId()
@@ -1876,9 +1984,13 @@ export default function App() {
     input.click()
   }
 
-  async function sendFiles(fileList?: FileList | null) {
+  async function sendFiles(fileList?: FileList | File[] | null): Promise<{ uploaded: number; failed: number; failedFiles: Set<File> }> {
     const files = Array.from(fileList ?? [])
-    if (!files.length || !client || !active || !session || !canSend || uploadingTxnId) return
+    const failedFiles = new Set<File>()
+    if (!files.length || !client || !active || !session || !canSend || uploadingTxnId) {
+      for (const file of files) failedFiles.add(file)
+      return { uploaded: 0, failed: files.length, failedFiles }
+    }
     let uploaded = 0
     const failures: string[] = []
     try {
@@ -1887,6 +1999,7 @@ export default function App() {
         try {
           validateEncryptedAttachmentFile(file)
         } catch (validationError) {
+          failedFiles.add(file)
           failures.push(`${file.name}: ${humanError(validationError)}`)
           continue
         }
@@ -1912,6 +2025,7 @@ export default function App() {
         upsertOutboxItem(pendingItem)
         refreshActiveTimeline(active)
         if (syncStatus !== 'connected') {
+          failedFiles.add(file)
           failures.push(`${file.name}: Queued while offline.`)
           continue
         }
@@ -1933,6 +2047,7 @@ export default function App() {
           refreshActiveTimeline(active)
           uploaded += 1
         } catch (error) {
+          failedFiles.add(file)
           const aborted = error instanceof DOMException && error.name === 'AbortError'
           if (aborted) {
             removeOutboxItem(txnId)
@@ -1955,7 +2070,12 @@ export default function App() {
       }
       if (failures.length) notify(`${uploaded} of ${files.length} uploaded. ${failures[0]}`)
       else notify(`${uploaded} encrypted file${uploaded === 1 ? '' : 's'} sent.`)
-    } catch (error) { notify(humanError(error)) }
+      return { uploaded, failed: failures.length, failedFiles }
+    } catch (error) {
+      for (const file of files) failedFiles.add(file)
+      notify(humanError(error))
+      return { uploaded, failed: Math.max(1, failures.length), failedFiles }
+    }
     finally { setUploadingTxnId(null); setUploadStatus(''); if (fileInput.current) fileInput.current.value = '' }
   }
 
@@ -1984,10 +2104,15 @@ export default function App() {
     finally { setLoadingEarlier(false) }
   }
 
-  async function downloadFile(message: ChatMessage) {
+  async function decryptAttachmentToCache(
+    message: ChatMessage,
+    options: { autoDownload?: boolean; silentError?: boolean } = {},
+  ) {
     if (!message.attachment) return
     if (downloads[message.id]) {
-      const link = document.createElement('a'); link.href = downloads[message.id]; link.download = message.body; link.click()
+      if (options.autoDownload) {
+        const link = document.createElement('a'); link.href = downloads[message.id]; link.download = message.body; link.click()
+      }
       return
     }
     if (!client || !session || downloadingIds[message.id]) return
@@ -2008,12 +2133,14 @@ export default function App() {
       })
       downloadUrls.current.add(url)
       setDownloads((previous) => ({ ...previous, [message.id]: url }))
-      const link = document.createElement('a'); link.href = url; link.download = message.body; link.click()
+      if (options.autoDownload) {
+        const link = document.createElement('a'); link.href = url; link.download = message.body; link.click()
+      }
     } catch (error) {
       const aborted = error instanceof DOMException && error.name === 'AbortError'
       const msg = aborted ? 'Download cancelled.' : humanError(error)
       if (!aborted) setDownloadErrors((current) => ({ ...current, [message.id]: msg }))
-      notify(msg)
+      if (!options.silentError) notify(msg)
     } finally {
       downloadAbortControllers.current.delete(message.id)
       setDownloadingIds((current) => {
@@ -2022,6 +2149,11 @@ export default function App() {
         return next
       })
     }
+  }
+
+  async function downloadFile(message: ChatMessage) {
+    autoDecryptAttemptedRef.current.delete(message.id)
+    await decryptAttachmentToCache(message, { autoDownload: message.kind !== 'm.image' || Boolean(downloads[message.id]) })
   }
 
   function cancelDownloadFile(messageId: string) {
@@ -2150,6 +2282,7 @@ export default function App() {
           onInfo={() => notify(`${message.sender} · ${new Date(message.timestamp).toLocaleString()}${message.read ? ' · Read' : ''}`)}
           onOpenAttachment={() => void downloadFile(message)}
           onCancelAttachment={() => cancelDownloadFile(message.id)}
+          onOpenImageViewer={message.kind === 'm.image' && downloads[message.id] ? () => setViewerImageId(message.id) : undefined}
           onRetryPending={() => void retryPendingMessage(message)}
           onCancelPending={() => void cancelPendingMessage(message)}
         />)}</div>{chatSearch.trim() && visibleMessages.length === 0 && messages.length > 0 && <div className="no-search-results">No messages match “{chatSearch}”.</div>}{messages.length === 0 && <div className="empty-chat"><div className="empty-chat-icon"><LockKeyhole size={20}/></div><h2>{active.hasEncryptionStateEvent() ? 'Encrypted conversation' : 'This room is not encrypted'}</h2><p>{active.hasEncryptionStateEvent() ? <>Messages are encrypted on this device before they reach the homeserver. Verify your contact’s device to confirm their identity.</> : 'SA Chat blocks sending to rooms without an encryption state.'}</p></div>}</div> : (syncStatus === 'offline' || Boolean(syncError)) ? <div className="empty-chat"><div className="empty-chat-icon"><Search size={20}/></div><h2>Can’t load conversations</h2><p>{syncError || 'Waiting for the homeserver to finish syncing your account.'}</p></div> : <div className="empty-chat"><div className="empty-chat-icon"><Search size={20}/></div><h2>No conversations yet</h2><p>Find a person by their full Matrix ID, for example <strong>@alex:chat.example.com</strong>.</p><button className="auth-submit" onClick={() => setShowNewChat(true)}><Plus size={15}/> Find a person</button></div>}
@@ -2157,6 +2290,16 @@ export default function App() {
       {replyingTo && active && <div className="reply-compose"><span><strong>Replying to {replyingTo.sender === session.userId ? 'yourself' : roomTitle(active, session.userId)}</strong><small>{replyingTo.body}</small></span><button type="button" aria-label="Cancel reply" onClick={() => setReplyingTo(null)}><X size={15}/></button></div>}
       {typingParticipants.length > 0 && active && <div className="typing-indicator" aria-live="polite"><Avatar name={typingParticipants[0]!.displayName} small/><div className="typing-indicator-bubble"><span>{formatTypingSummary(typingParticipants)}</span><span className="typing-dots" aria-hidden="true"><i/><i/><i/></span></div></div>}
       {editingMessage && <div className="edit-banner">Editing your message<button type="button" onClick={() => { setEditingMessage(null); setDraft('') }}>Cancel</button></div>}
+      {activeSection === 'chats' && pendingImages.length > 0 && !editingMessage && <div className="composer-image-previews" aria-label="Pending pasted images">
+        {pendingImages.map((item) => <div className="composer-image-preview-card" key={item.id}>
+          <img className="composer-image-preview-thumb" src={item.previewUrl} alt={item.file.name}/>
+          <div className="composer-image-preview-meta">
+            <span className="composer-image-preview-name">{item.file.name}</span>
+            <small>{item.width && item.height ? `${item.width}×${item.height} · ` : ''}{Math.max(1, Math.round(item.file.size / 1024))} KB</small>
+          </div>
+          <button type="button" className="composer-image-preview-remove" aria-label={`Remove ${item.file.name}`} disabled={Boolean(uploadingTxnId)} onClick={() => removePendingImage(item.id)}><X size={14}/></button>
+        </div>)}
+      </div>}
       {activeSection === 'chats' && <form className="composer matrix-composer" onSubmit={sendMessage}>
         <input ref={fileInput} type="file" multiple accept="image/*,video/*,audio/*,.gif,.pdf,.txt,.json,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip,.rar,.7z,.csv,.odt,.ods,.odp,.rtf,.xml,.yaml,.yml,.md" className="visually-hidden-file" onChange={(event) => void sendFiles(event.target.files)}/>
         <GlassPopover>
@@ -2180,10 +2323,10 @@ export default function App() {
           onSelectEmoji={insertChatEmoji}
           onClose={() => setShowEmojiPicker(false)}
         />
-        <textarea ref={draftInput} value={draft} onChange={(event) => updateDraft(event.target.value)} placeholder={editingMessage ? 'Edit your message…' : !cryptoAvailable ? 'Preparing encrypted device…' : active && !peerJoined ? 'Waiting for the other person to join…' : syncStatus === 'offline' && canSend ? 'Offline — type to queue an encrypted message…' : canSend ? 'Write an encrypted message…' : 'Select an encrypted conversation'} disabled={!canSend || (Boolean(editingMessage) && sending)} rows={1} onKeyDown={(event) => { handleComposerKeyDown(event, sendOnEnter) }}/>
+        <textarea ref={draftInput} value={draft} onChange={(event) => updateDraft(event.target.value)} onPaste={(event) => void handleComposerPaste(event)} placeholder={editingMessage ? 'Edit your message…' : !cryptoAvailable ? 'Preparing encrypted device…' : active && !peerJoined ? 'Waiting for the other person to join…' : syncStatus === 'offline' && canSend ? 'Offline — type to queue an encrypted message…' : canSend ? 'Write an encrypted message…' : 'Select an encrypted conversation'} disabled={!canSend || (Boolean(editingMessage) && sending)} rows={1} onKeyDown={(event) => { handleComposerKeyDown(event, sendOnEnter) }}/>
         <span className={`composer-hint ${uploadStatus ? 'uploading' : ''}`} aria-live="polite">{uploadStatus ? <span className="upload-status-row">{uploadStatus}{uploadingTxnId && <button type="button" className="upload-cancel-btn" onClick={() => void cancelActiveUpload()}>Cancel upload</button>}</span> : 'Enter to send · Shift + Enter for a new line'}</span>
         <GlassButton type="button" material="clear" size="sm" className="schedule-send-btn glass-schedule-button" disabled={!canSend || !draft.trim() || sending || Boolean(editingMessage) || !window.crypto?.subtle || !window.indexedDB} aria-label="Schedule message" title={!window.crypto?.subtle ? 'Secure browser storage is required to schedule messages' : 'Schedule message'} onClick={() => { setScheduleAt(localDateTimeValue(new Date(Date.now() + 5 * 60_000))); setShowScheduleDialog(true) }}><CalendarClock size={17}/></GlassButton>
-        <GlassButton type="submit" material="tinted" size="sm" className="send-btn send-icon-only glass-send-button" disabled={!canSend || !draft.trim() || (Boolean(editingMessage) && sending)} aria-label={editingMessage ? 'Save edited message' : syncStatus === 'offline' ? 'Queue encrypted message' : 'Send encrypted message'} title={editingMessage ? 'Save message' : syncStatus === 'offline' ? 'Queue to send when reconnected' : 'Send message'}>{editingMessage && sending ? <LockKeyhole size={17}/> : <Send size={18}/>}</GlassButton>
+        <GlassButton type="submit" material="tinted" size="sm" className="send-btn send-icon-only glass-send-button" disabled={!canSend || (!draft.trim() && pendingImages.length === 0) || Boolean(uploadingTxnId) || (Boolean(editingMessage) && sending)} aria-label={editingMessage ? 'Save edited message' : syncStatus === 'offline' ? 'Queue encrypted message' : 'Send encrypted message'} title={editingMessage ? 'Save message' : syncStatus === 'offline' ? 'Queue to send when reconnected' : 'Send message'}>{editingMessage && sending ? <LockKeyhole size={17}/> : <Send size={18}/>}</GlassButton>
       </form>}
       {showScheduleDialog && active && <div className="modal-scrim schedule-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setShowScheduleDialog(false) }}><section className="schedule-modal" role="dialog" aria-modal="true" aria-labelledby="schedule-title"><div className="modal-heading"><div><span>SCHEDULED ON THIS DEVICE</span><h2 id="schedule-title">Schedule message</h2></div><button type="button" className="icon-btn" aria-label="Close schedule dialog" disabled={busy} onClick={() => setShowScheduleDialog(false)}><X size={17}/></button></div><p className="schedule-notice">The message is encrypted in local browser storage and sent when this app is open and connected. If the due time passes while you’re away, it sends after you return online.</p><form className="schedule-form" onSubmit={(event) => void scheduleCurrentMessage(event)}><label>Date and time<input type="datetime-local" required min={localDateTimeValue(new Date(Date.now() + 60_000))} value={scheduleAt} onChange={(event) => setScheduleAt(event.target.value)}/></label><div className="schedule-preview"><small>Message preview</small><p>{draft}</p></div><div className="schedule-actions"><button type="button" className="chat-header-action" disabled={busy} onClick={() => setShowScheduleDialog(false)}>Cancel</button><button type="submit" className="auth-submit" disabled={busy || !draft.trim()}><Send size={15}/> {busy ? 'Scheduling…' : 'Schedule message'}</button></div></form><div className="scheduled-list"><h3>Pending in this chat</h3>{scheduledMessages.filter((message) => message.userId === session.userId && message.roomId === active.roomId).map((message)=><div className="scheduled-item" key={message.id}><span><time>{new Date(message.sendAt).toLocaleString()}</time><small>{message.body}</small></span><button type="button" aria-label="Cancel scheduled message" disabled={busy} onClick={()=>void cancelScheduledMessage(message)}><X size={14}/></button></div>)}{!scheduledMessages.some((message)=>message.userId===session.userId&&message.roomId===active.roomId)&&<p className="scheduled-empty">No messages scheduled in this chat.</p>}</div></section></div>}
     </section>
@@ -2422,6 +2565,20 @@ export default function App() {
       </div>
     </div>}
     {toast && <div className="toast" role="status">{toast}</div>}
+    {viewerImageId && active && session && (() => {
+      const viewerImages: ViewerImageItem[] = messages
+        .filter((msg) => msg.kind === 'm.image' && Boolean(downloads[msg.id]))
+        .map((msg) => ({
+          id: msg.id,
+          url: downloads[msg.id]!,
+          filename: msg.body || 'image',
+          senderName: messageAuthorLabel(active, msg.sender, session.userId),
+          timestamp: msg.timestamp,
+        }))
+      const idx = viewerImages.findIndex((item) => item.id === viewerImageId)
+      if (idx < 0) return null
+      return <ImageViewerModal images={viewerImages} activeIndex={idx} onChangeIndex={(nextIdx) => { const target = viewerImages[nextIdx]; if (target) setViewerImageId(target.id) }} onClose={() => setViewerImageId(null)} />
+    })()}
   </main>
 }
 
@@ -2431,10 +2588,10 @@ type MessageRowProps = {
   onSelect: (selected: boolean) => void
   quickEmojis: string[]; recentEmojis: string[]
   onReply: () => void; onEdit: () => void; onDelete: () => void; onReact: (emoji: string) => void; onCopy: (text: string) => void; onInfo: () => void
-  onOpenAttachment: () => void; onCancelAttachment: () => void; onRetryPending: () => void; onCancelPending: () => void
+  onOpenAttachment: () => void; onCancelAttachment: () => void; onOpenImageViewer?: () => void; onRetryPending: () => void; onCancelPending: () => void
 }
 
-function ChatMessageRow({ message, author, mine, selectionMode, selected, busy, canManage, downloadedUrl, downloading, downloadError, quickEmojis, recentEmojis, onSelect, onReply, onEdit, onDelete, onReact, onCopy, onInfo, onOpenAttachment, onCancelAttachment, onRetryPending, onCancelPending }: MessageRowProps) {
+function ChatMessageRow({ message, author, mine, selectionMode, selected, busy, canManage, downloadedUrl, downloading, downloadError, quickEmojis, recentEmojis, onSelect, onReply, onEdit, onDelete, onReact, onCopy, onInfo, onOpenAttachment, onCancelAttachment, onOpenImageViewer, onRetryPending, onCancelPending }: MessageRowProps) {
   const [showReactions, setShowReactions] = useState(false)
   const [showFullReactionPicker, setShowFullReactionPicker] = useState(false)
   const [reactionPosition, setReactionPosition] = useState<{ left: number; top: number } | null>(null)
@@ -2470,21 +2627,36 @@ function ChatMessageRow({ message, author, mine, selectionMode, selected, busy, 
         : message.status === 'cancelled'
           ? 'Cancelled'
           : ''
-  return <article className={`message-row ${mine ? 'mine' : ''} ${message.status ? `is-${message.status}` : ''}`} onContextMenu={openContextMenu}>
+  const isEmojiOnly = message.kind === 'm.text'
+    && !message.replyTo
+    && !message.attachment
+    && !message.pendingAttachment
+    && isEmojiOnlyText(message.body)
+  return <article className={`message-row ${mine ? 'mine' : ''} ${message.status ? `is-${message.status}` : ''} ${isEmojiOnly ? 'emoji-only-message' : ''}`} onContextMenu={openContextMenu}>
     {!mine && <Avatar name={author} small/>}
     <div className="message-stack">
       {!mine && <span className="message-author">{author}</span>}
       <div className="bubble">
         {message.replyTo && <blockquote className="reply-quote"><strong>{message.replyTo.sender.split(':')[0].replace(/^@/, '')}</strong><span>{message.replyTo.body}</span></blockquote>}
-        <span>{message.body}</span>
+        <span>{isEmojiOnly ? message.body.trim() : message.body}</span>
         {message.pendingAttachment && !message.attachment && <div className="pending-attachment-note"><File size={13}/> Encrypted file ({Math.max(1, Math.round(message.pendingAttachment.size / 1024))} KB)</div>}
         {message.attachment && <div className="attachment-actions-row">
-          <button className="attachment-open" disabled={busy || Boolean(downloading) || !window.crypto?.subtle} onClick={onOpenAttachment}><File size={14}/>{downloading ? 'Decrypting…' : downloadedUrl ? 'Decrypt again' : 'Decrypt & download'}</button>
-          {downloading && <button type="button" className="attachment-cancel-btn" onClick={onCancelAttachment}>Cancel</button>}
-          {downloadError && <div className="attachment-error" role="alert"><span>{downloadError}</span><button type="button" onClick={onOpenAttachment}>Retry</button></div>}
-          {downloadedUrl && message.kind === 'm.image' && <img className="attachment-preview" src={downloadedUrl} alt={message.body}/>}
-          {downloadedUrl && message.kind === 'm.video' && <video className="attachment-preview" src={downloadedUrl} controls/>}
-          {downloadedUrl && message.kind === 'm.audio' && <audio className="attachment-audio" src={downloadedUrl} controls/>}
+          {message.kind === 'm.image' ? (
+            <>
+              {downloadedUrl && <button type="button" className="chat-image-thumb-btn" onClick={onOpenImageViewer} aria-label={`Open image ${message.body}`}><img className="chat-image-thumb" src={downloadedUrl} alt={message.body}/></button>}
+              {!downloadedUrl && downloading && <div className="chat-image-loading" role="status"><span>Decrypting image…</span><button type="button" className="attachment-cancel-btn" onClick={onCancelAttachment}>Cancel</button></div>}
+              {!downloadedUrl && !downloading && !downloadError && <button className="attachment-open" disabled={busy || !window.crypto?.subtle} onClick={onOpenAttachment}><File size={14}/>Decrypt & view image</button>}
+              {downloadError && <div className="attachment-error" role="alert"><span>{downloadError}</span><button type="button" onClick={onOpenAttachment}>Retry</button></div>}
+            </>
+          ) : (
+            <>
+              <button className="attachment-open" disabled={busy || Boolean(downloading) || !window.crypto?.subtle} onClick={onOpenAttachment}><File size={14}/>{downloading ? 'Decrypting…' : downloadedUrl ? 'Decrypt again' : 'Decrypt & download'}</button>
+              {downloading && <button type="button" className="attachment-cancel-btn" onClick={onCancelAttachment}>Cancel</button>}
+              {downloadError && <div className="attachment-error" role="alert"><span>{downloadError}</span><button type="button" onClick={onOpenAttachment}>Retry</button></div>}
+              {downloadedUrl && message.kind === 'm.video' && <video className="attachment-preview" src={downloadedUrl} controls/>}
+              {downloadedUrl && message.kind === 'm.audio' && <audio className="attachment-audio" src={downloadedUrl} controls/>}
+            </>
+          )}
         </div>}
       </div>
       {!!message.reactions?.length && <div className="reaction-list">{message.reactions.map((reaction) => <button key={reaction.key} type="button" className={`reaction-chip ${reaction.mine ? 'reaction-mine' : ''}`} disabled={busy || !canManage} onClick={() => onReact(reaction.key)}>{reaction.key} {reaction.count}</button>)}</div>}

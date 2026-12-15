@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import test from 'node:test'
 import {
   classifyMatrixNotificationEvent,
@@ -263,4 +264,39 @@ test('MatrixTabCoordinator broadcasts unread counts and activity notifications f
 
   leader.dispose()
   standby.dispose()
+})
+
+test('isEmojiOnlyText handles single, multiple, whitespace, skin-tone, ZWJ, flag, and keycap emojis without misclassifying text or numbers', () => {
+  // Valid emoji-only inputs
+  assert.equal(isEmojiOnlyText('😍'), true)
+  assert.equal(isEmojiOnlyText('😍😍'), true)
+  assert.equal(isEmojiOnlyText('  😍😍  '), true)
+  assert.equal(isEmojiOnlyText('😍 😍'), true)
+  assert.equal(isEmojiOnlyText('👍🏽'), true)
+  assert.equal(isEmojiOnlyText('👨‍👩‍👧‍👦'), true)
+  assert.equal(isEmojiOnlyText('👩‍💻🎉'), true)
+  assert.equal(isEmojiOnlyText('🇺🇸🇮🇳'), true)
+  assert.equal(isEmojiOnlyText('1️⃣'), true)
+  assert.equal(isEmojiOnlyText('#️⃣*️⃣'), true)
+
+  // Must NOT classify as emoji-only
+  assert.equal(isEmojiOnlyText(''), false)
+  assert.equal(isEmojiOnlyText('   '), false)
+  assert.equal(isEmojiOnlyText('Hello 😍'), false)
+  assert.equal(isEmojiOnlyText('123'), false)
+  assert.equal(isEmojiOnlyText('1'), false)
+  assert.equal(isEmojiOnlyText('#'), false)
+  assert.equal(isEmojiOnlyText('*'), false)
+  assert.equal(isEmojiOnlyText('!?.'), false)
+  assert.equal(isEmojiOnlyText('😍!'), false)
+})
+
+test('ChatMessageRow and responsive CSS apply emoji-only-message class without bubble styling', () => {
+  const appSrc = fs.readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8')
+  const cssSrc = fs.readFileSync(new URL('../src/responsive.css', import.meta.url), 'utf8')
+  assert.match(appSrc, /emoji-only-message/)
+  assert.match(appSrc, /isEmojiOnlyText\(message\.body\)/)
+  assert.match(cssSrc, /\.message-row\.emoji-only-message \.bubble[\s\S]*background:\s*transparent/)
+  assert.match(cssSrc, /font-size:\s*44px/)
+  assert.match(cssSrc, /font-size:\s*38px/)
 })

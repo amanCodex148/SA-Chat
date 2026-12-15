@@ -152,15 +152,24 @@ export function formatTypingSummary(participants: readonly TypingParticipant[]):
   return `${participants.length} people are typing…`
 }
 
+const EMOJI_SEGMENT_PATTERN = /^(?:[0-9#*]\uFE0F?\u20E3|\p{Regional_Indicator}{2}|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})*(?:\u200D(?:\p{Extended_Pictographic}|[0-9#*]\uFE0F?\u20E3)(?:\uFE0F|\p{Emoji_Modifier})*)*)$/u
+
 export function isEmojiOnlyText(text: string): boolean {
   const trimmed = text.trim()
   if (!trimmed) return false
-  // Strip whitespace and variation selectors; verify remaining characters are emoji/pictographs
   const withoutSpaces = trimmed.replace(/\s+/g, '')
-  if (!withoutSpaces || withoutSpaces.length > 24) return false
+  if (!withoutSpaces) return false
   try {
-    const emojiPattern = /^(?:\p{Extended_Pictographic}|\u200D|\uFE0F|\p{Emoji_Modifier})+$/u
-    return emojiPattern.test(withoutSpaces)
+    if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+      const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+      const segments = Array.from(segmenter.segment(withoutSpaces), (item) => item.segment)
+      if (segments.length === 0 || segments.length > 12) return false
+      return segments.every((segment) => EMOJI_SEGMENT_PATTERN.test(segment))
+    }
+    const codePoints = Array.from(withoutSpaces)
+    if (codePoints.length > 48) return false
+    const fallbackPattern = /^(?:[0-9#*]\uFE0F?\u20E3|\p{Regional_Indicator}{2}|\p{Extended_Pictographic}|\u200D|\uFE0F|\p{Emoji_Modifier})+$/u
+    return fallbackPattern.test(withoutSpaces)
   } catch {
     return false
   }

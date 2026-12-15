@@ -38,6 +38,7 @@ function createFakeSecretStorageClient({
   localRoomKeys = [],
   crossSigningInSecretStorage = true,
   crossSigningCached = { masterKey: false, selfSigningKey: false, userSigningKey: false },
+  expectedBackupKeyRaw = null,
 } = {}) {
   const emitter = new EventEmitter()
   const keyStore = new MatrixSecretStorageKeyStore()
@@ -152,8 +153,22 @@ function createFakeSecretStorageClient({
     },
     getActiveSessionBackupVersion: async () => state.autoBackupEnabled && state.backupInfo ? state.backupInfo.version : null,
     getSessionBackupPrivateKey: async () => state.backupMatchesKey ? new Uint8Array(32) : null,
+    storeSessionBackupPrivateKey: async (privateKey, _version) => {
+      if (!state.backupInfo) throw new Error('No backup exists')
+      if (!expectedBackupKeyRaw) {
+        state.backupMatchesKey = false
+        return
+      }
+      const matches = Buffer.from(privateKey).equals(Buffer.from(expectedBackupKeyRaw))
+      state.backupMatchesKey = matches
+      if (!matches) return
+      state.autoBackupEnabled = state.backupTrusted
+    },
     loadSessionBackupPrivateKeyFromSecretStorage: async () => {
       if (!state.backupInfo) throw new Error('No backup exists')
+      if (!storedSecrets.has('m.megolm_backup.v1')) {
+        throw new Error('loadSessionBackupPrivateKeyFromSecretStorage: missing decryption key in secret storage')
+      }
       await secretStorage.get('m.megolm_backup.v1')
       state.backupMatchesKey = true
       state.autoBackupEnabled = state.backupTrusted
@@ -514,4 +529,102 @@ test('MatrixKeyBackupService deduplicates concurrent restores via single-flight 
   assert.equal(harness.state.restoreCalls, 1)
   svc.dispose()
   void CryptoEvent
+})
+
+test('restoreWithRecoveryKey recovers via direct room-key backup decryption key when m.megolm_backup.v1 is missing from Secret Storage', async () => {
+  const secretStorageKey = createRandomKeyMaterial()
+  const directBackupKey = createRandomKeyMaterial()
+  const wrongBackupKey = createRandomKeyMaterial()
+  const keyInfo = { algorithm: 'm.secret_storage.v1.aes-hmac-sha2', iv: 'iv-d', mac: 'mac-d' }
+  const harness = createFakeSecretStorageClient({
+    initialKeys: new Map([['key-default', { raw: secretStorageKey.raw, info: keyInfo }]]),
+    // m.megolm_backup.v1 intentionally omitted!
+    secrets: new Map([
+      ['m.cross_signing.master', 'master'],
+      ['m.cross_signing.self_signing', 'self'],
+      ['m.cross_signing.user_signing', 'user'],
+    ]),
+    secretKeyMap: new Map([
+      ['m.cross_signing.master', ['key-default']],
+      ['m.cross_signing.self_signing', ['key-default']],
+      ['m.cross_signing.user_signing', ['key-default']],
+    ]),
+    backupInfo: { version: '1', count: 9 },
+    backupTrusted: true,
+    backupMatchesKey: false,
+    expectedBackupKeyRaw: directBackupKey.raw,
+  })
+
+  const svc = new MatrixKeyBackupService(harness.client, userId, { keyStore: harness.keyStore })
+
+  // Snapshot must report backup exists (not unavailable) and backupSecretStored: false
+  const initialSnap = await svc.refreshStatus()
+  assert.equal(initialSnap.state, 'key_unavailable')
+  assert.equal(initialSnap.version, '1')
+  assert.equal(initialSnap.serverSessionCount, 9)
+  assert.equal(initialSnap.backupSecretStored, false)
+
+  // Wrong key must be rejected with actionable guidance and must NEVER reset the backup
+  await assert.rejects(
+    () => svc.restoreWithRecoveryKey(wrongBackupKey.encoded),
+    /does not match|missing the backup decryption key/i,
+  )
+  assert.equal(harness.state.resetBackupCalls, 0)
+  assert.equal(harness.state.restoreCalls, 0)
+
+  // Secret Storage key unlocks Secret Storage, discovers m.megolm_backup.v1 is missing, and gives clear error
+  await assert.rejects(
+    () => svc.restoreWithRecoveryKey(secretStorageKey.encoded),
+    /decryption key \(m\.megolm_backup\.v1\) is missing from Secret Storage/i,
+  )
+  assert.equal(harness.state.resetBackupCalls, 0)
+
+  // Direct room-key backup decryption key succeeds, heals m.megolm_backup.v1 in Secret Storage, and restores keys!
+  const result = await svc.restoreWithRecoveryKey(directBackupKey.encoded)
+  assert.equal(result.stage, 'done')
+  assert.equal(result.importedKeys, 3)
+  assert.equal(harness.state.resetBackupCalls, 0)
+  assert.equal(harness.state.restoreCalls, 1)
+  assert.equal(harness.storedSecrets.has('m.megolm_backup.v1'), true)
+  const finalSnap = svc.getBackupSnapshot()
+  assert.equal(finalSnap.state, 'enabled_verified')
+  assert.ok(finalSnap.lastRecoveredAt)
+})
+
+test('describeKeyBackupState distinguishes missing m.megolm_backup.v1 vs locked Secret Storage', () => {
+  const missingSecretMsg = describeKeyBackupState('key_unavailable', {
+    state: 'key_unavailable',
+    version: '1',
+    trusted: true,
+    matchesDecryptionKey: false,
+    autoBackupEnabled: false,
+    serverSessionCount: 9,
+    localSessionCount: 0,
+    remainingToUpload: null,
+    secretStorageReady: true,
+    secretStorageUnlocked: false,
+    backupSecretStored: false,
+    passphraseConfigured: true,
+    lastSyncedAt: null,
+    lastRecoveredAt: null,
+  })
+  assert.match(missingSecretMsg, /Server key backup v1 exists.*missing from Secret Storage/i)
+
+  const storedSecretMsg = describeKeyBackupState('key_unavailable', {
+    state: 'key_unavailable',
+    version: '1',
+    trusted: true,
+    matchesDecryptionKey: false,
+    autoBackupEnabled: false,
+    serverSessionCount: 9,
+    localSessionCount: 0,
+    remainingToUpload: null,
+    secretStorageReady: true,
+    secretStorageUnlocked: false,
+    backupSecretStored: true,
+    passphraseConfigured: true,
+    lastSyncedAt: null,
+    lastRecoveredAt: null,
+  })
+  assert.match(storedSecretMsg, /Secret Storage is locked/i)
 })

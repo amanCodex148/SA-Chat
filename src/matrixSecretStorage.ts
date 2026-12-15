@@ -42,18 +42,13 @@ export class MatrixSecretStorageKeyStore {
   }
 
   async validateAndCacheRecoveryKey(client: MatrixClient, encodedKey: string) {
-    const defaultKey = await client.secretStorage.getKey()
-    if (!defaultKey) throw new Error('This account has no default Secret Storage key to restore.')
-    const [keyId, keyInfo] = defaultKey
-    const privateKey = decodeRecoveryKey(encodedKey.trim())
-    try {
-      if (!await client.secretStorage.checkKey(privateKey, keyInfo)) {
-        throw new Error('That recovery key does not match this account’s default Secret Storage key.')
-      }
-      this.cacheSecretStorageKey(keyId, keyInfo, privateKey)
-    } finally {
-      privateKey.fill(0)
+    const matched = await tryUnlockSecretStorageWithRecoveryKey(client, this, encodedKey)
+    if (!matched) {
+      const defaultKey = await client.secretStorage.getKey()
+      if (!defaultKey) throw new Error('This account has no default Secret Storage key to restore.')
+      throw new Error('That recovery key does not match this account’s Secret Storage key.')
     }
+    return matched
   }
 
   cacheSecretStorageKey(keyId: string, keyInfo: SecretStorageKeyDescription, privateKey: Uint8Array<ArrayBuffer>) {
@@ -130,6 +125,63 @@ export async function unlockSecretStorageWithRecoveryPrompt(
 }
 
 const stores = new WeakMap<MatrixClient, MatrixSecretStorageKeyStore>()
+
+export type SecretStorageKeyMatch = {
+  keyId: string
+  keyInfo: SecretStorageKeyDescription
+}
+
+async function collectAllSecretStorageKeys(client: MatrixClient): Promise<Map<string, SecretStorageKeyDescription>> {
+  const candidates = new Map<string, SecretStorageKeyDescription>()
+  const defaultTuple = await client.secretStorage.getKey().catch(() => null)
+  if (defaultTuple) {
+    candidates.set(defaultTuple[0], defaultTuple[1])
+  }
+  for (const secretName of ['m.megolm_backup.v1', 'm.cross_signing.master'] as const) {
+    const stored = await client.secretStorage.isStored(secretName).catch(() => null)
+    if (stored) {
+      for (const [keyId, info] of Object.entries(stored)) {
+        if (info && !candidates.has(keyId)) candidates.set(keyId, info)
+      }
+    }
+    if (typeof client.getAccountDataFromServer === 'function') {
+      const rawSecret = await client.getAccountDataFromServer(secretName).catch(() => null) as { encrypted?: Record<string, unknown> } | null
+      if (rawSecret?.encrypted && typeof rawSecret.encrypted === 'object') {
+        for (const keyId of Object.keys(rawSecret.encrypted)) {
+          if (!candidates.has(keyId)) {
+            const keyTuple = await client.secretStorage.getKey(keyId).catch(() => null)
+            if (keyTuple) candidates.set(keyTuple[0], keyTuple[1])
+          }
+        }
+      }
+    }
+  }
+  return candidates
+}
+
+/**
+ * Attempt to unlock any matching Secret Storage key (default or non-default) using an encoded
+ * recovery key. Returns the matched key descriptor or `null` if the key does not match Secret Storage.
+ */
+export async function tryUnlockSecretStorageWithRecoveryKey(
+  client: MatrixClient,
+  keyStore: MatrixSecretStorageKeyStore,
+  encodedKey: string,
+): Promise<SecretStorageKeyMatch | null> {
+  const privateKey = decodeRecoveryKey(encodedKey.trim())
+  try {
+    const candidates = await collectAllSecretStorageKeys(client)
+    for (const [keyId, keyInfo] of candidates.entries()) {
+      if (await client.secretStorage.checkKey(privateKey, keyInfo)) {
+        keyStore.cacheSecretStorageKey(keyId, keyInfo, privateKey)
+        return { keyId, keyInfo }
+      }
+    }
+    return null
+  } finally {
+    privateKey.fill(0)
+  }
+}
 
 export type PassphraseKeyDescriptor = {
   keyId: string

@@ -52,11 +52,21 @@ export type BroadcastChannelLike = {
 
 export type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
 
+export type TabActivityNotification = {
+  eventId: string
+  roomId: string
+  title: string
+  body: string
+  kind: 'message' | 'reaction' | 'edit'
+}
+
 type ChannelPayload =
   | { type: 'tokens-updated'; coordinationKey: string; fromTabId: string; session: SyncedSessionTokens }
   | { type: 'session-terminated'; coordinationKey: string; fromTabId: string; reason?: string }
   | { type: 'request-takeover'; coordinationKey: string; fromTabId: string }
   | { type: 'leadership-released'; coordinationKey: string; fromTabId: string }
+  | { type: 'unread-updated'; coordinationKey: string; fromTabId: string; unreadByRoom: Record<string, number> }
+  | { type: 'activity-notification'; coordinationKey: string; fromTabId: string; notification: TabActivityNotification }
 
 export type TabCoordinatorEnv = {
   locks?: LockLike | null
@@ -73,6 +83,8 @@ export type TabCoordinatorCallbacks = {
   onTokensSynced?: (session: SyncedSessionTokens) => void
   onSessionTerminated?: (reason?: string) => void
   onTakeoverRequested?: () => void
+  onUnreadSynced?: (unreadByRoom: Record<string, number>) => void
+  onActivityNotification?: (notification: TabActivityNotification) => void
 }
 
 function defaultLocks(): LockLike | null {
@@ -578,6 +590,26 @@ export class MatrixTabCoordinator {
     })
   }
 
+  broadcastUnreadCounts(unreadByRoom: Record<string, number>): void {
+    if (this.disposed) return
+    this.postChannel({
+      type: 'unread-updated',
+      coordinationKey: this.coordinationKey,
+      fromTabId: this.tabId,
+      unreadByRoom,
+    })
+  }
+
+  broadcastActivityNotification(notification: TabActivityNotification): void {
+    if (this.disposed) return
+    this.postChannel({
+      type: 'activity-notification',
+      coordinationKey: this.coordinationKey,
+      fromTabId: this.tabId,
+      notification,
+    })
+  }
+
   /**
    * Serialize token refresh execution both inside this tab and across tabs using Web Locks when available.
    */
@@ -802,6 +834,14 @@ export class MatrixTabCoordinator {
         this.setRole('leader')
         this.startHeartbeat()
       }
+      return
+    }
+    if (msg.type === 'unread-updated' && msg.unreadByRoom) {
+      this.callbacks.onUnreadSynced?.(msg.unreadByRoom)
+      return
+    }
+    if (msg.type === 'activity-notification' && msg.notification) {
+      this.callbacks.onActivityNotification?.(msg.notification)
     }
   }
 }

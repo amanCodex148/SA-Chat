@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import type * as sdk from 'matrix-js-sdk'
-import { ArrowLeft, CalendarClock, Clock, Copy, Eye, EyeOff, File, FileText, ImagePlus, Info, LockKeyhole, LogOut, Inbox, MessageCircle, MessageSquareReply, MoreVertical, Pencil, Plus, RotateCcw, Search, Send, ShieldCheck, Smile, Trash2, UserRound, X } from 'lucide-react'
+import { ArrowLeft, Bell, BellOff, CalendarClock, Clock, Copy, Eye, EyeOff, File, FileText, ImagePlus, Info, LockKeyhole, LogOut, Inbox, MessageCircle, MessageSquareReply, MoreVertical, Pencil, Plus, RotateCcw, Search, Send, ShieldCheck, Smile, Trash2, UserRound, X } from 'lucide-react'
 import { createPortal } from 'react-dom'
 import type { ChatMessage, MatrixSession, PersistedPendingMessage } from './matrixChat'
 import {
@@ -24,7 +24,25 @@ import { clearSecretStorageKeyStore, getSecretStorageKeyStore } from './matrixSe
 import { MatrixKeyBackupService, labelForKeyBackupState, type KeyBackupSnapshot, type RecoveryProgress } from './matrixKeyBackup'
 import { inferDevicePlatformLabel } from './matrixDevices'
 import { MatrixSecuritySetupDialog } from './components/MatrixSecuritySetupDialog'
-import { loadInitialSession, sessionCoordinationKey, type TabLeadershipRole } from './tabCoordinator'
+import { loadInitialSession, sessionCoordinationKey, type TabActivityNotification, type TabLeadershipRole } from './tabCoordinator'
+import {
+  classifyMatrixNotificationEvent,
+  computeRoomUnreadCount,
+  formatTypingSummary,
+  formatUnreadBadge,
+  isRoomMuted,
+  loadNotificationPreferences,
+  NotificationDeduplicator,
+  playNotificationChime,
+  pruneExpiredTypers,
+  saveNotificationPreferences,
+  toggleRoomMuted,
+  TYPING_DEBOUNCE_MS,
+  TYPING_IDLE_STOP_MS,
+  upsertTypingParticipant,
+  type NotificationPreferences,
+  type TypingParticipant,
+} from './matrixNotifications'
 import { handleComposerKeyDown } from './composerInput'
 import { AnchoredEmojiPicker } from './components/AnchoredEmojiPicker'
 import { InvitationsView } from './components/InvitationsView'
@@ -104,7 +122,13 @@ export default function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [syncStatus, setSyncStatus] = useState<'starting' | 'connected' | 'offline'>('starting')
   const [syncError, setSyncError] = useState('')
-  const [typingUser, setTypingUser] = useState('')
+  const [typingParticipants, setTypingParticipants] = useState<TypingParticipant[]>([])
+  const [unreadByRoom, setUnreadByRoom] = useState<Record<string, number>>({})
+  const [notificationPrefs, setNotificationPrefs] = useState<NotificationPreferences>(() => loadNotificationPreferences(savedSession()?.userId))
+  const [activityToast, setActivityToast] = useState<TabActivityNotification | null>(null)
+  const [browserNotificationPermission, setBrowserNotificationPermission] = useState<NotificationPermission | 'unsupported'>(() => (
+    typeof window !== 'undefined' && typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
+  ))
   const [cryptoReady, setCryptoReady] = useState(false)
   const [authReady, setAuthReady] = useState(false)
   const [showNewChat, setShowNewChat] = useState(false)
@@ -191,6 +215,14 @@ export default function App() {
   const authSubmittingRef = useRef(false)
   const autoOpenedIncomingRequests = useRef(new Set<string>())
   const activeRoomRef = useRef('')
+  const tabRoleRef = useRef<TabLeadershipRole>(tabRole)
+  tabRoleRef.current = tabRole
+  const notificationPrefsRef = useRef<NotificationPreferences>(notificationPrefs)
+  notificationPrefsRef.current = notificationPrefs
+  const typingByRoomRef = useRef(new Map<string, TypingParticipant[]>())
+  const notificationDedupeRef = useRef(new NotificationDeduplicator())
+  const initialSyncDoneRef = useRef(false)
+  const activityToastTimerRef = useRef<number | undefined>(undefined)
   const focusComposerAfterSend = useRef(false)
   const timelineRef = useRef<HTMLDivElement>(null)
   const autoScrollTimeline = useRef(true)
@@ -246,6 +278,16 @@ export default function App() {
     setShowSecuritySetup(false); setSecuritySetupStatus(null)
     setShowAccount(false); setShowKeyRecovery(false); setShowNewChat(false)
     setReplyingTo(null); setConfirmDeleteChat(false); setFilter(''); setToast('')
+    typingByRoomRef.current.clear()
+    setTypingParticipants([])
+    setUnreadByRoom({})
+    setActivityToast(null)
+    if (activityToastTimerRef.current !== undefined) {
+      window.clearTimeout(activityToastTimerRef.current)
+      activityToastTimerRef.current = undefined
+    }
+    notificationDedupeRef.current.clear()
+    initialSyncDoneRef.current = false
     setBackupSnapshot(null)
     setRecoveryProgress({ active: false, stage: 'idle' })
   }
@@ -266,6 +308,47 @@ export default function App() {
   useEffect(() => { readReceiptsEnabledRef.current = readReceiptsEnabled; localStorage.setItem('sa-chat.read-receipts', String(readReceiptsEnabled)) }, [readReceiptsEnabled])
   useEffect(() => { localStorage.setItem('sa-chat.quick-reaction-emojis', JSON.stringify(quickReactionEmojis)) }, [quickReactionEmojis])
   useEffect(() => { localStorage.setItem('sa-chat.recent-reaction-emojis', JSON.stringify(recentReactionEmojis)) }, [recentReactionEmojis])
+
+  useEffect(() => {
+    setNotificationPrefs(loadNotificationPreferences(session?.userId))
+  }, [session?.userId])
+
+  const updateNotificationPrefs = useCallback((updater: (prev: NotificationPreferences) => NotificationPreferences) => {
+    setNotificationPrefs((prev) => {
+      const next = updater(prev)
+      saveNotificationPreferences(sessionRef.current?.userId, next)
+      return next
+    })
+  }, [])
+
+  const showActivityToast = useCallback((notification: TabActivityNotification) => {
+    setActivityToast(notification)
+    if (activityToastTimerRef.current !== undefined) {
+      window.clearTimeout(activityToastTimerRef.current)
+    }
+    activityToastTimerRef.current = window.setTimeout(() => {
+      setActivityToast(null)
+      activityToastTimerRef.current = undefined
+    }, 4500)
+  }, [])
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const now = Date.now()
+      let changedActive = false
+      for (const [roomId, list] of typingByRoomRef.current.entries()) {
+        const pruned = pruneExpiredTypers(list, now)
+        if (pruned.length !== list.length) {
+          typingByRoomRef.current.set(roomId, pruned)
+          if (roomId === activeRoomRef.current) changedActive = true
+        }
+      }
+      if (changedActive) {
+        setTypingParticipants(typingByRoomRef.current.get(activeRoomRef.current) ?? [])
+      }
+    }, 2000)
+    return () => window.clearInterval(timer)
+  }, [])
 
   useEffect(() => {
     let current = true
@@ -753,8 +836,20 @@ export default function App() {
             if (observedTypingMembers.has(member)) return
             observedTypingMembers.add(member)
             member.on(matrixApi.MatrixEvents.Typing, (_event: sdk.MatrixEvent, changedMember: sdk.RoomMember) => {
-              if (!typingEnabledRef.current || changedMember.roomId !== activeRoomRef.current || changedMember.userId === latestSession.userId) return
-              setTypingUser(changedMember.typing ? changedMember.name || changedMember.userId : '')
+              if (!typingEnabledRef.current || changedMember.userId === latestSession.userId) return
+              const nextList = upsertTypingParticipant(
+                typingByRoomRef.current.get(changedMember.roomId) ?? [],
+                {
+                  userId: changedMember.userId,
+                  displayName: changedMember.name || changedMember.userId,
+                  typing: Boolean(changedMember.typing),
+                },
+                latestSession.userId,
+              )
+              typingByRoomRef.current.set(changedMember.roomId, nextList)
+              if (changedMember.roomId === activeRoomRef.current) {
+                setTypingParticipants(nextList)
+              }
             })
           })
           const reconcileRoomOutbox = (room: sdk.Room) => {
@@ -788,6 +883,8 @@ export default function App() {
               }
               refreshRooms(matrix)
               matrix.getRooms().forEach((r) => { attachRoomTimeline(r); attachRoomTyping(r); reconcileRoomOutbox(r) })
+              recomputeUnreadCounts(matrix)
+              initialSyncDoneRef.current = true
               const selected = matrix.getRoom(activeRoomRef.current)
               if (selected) {
                 setMessages(matrixApi.roomMessages(selected, outboxRef.current))
@@ -811,10 +908,77 @@ export default function App() {
               }
             }
           }
+          const recomputeUnreadCounts = (targetMatrix: sdk.MatrixClient) => {
+            const nextUnread: Record<string, number> = {}
+            const isVisible = typeof document === 'undefined' || document.visibilityState === 'visible'
+            for (const r of targetMatrix.getRooms()) {
+              if (r.getMyMembership() !== 'join') continue
+              const isViewing = isVisible && r.roomId === activeRoomRef.current
+              const count = computeRoomUnreadCount(r, latestSession.userId, isViewing)
+              if (count > 0) nextUnread[r.roomId] = count
+            }
+            setUnreadByRoom(nextUnread)
+            coordinator?.broadcastUnreadCounts(nextUnread)
+          }
+          const dispatchIncomingActivity = (event: sdk.MatrixEvent, room: sdk.Room) => {
+            if (!mounted || sessionEnded || !initialSyncDoneRef.current || tabRoleRef.current !== 'leader') return
+            const prefs = notificationPrefsRef.current
+            const classified = classifyMatrixNotificationEvent(event, room, latestSession.userId, {
+              showMessagePreview: prefs.showMessagePreview,
+            })
+            if (!classified) return
+            if (classified.kind === 'redaction') {
+              if (classified.targetEventId) {
+                setActivityToast((current) => current?.eventId === classified.targetEventId ? null : current)
+              }
+              return
+            }
+            if (!notificationDedupeRef.current.markSeen(classified.eventId)) return
+            if (isRoomMuted(prefs, room.roomId)) return
+            const isVisible = typeof document !== 'undefined' && document.visibilityState === 'visible'
+            const isFocused = typeof document !== 'undefined' && typeof document.hasFocus === 'function' ? document.hasFocus() : isVisible
+            if (room.roomId === activeRoomRef.current && isVisible) return
+
+            const payload: TabActivityNotification = {
+              eventId: classified.eventId,
+              roomId: classified.roomId,
+              title: classified.title,
+              body: classified.inAppBody,
+              kind: classified.kind,
+            }
+            if (prefs.inAppEnabled) {
+              showActivityToast(payload)
+              coordinator?.broadcastActivityNotification(payload)
+            }
+            if (prefs.soundEnabled) {
+              playNotificationChime()
+            }
+            if (
+              prefs.desktopEnabled
+              && typeof Notification !== 'undefined'
+              && Notification.permission === 'granted'
+              && (!isVisible || !isFocused)
+            ) {
+              try {
+                const desktopNotice = new Notification(classified.title, {
+                  body: classified.desktopBody,
+                  tag: classified.roomId,
+                })
+                desktopNotice.onclick = () => {
+                  try { window.focus() } catch {}
+                  void openRoom(room)
+                  desktopNotice.close()
+                }
+              } catch {
+                // Ignore Notification construction errors in restricted environments
+              }
+            }
+          }
           const updateRoom = (room: sdk.Room) => {
             if (!mounted || !matrix) return
             reconcileRoomOutbox(room)
             refreshRooms(matrix)
+            recomputeUnreadCounts(matrix)
             if (room.roomId === activeRoomRef.current) {
               setMessages(matrixApi.roomMessages(room, outboxRef.current))
             }
@@ -822,7 +986,10 @@ export default function App() {
           const attachEventLifecycle = (event: sdk.MatrixEvent, room: sdk.Room) => {
             if (observedTimelineEvents.has(event)) return
             observedTimelineEvents.add(event)
-            event.on(matrixApi.MatrixEvents.Decrypted, () => updateRoom(room))
+            event.on(matrixApi.MatrixEvents.Decrypted, () => {
+              updateRoom(room)
+              dispatchIncomingActivity(event, room)
+            })
             event.on(matrixApi.MatrixEvents.Replaced, () => updateRoom(room))
           }
           const roomTimelineListener = (event: sdk.MatrixEvent, room: sdk.Room) => {
@@ -831,6 +998,7 @@ export default function App() {
               sendRoomReadReceiptIfVisible(matrix, room)
             }
             updateRoom(room)
+            dispatchIncomingActivity(event, room)
           }
           const localEchoListener = (event: sdk.MatrixEvent, room: sdk.Room) => {
             if (!mounted || !matrix) return
@@ -990,6 +1158,18 @@ export default function App() {
           onSessionTerminated: (reason) => {
             void finishForcedSessionEnd(reason || 'Your Matrix session ended in another tab. Please sign in again.')
           },
+          onUnreadSynced: (syncedUnread) => {
+            if (!mounted || sessionEnded) return
+            setUnreadByRoom(syncedUnread)
+          },
+          onActivityNotification: (notification) => {
+            if (!mounted || sessionEnded) return
+            const prefs = notificationPrefsRef.current
+            if (!prefs.inAppEnabled || isRoomMuted(prefs, notification.roomId)) return
+            if (activeRoomRef.current === notification.roomId && document.visibilityState === 'visible') return
+            if (!notificationDedupeRef.current.markSeen(notification.eventId)) return
+            showActivityToast(notification)
+          },
           onTakeoverRequested: () => {
             if (!mounted || sessionEnded) return
             teardownActiveMatrix()
@@ -1047,9 +1227,28 @@ export default function App() {
   }, [client, session?.userId, peerUserId])
 
   useEffect(() => {
-    if (!client || !active || active.getMyMembership() !== 'join') { setMessages([]); setTypingUser(''); return }
-    const activeTyper = active.getMembers().find((member) => member.userId !== session?.userId && member.typing)
-    setTypingUser(activeTyper?.name || '')
+    if (!client || !active || active.getMyMembership() !== 'join') { setMessages([]); setTypingParticipants([]); return }
+    let list = pruneExpiredTypers(typingByRoomRef.current.get(active.roomId) ?? [])
+    for (const member of active.getMembers()) {
+      if (member.userId !== session?.userId && member.typing) {
+        list = upsertTypingParticipant(list, {
+          userId: member.userId,
+          displayName: member.name || member.userId,
+          typing: true,
+        }, session?.userId)
+      }
+    }
+    typingByRoomRef.current.set(active.roomId, list)
+    setTypingParticipants(list)
+    if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+      setUnreadByRoom((prev) => {
+        if (!prev[active.roomId]) return prev
+        const next = { ...prev }
+        delete next[active.roomId]
+        coordinatorRef.current?.broadcastUnreadCounts(next)
+        return next
+      })
+    }
     void import('./matrixChat').then(({ roomMessages }) => setMessages(roomMessages(active, outboxRef.current)))
     sendRoomReadReceiptIfVisible(client, active)
   }, [activeId, client, active, session?.userId, sendRoomReadReceiptIfVisible])
@@ -1130,28 +1329,39 @@ export default function App() {
 
   function updateDraft(value: string) {
     setDraft(value)
-    if (!typingEnabled) return
+    if (!typingEnabled || tabRoleRef.current !== 'leader' || syncStatusRef.current !== 'connected') return
     if (!client || !active || !canSend) return
     const roomId = active.roomId
     if (!value.trim()) { stopTyping(roomId); return }
     const now = Date.now()
-    if (now - lastTypingSentAt.current >= 4_000) {
+    if (now - lastTypingSentAt.current >= TYPING_DEBOUNCE_MS) {
       lastTypingSentAt.current = now
       void client.sendTyping(roomId, true, 15_000).catch(() => undefined)
     }
     if (typingTimeout.current !== undefined) window.clearTimeout(typingTimeout.current)
     typingTimeout.current = window.setTimeout(() => {
-      void client.sendTyping(roomId, false, 0).catch(() => undefined)
+      if (tabRoleRef.current === 'leader' && !loggingOutRef.current && !loggedOutClientsRef.current.has(client)) {
+        void client.sendTyping(roomId, false, 0).catch(() => undefined)
+      }
       typingTimeout.current = undefined
       lastTypingSentAt.current = 0
-    }, 3_000)
+    }, TYPING_IDLE_STOP_MS)
   }
 
   function stopTyping(roomId = activeRoomRef.current) {
     if (typingTimeout.current !== undefined) window.clearTimeout(typingTimeout.current)
     typingTimeout.current = undefined
     lastTypingSentAt.current = 0
-    if (client && roomId) void client.sendTyping(roomId, false, 0).catch(() => undefined)
+    if (
+      client
+      && roomId
+      && tabRoleRef.current === 'leader'
+      && !loggingOutRef.current
+      && !loggedOutClientsRef.current.has(client)
+      && client.getRoom(roomId)?.getMyMembership() === 'join'
+    ) {
+      void client.sendTyping(roomId, false, 0).catch(() => undefined)
+    }
   }
 
   function insertChatEmoji(emoji: string) {
@@ -1249,6 +1459,19 @@ export default function App() {
     setEditingMessage(null); setReplyingTo(null); setChatSearch(''); setShowChatSearch(false); setShowEmojiPicker(false); setDraft(''); setSelectedMessages([]); setSelectingMessages(false)
     setActiveId(room.roomId)
     setMobileView('chat')
+    setUnreadByRoom((prev) => {
+      if (!prev[room.roomId]) return prev
+      const next = { ...prev }
+      delete next[room.roomId]
+      coordinatorRef.current?.broadcastUnreadCounts(next)
+      return next
+    })
+    if (client) {
+      const latestRemote = [...room.getLiveTimeline().getEvents()].reverse().find((ev) => ev.getSender() !== session?.userId && ev.getId() && !ev.getId()!.startsWith('~'))
+      if (latestRemote && readReceiptsEnabledRef.current) {
+        void client.sendReadReceipt(latestRemote).catch(() => undefined)
+      }
+    }
     void import('./matrixChat').then(({ roomMessages }) => setMessages(roomMessages(room, outboxRef.current)))
   }
 
@@ -1873,8 +2096,10 @@ export default function App() {
           const isActive = activeSection === 'chats' && room.roomId === activeId
           const emptyEligible = isEmptyRoomEligibleForRemoval(room, session.userId)
           const menuOpen = roomMenuRoomId === room.roomId
+          const unreadCount = unreadByRoom[room.roomId] ?? 0
+          const muted = isRoomMuted(notificationPrefs, room.roomId)
           return <div key={room.roomId} className={`conversation-row ${isActive ? 'conversation-active' : ''}`}>
-            <button type="button" className="conversation" onClick={() => { setRoomMenuRoomId(null); void openRoom(room) }}><Avatar name={title}/><span className="conversation-copy"><span className="conversation-first"><strong>{title}</strong><time>{room.getLastActiveTimestamp() ? new Date(room.getLastActiveTimestamp()).toLocaleDateString() : ''}</time></span><span className="conversation-second"><span>{room.hasEncryptionStateEvent() ? 'End-to-end encrypted' : 'Unencrypted room · sending blocked'}</span></span></span></button>
+            <button type="button" className="conversation" onClick={() => { setRoomMenuRoomId(null); void openRoom(room) }}><Avatar name={title}/><span className="conversation-copy"><span className="conversation-first"><strong>{title}</strong><span className="conversation-meta-right">{muted && <BellOff size={12} className="conversation-muted-icon" aria-label="Muted"/>}<time>{room.getLastActiveTimestamp() ? new Date(room.getLastActiveTimestamp()).toLocaleDateString() : ''}</time></span></span><span className="conversation-second"><span>{room.hasEncryptionStateEvent() ? 'End-to-end encrypted' : 'Unencrypted room · sending blocked'}</span>{unreadCount > 0 && !muted && <span className="conversation-unread-badge" aria-label={`${unreadCount} unread messages`}>{formatUnreadBadge(unreadCount)}</span>}</span></span></button>
             {emptyEligible && <div className="conversation-menu-wrap" onMouseDown={(event) => event.stopPropagation()}>
               <button type="button" className="conversation-more-btn" aria-label={`Room options for ${title}`} aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => setRoomMenuRoomId((current) => current === room.roomId ? null : room.roomId)}><MoreVertical size={15}/></button>
               {menuOpen && <div className="conversation-more-menu" role="menu" aria-label="Room actions">
@@ -1890,7 +2115,7 @@ export default function App() {
 
     <section className={`chat-panel ${mobileView === 'chats' ? 'mobile-hidden' : ''}`}>
       {active && messages.some((message) => message.body.includes('Unable to decrypt: DecryptionError')) && <div className="key-recovery-alert" role="status"><div className="key-recovery-alert-copy"><strong>{backupSnapshot?.state === 'not_configured' ? 'No encrypted message-key backup is available for this account.' : backupSnapshot?.state === 'uploading_keys' || backupSnapshot?.state === 'setting_up' ? 'Encrypted room keys are uploading from backup…' : backupSnapshot?.state === 'untrusted' ? 'Your server key backup requires verification.' : 'Some messages need encrypted room keys to decrypt on this device.'}</strong><small>{backupSnapshot?.state === 'not_configured' ? 'Restore keys from a device that already has them, or set up backup on that device first.' : 'Restore your encrypted chat history using your recovery key, recovery passphrase, or another trusted device.'}</small></div><div className="key-recovery-alert-actions"><button type="button" onClick={() => { setKeyRecoveryStatus(''); setRecoveryModalTab('recovery_key'); setShowKeyRecovery(true) }}>Recover with recovery key</button><button type="button" onClick={() => { setKeyRecoveryStatus(''); setRecoveryModalTab('passphrase'); setShowKeyRecovery(true) }}>Recover with passphrase</button><button type="button" onClick={() => { setShowVerificationDialog(true); void verificationServiceRef.current?.refreshDevices(); void refreshSecuritySetupStatus() }}>Verify another device</button></div></div>}
-      <header className="chat-header"><button className="mobile-back-btn" aria-label="Back to chats" onClick={() => { activeRoomRef.current = ''; setActiveId(''); setMessages([]); setActiveSection('chats'); setMobileView('chats') }}><ArrowLeft size={20}/></button>{activeSection === 'invitations' ? <div><h1>Invitations</h1><div className="presence">{pendingInvitations.length} pending</div></div> : active ? <div className="contact-heading"><Avatar name={roomTitle(active, session.userId)}/><div><h1>{roomTitle(active, session.userId)}</h1><div className="presence"><i className={syncStatus === 'connected' ? 'is-online' : ''}/>{syncStatus === 'connected' ? 'Connected' : syncStatus === 'starting' ? 'Connecting…' : 'Reconnecting…'}</div></div></div> : <div><h1>SA Chat</h1><div className="presence">Start a direct conversation</div></div>}<div className="header-actions"><button type="button" className="verification-header-button" aria-label="Device verification and trust" title="Device verification and trust" onClick={() => { setShowVerificationDialog(true); void verificationServiceRef.current?.refreshDevices(); void refreshSecuritySetupStatus() }}><ShieldCheck size={16} color={active?.hasEncryptionStateEvent() ? '#748c68' : '#bc8854'}/></button>{activeSection === 'chats' && active && <><GlassButton material="clear" size="sm" className="chat-header-action chat-search-header glass-header-action" aria-label="Search this conversation" title="Search this conversation" onClick={() => setShowChatSearch((value) => !value)}><Search size={15}/></GlassButton><button className="chat-header-action" disabled={!isSecureOrTestContext() || sending} onClick={() => { setSelectingMessages((value) => !value); setSelectedMessages([]) }}>{selectingMessages ? 'Cancel' : 'Select'}</button>{selectingMessages && <button className="chat-header-action chat-delete-action" disabled={!selectedMessages.length || sending} onClick={() => { if (window.confirm(`Redact ${selectedMessages.length} selected message(s)? Uploaded encrypted files may remain on the server.`)) void deleteMessages(selectedMessages) }}><Trash2 size={14}/>{selectedMessages.length || ''}</button>}<button className="chat-header-action chat-delete-action" disabled={!isSecureOrTestContext() || busy} aria-label="Delete chat" title="Remove chat from my account" onClick={() => setConfirmDeleteChat(true)}><Trash2 size={15}/></button></>}</div></header>
+      <header className="chat-header"><button className="mobile-back-btn" aria-label="Back to chats" onClick={() => { activeRoomRef.current = ''; setActiveId(''); setMessages([]); setActiveSection('chats'); setMobileView('chats') }}><ArrowLeft size={20}/></button>{activeSection === 'invitations' ? <div><h1>Invitations</h1><div className="presence">{pendingInvitations.length} pending</div></div> : active ? <div className="contact-heading"><Avatar name={roomTitle(active, session.userId)}/><div><h1>{roomTitle(active, session.userId)}</h1><div className="presence"><i className={syncStatus === 'connected' ? 'is-online' : ''}/>{syncStatus === 'connected' ? 'Connected' : syncStatus === 'starting' ? 'Connecting…' : 'Reconnecting…'}</div></div></div> : <div><h1>SA Chat</h1><div className="presence">Start a direct conversation</div></div>}<div className="header-actions"><button type="button" className="verification-header-button" aria-label="Device verification and trust" title="Device verification and trust" onClick={() => { setShowVerificationDialog(true); void verificationServiceRef.current?.refreshDevices(); void refreshSecuritySetupStatus() }}><ShieldCheck size={16} color={active?.hasEncryptionStateEvent() ? '#748c68' : '#bc8854'}/></button>{activeSection === 'chats' && active && <><button type="button" className="chat-header-action" aria-label={isRoomMuted(notificationPrefs, active.roomId) ? 'Unmute conversation' : 'Mute conversation'} title={isRoomMuted(notificationPrefs, active.roomId) ? 'Unmute notifications for this conversation' : 'Mute notifications for this conversation'} onClick={() => { const willMute = !isRoomMuted(notificationPrefs, active.roomId); updateNotificationPrefs((prev) => toggleRoomMuted(prev, active.roomId)); notify(willMute ? 'Conversation muted.' : 'Conversation unmuted.') }}>{isRoomMuted(notificationPrefs, active.roomId) ? <BellOff size={15}/> : <Bell size={15}/>}</button><GlassButton material="clear" size="sm" className="chat-header-action chat-search-header glass-header-action" aria-label="Search this conversation" title="Search this conversation" onClick={() => setShowChatSearch((value) => !value)}><Search size={15}/></GlassButton><button className="chat-header-action" disabled={!isSecureOrTestContext() || sending} onClick={() => { setSelectingMessages((value) => !value); setSelectedMessages([]) }}>{selectingMessages ? 'Cancel' : 'Select'}</button>{selectingMessages && <button className="chat-header-action chat-delete-action" disabled={!selectedMessages.length || sending} onClick={() => { if (window.confirm(`Redact ${selectedMessages.length} selected message(s)? Uploaded encrypted files may remain on the server.`)) void deleteMessages(selectedMessages) }}><Trash2 size={14}/>{selectedMessages.length || ''}</button>}<button className="chat-header-action chat-delete-action" disabled={!isSecureOrTestContext() || busy} aria-label="Delete chat" title="Remove chat from my account" onClick={() => setConfirmDeleteChat(true)}><Trash2 size={15}/></button></>}</div></header>
       <div className="security-banner"><LockKeyhole size={15}/><span><strong>{insecureTestMode ? 'Insecure HTTP test mode' : !window.isSecureContext ? 'Secure HTTPS connection required' : active?.hasEncryptionStateEvent() ? 'End-to-end encryption is on' : 'Encrypted direct chats only'}</strong><span className="banner-separator">·</span> {insecureTestMode ? 'Your password/session are exposed on this LAN, and the page could be modified. Use only a throwaway account on trusted Wi-Fi; never send sensitive chats.' : !window.isSecureContext ? 'This HTTP address cannot safely protect account credentials or chat sessions. Sending is disabled.' : active && !peerJoined ? 'Waiting for the other person to accept the invitation before you can send.' : !cryptoReady ? 'Preparing this device’s encryption keys…' : 'SAS device verification is available, but two-device security testing is incomplete. Do not use this build for sensitive messages.'}</span></div>
       {tabRole === 'standby' && <div className="standby-banner" role="status"><span>This Matrix device session is active in another open browser tab. To protect your encrypted store and refresh tokens, syncing is paused here.</span><button type="button" className="auth-submit" onClick={() => coordinatorRef.current?.requestTakeover()}>Use in this tab</button></div>}
       {activeSection === 'invitations' ? (
@@ -1930,7 +2155,7 @@ export default function App() {
         />)}</div>{chatSearch.trim() && visibleMessages.length === 0 && messages.length > 0 && <div className="no-search-results">No messages match “{chatSearch}”.</div>}{messages.length === 0 && <div className="empty-chat"><div className="empty-chat-icon"><LockKeyhole size={20}/></div><h2>{active.hasEncryptionStateEvent() ? 'Encrypted conversation' : 'This room is not encrypted'}</h2><p>{active.hasEncryptionStateEvent() ? <>Messages are encrypted on this device before they reach the homeserver. Verify your contact’s device to confirm their identity.</> : 'SA Chat blocks sending to rooms without an encryption state.'}</p></div>}</div> : (syncStatus === 'offline' || Boolean(syncError)) ? <div className="empty-chat"><div className="empty-chat-icon"><Search size={20}/></div><h2>Can’t load conversations</h2><p>{syncError || 'Waiting for the homeserver to finish syncing your account.'}</p></div> : <div className="empty-chat"><div className="empty-chat-icon"><Search size={20}/></div><h2>No conversations yet</h2><p>Find a person by their full Matrix ID, for example <strong>@alex:chat.example.com</strong>.</p><button className="auth-submit" onClick={() => setShowNewChat(true)}><Plus size={15}/> Find a person</button></div>}
       {showChatSearch && active && <div className="chat-search-bar"><Search size={15}/><input autoFocus value={chatSearch} onChange={(event) => setChatSearch(event.target.value)} placeholder="Search this conversation" aria-label="Search this conversation"/><span>{visibleMessages.length}/{messages.length}</span><button type="button" aria-label="Close search" onClick={() => { setShowChatSearch(false); setChatSearch('') }}><X size={15}/></button></div>}
       {replyingTo && active && <div className="reply-compose"><span><strong>Replying to {replyingTo.sender === session.userId ? 'yourself' : roomTitle(active, session.userId)}</strong><small>{replyingTo.body}</small></span><button type="button" aria-label="Cancel reply" onClick={() => setReplyingTo(null)}><X size={15}/></button></div>}
-      {typingUser && active && <div className="typing-indicator" aria-live="polite"><Avatar name={typingUser} small/><div className="typing-indicator-bubble"><span>{typingUser} is typing</span><span className="typing-dots" aria-hidden="true"><i/><i/><i/></span></div></div>}
+      {typingParticipants.length > 0 && active && <div className="typing-indicator" aria-live="polite"><Avatar name={typingParticipants[0]!.displayName} small/><div className="typing-indicator-bubble"><span>{formatTypingSummary(typingParticipants)}</span><span className="typing-dots" aria-hidden="true"><i/><i/><i/></span></div></div>}
       {editingMessage && <div className="edit-banner">Editing your message<button type="button" onClick={() => { setEditingMessage(null); setDraft('') }}>Cancel</button></div>}
       {activeSection === 'chats' && <form className="composer matrix-composer" onSubmit={sendMessage}>
         <input ref={fileInput} type="file" multiple accept="image/*,video/*,audio/*,.gif,.pdf,.txt,.json,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip,.rar,.7z,.csv,.odt,.ods,.odp,.rtf,.xml,.yaml,.yml,.md" className="visually-hidden-file" onChange={(event) => void sendFiles(event.target.files)}/>
@@ -2048,6 +2273,27 @@ export default function App() {
       onSignOut={() => { setShowKeyRecovery(false); void logout() }}
       settingsSlot={<>
         <div className="chat-settings-section"><h3>Chat settings</h3><label className="setting-toggle"><span>Typing indicators</span><input type="checkbox" checked={typingEnabled} onChange={(event) => setTypingEnabled(event.target.checked)}/></label><label className="setting-toggle"><span>Press Enter to send</span><input type="checkbox" checked={sendOnEnter} onChange={(event) => setSendOnEnter(event.target.checked)}/></label><label className="setting-toggle"><span>Send read receipts</span><input type="checkbox" checked={readReceiptsEnabled} onChange={(event) => setReadReceiptsEnabled(event.target.checked)}/></label></div>
+        <div className="chat-settings-section">
+          <h3>Notifications</h3>
+          <label className="setting-toggle"><span>In-app notifications</span><input type="checkbox" checked={notificationPrefs.inAppEnabled} onChange={(event) => updateNotificationPrefs((prev) => ({ ...prev, inAppEnabled: event.target.checked }))}/></label>
+          <label className="setting-toggle"><span>Desktop notifications</span><input type="checkbox" checked={notificationPrefs.desktopEnabled} disabled={browserNotificationPermission === 'unsupported' || browserNotificationPermission === 'denied'} onChange={(event) => {
+            const checked = event.target.checked
+            if (!checked) { updateNotificationPrefs((prev) => ({ ...prev, desktopEnabled: false })); return }
+            if (typeof Notification === 'undefined') { setBrowserNotificationPermission('unsupported'); return }
+            if (Notification.permission === 'granted') { setBrowserNotificationPermission('granted'); updateNotificationPrefs((prev) => ({ ...prev, desktopEnabled: true })); return }
+            if (Notification.permission === 'denied') { setBrowserNotificationPermission('denied'); return }
+            void Notification.requestPermission().then((perm) => {
+              setBrowserNotificationPermission(perm)
+              updateNotificationPrefs((prev) => ({ ...prev, desktopEnabled: perm === 'granted' }))
+            }).catch(() => undefined)
+          }}/></label>
+          <label className="setting-toggle"><span>Notification sound</span><input type="checkbox" checked={notificationPrefs.soundEnabled} onChange={(event) => updateNotificationPrefs((prev) => ({ ...prev, soundEnabled: event.target.checked }))}/></label>
+          <label className="setting-toggle"><span>Show message previews in desktop alerts</span><input type="checkbox" checked={notificationPrefs.showMessagePreview} onChange={(event) => updateNotificationPrefs((prev) => ({ ...prev, showMessagePreview: event.target.checked }))}/></label>
+          {browserNotificationPermission === 'denied' && <p className="reaction-settings-help">Desktop notification permission is blocked in your browser settings. In-app alerts still work.</p>}
+          {browserNotificationPermission === 'unsupported' && <p className="reaction-settings-help">Desktop notifications are not supported in this browser environment.</p>}
+          <p className="reaction-settings-help">Desktop previews stay hidden by default to protect encrypted message contents. Notifications only arrive while SA Chat is open.</p>
+          {notificationPrefs.mutedRoomIds.length > 0 && <div className="muted-rooms-row"><small>{notificationPrefs.mutedRoomIds.length} muted conversation(s)</small><button type="button" className="chat-header-action" onClick={() => updateNotificationPrefs((prev) => ({ ...prev, mutedRoomIds: [] }))}>Unmute all</button></div>}
+        </div>
         <div className="chat-settings-section"><h3>Quick reactions</h3><p className="reaction-settings-help">Choose up to 8 emoji to show in the reaction menu. Your choices and recent reactions stay in this browser.</p><div className="reaction-settings-list">{quickReactionEmojis.map((emoji,index)=><span className="reaction-setting-item" key={`${emoji}-${index}`}><button type="button" title="Replace emoji" onClick={()=>{setReactionSearch('');setReactionEditSlot(index)}}>{emoji}</button><button type="button" aria-label={`Remove ${emoji}`} onClick={()=>setQuickReactionEmojis((items)=>items.filter((_,itemIndex)=>itemIndex!==index))}><X size={12}/></button></span>)}</div><div className="reaction-settings-actions"><button type="button" className="chat-header-action" disabled={quickReactionEmojis.length>=8} onClick={()=>{setReactionSearch('');setReactionEditSlot(-1)}}><Plus size={13}/> Add emoji</button><button type="button" className="chat-header-action" onClick={()=>setQuickReactionEmojis(defaultQuickReactionEmojis)}>Reset defaults</button></div>{reactionEditSlot!==null&&<ReactionEmojiChooser recent={recentReactionEmojis} query={reactionSearch} onQueryChange={setReactionSearch} onChoose={chooseQuickReactionEmoji} onClose={()=>setReactionEditSlot(null)} label="Choose a quick reaction"/>}</div>
       </>}
     />}
@@ -2168,6 +2414,13 @@ export default function App() {
       onRefresh={refreshSecuritySetupStatus}
       onSetup={runSecuritySetup}
     />}
+    {activityToast && <div className="toast activity-toast" role="status" aria-live="polite">
+      <div className="activity-toast-copy"><strong>{activityToast.title}</strong><span>{activityToast.body}</span></div>
+      <div className="activity-toast-actions">
+        <button type="button" className="chat-header-action" onClick={() => { const target = rooms.find((r) => r.roomId === activityToast.roomId); setActivityToast(null); if (target) void openRoom(target) }}>Open</button>
+        <button type="button" className="icon-btn" aria-label="Dismiss notification" onClick={() => setActivityToast(null)}><X size={14}/></button>
+      </div>
+    </div>}
     {toast && <div className="toast" role="status">{toast}</div>}
   </main>
 }

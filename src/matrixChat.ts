@@ -48,6 +48,7 @@ export type MatrixSession = {
 export type SignInOptions = {
   rememberMe?: boolean
   initialDeviceName?: string
+  createClientFn?: typeof sdk.createClient
 }
 
 export class SessionExpiredError extends Error {
@@ -197,7 +198,7 @@ function requireSecureContext() {
 }
 
 export function matrixBaseUrl() {
-  return (import.meta.env.VITE_MATRIX_BASE_URL || window.location.origin).replace(/\/$/, '')
+  return (import.meta.env?.VITE_MATRIX_BASE_URL || window.location.origin).replace(/\/$/, '')
 }
 
 function sanitizeSessionForStorage(session: MatrixSession, now = Date.now()): MatrixSession {
@@ -475,24 +476,104 @@ export async function recoverSessionAfterLoggedOutEvent(
   }
 }
 
+const MATRIX_USER_ID_PATTERN = /^@[^:\s]+:[^\s:]+(?::\d{1,5})?$/
+
+/**
+ * Validate username/Matrix ID and password before sending a Matrix password sign-in request.
+ */
+export function validateMatrixLoginInput(username: string, password: string): { username: string; password: string } {
+  const trimmedUsername = username.trim()
+  if (!trimmedUsername) {
+    throw new Error('Enter your username or Matrix ID.')
+  }
+  if (trimmedUsername.startsWith('@')) {
+    if (!MATRIX_USER_ID_PATTERN.test(trimmedUsername)) {
+      throw new Error('Enter a valid Matrix ID (for example @alex:chat.example.com) or your username.')
+    }
+  } else if (/[\s:@]/.test(trimmedUsername)) {
+    throw new Error('Enter a valid username or full Matrix ID (for example @alex:chat.example.com).')
+  }
+  if (password.length === 0) {
+    throw new Error('Enter your password.')
+  }
+  return { username: trimmedUsername, password }
+}
+
+/**
+ * Map Matrix login errors and transport failures to safe, user-facing messages
+ * without exposing homeserver URLs or internal protocol details.
+ */
+export function formatMatrixAuthError(error: unknown): string {
+  if (!error || typeof error !== 'object') {
+    return 'Unable to sign in right now. Please try again.'
+  }
+  const candidate = error as {
+    name?: string
+    message?: string
+    errcode?: string
+    httpStatus?: number
+    data?: { errcode?: string; error?: string }
+  }
+  const errcode = candidate.errcode ?? candidate.data?.errcode
+  const httpStatus = candidate.httpStatus
+  const rawMessage = typeof candidate.message === 'string' ? candidate.message : ''
+
+  if (errcode === 'M_USER_DEACTIVATED') {
+    return 'This account has been deactivated.'
+  }
+  if (errcode === 'M_FORBIDDEN' || httpStatus === 401 || httpStatus === 403) {
+    return 'Incorrect username or password.'
+  }
+  if (errcode === 'M_LIMIT_EXCEEDED' || httpStatus === 429) {
+    return 'Too many sign-in attempts. Please wait a moment and try again.'
+  }
+  if (errcode === 'M_UNKNOWN' || errcode === 'M_BAD_JSON' || errcode === 'M_NOT_JSON' || httpStatus === 400) {
+    return 'Please enter a valid username or Matrix ID and password.'
+  }
+  if (typeof httpStatus === 'number' && httpStatus >= 500) {
+    return 'The Matrix homeserver is currently unavailable. Please try again.'
+  }
+  if (
+    candidate.name === 'ConnectionError'
+    || candidate.name === 'AbortError'
+    || /failed to fetch|networkerror|load failed|fetch failed|econnrefused|enotfound|etimedout|network/i.test(rawMessage)
+  ) {
+    return 'Cannot reach the Matrix homeserver. Check your connection and try again.'
+  }
+  if (rawMessage && !/MatrixError:|https?:\/\//i.test(rawMessage)) {
+    return rawMessage
+  }
+  return 'Unable to sign in right now. Please try again.'
+}
+
 export async function signInMatrix(username: string, password: string, options: SignInOptions = {}): Promise<MatrixSession> {
   requireSecureContext()
+  const validated = validateMatrixLoginInput(username, password)
   const baseUrl = matrixBaseUrl()
   const rememberMe = Boolean(options.rememberMe)
   const deviceId = await resolveLoginDeviceId({
     homeserver: baseUrl,
-    usernameOrUserId: username,
+    usernameOrUserId: validated.username,
     reuseRememberedDevice: rememberMe,
   })
-  const client = sdk.createClient({ baseUrl })
-  const result = await client.loginRequest({
-    type: 'm.login.password',
-    identifier: { type: 'm.id.user', user: username.trim() },
-    password,
-    device_id: deviceId,
-    initial_device_display_name: options.initialDeviceName?.trim() || 'SA Chat Web',
-    refresh_token: true,
-  }) as sdk.LoginResponse & { refresh_token?: string; expires_in_ms?: number }
+  const makeClient = options.createClientFn ?? sdk.createClient
+  const client = makeClient({ baseUrl })
+  let result: sdk.LoginResponse & { refresh_token?: string; expires_in_ms?: number }
+  try {
+    result = await client.loginRequest({
+      type: 'm.login.password',
+      identifier: { type: 'm.id.user', user: validated.username },
+      password: validated.password,
+      device_id: deviceId,
+      initial_device_display_name: options.initialDeviceName?.trim() || 'SA Chat Web',
+      refresh_token: true,
+    }) as sdk.LoginResponse & { refresh_token?: string; expires_in_ms?: number }
+  } catch (error) {
+    throw new Error(formatMatrixAuthError(error))
+  }
+  if (!result?.user_id || !result?.access_token || !result?.device_id) {
+    throw new Error('The homeserver returned an incomplete sign-in response.')
+  }
   const now = Date.now()
   const accessTokenExpiresAt = expiresAtFromLifetimeMs(result.expires_in_ms, now)
   const session: MatrixSession = {

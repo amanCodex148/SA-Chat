@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import type * as sdk from 'matrix-js-sdk'
-import { ArrowLeft, CalendarClock, Clock, Copy, File, FileText, ImagePlus, Info, LockKeyhole, LogOut, Inbox, MessageCircle, MessageSquareReply, MoreVertical, Pencil, Plus, RotateCcw, Search, Send, ShieldCheck, Smile, Trash2, UserRound, X } from 'lucide-react'
+import { ArrowLeft, CalendarClock, Clock, Copy, Eye, EyeOff, File, FileText, ImagePlus, Info, LockKeyhole, LogOut, Inbox, MessageCircle, MessageSquareReply, MoreVertical, Pencil, Plus, RotateCcw, Search, Send, ShieldCheck, Smile, Trash2, UserRound, X } from 'lucide-react'
 import { createPortal } from 'react-dom'
 import type { ChatMessage, MatrixSession, PersistedPendingMessage } from './matrixChat'
 import {
@@ -187,6 +187,7 @@ export default function App() {
   const sessionRef = useRef<MatrixSession | null>(session)
   sessionRef.current = session
   const loggingOutRef = useRef(false)
+  const authSubmittingRef = useRef(false)
   const autoOpenedIncomingRequests = useRef(new Set<string>())
   const activeRoomRef = useRef('')
   const focusComposerAfterSend = useRef(false)
@@ -1197,11 +1198,13 @@ export default function App() {
 
   async function authenticate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (authSubmittingRef.current) return
     if (!isSecureOrTestContext()) {
       setDialogError(isInsecureLanTestModeSupported() ? 'Use HTTPS to sign in. For private LAN testing only, enable the insecure test mode first.' : 'Use HTTPS to sign in. SA Chat requires a secure HTTPS connection.')
       return
     }
     const form = new FormData(event.currentTarget)
+    authSubmittingRef.current = true
     setBusy(true); setDialogError('')
     try {
       const username = String(form.get('username') ?? '').trim()
@@ -1213,7 +1216,10 @@ export default function App() {
         : await matrixApi.signInMatrix(username, password, { rememberMe })
       setSession(next)
     } catch (error) { setDialogError(humanError(error)) }
-    finally { setBusy(false) }
+    finally {
+      authSubmittingRef.current = false
+      setBusy(false)
+    }
   }
 
   async function openRoom(room: sdk.Room) {
@@ -2248,7 +2254,8 @@ function ReactionEmojiChooser({ recent, query, onQueryChange, onChoose, onClose,
 
 function AuthScreen({ busy, error, testModeEnabled, canEnableTestMode, onEnableTestMode, onSubmit }: { busy: boolean; error: string; testModeEnabled: boolean; canEnableTestMode: boolean; onEnableTestMode: () => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void }) {
   const [register, setRegister] = useState(false)
+  const [showPassword, setShowPassword] = useState(false)
   const secureOrigin = window.isSecureContext
   const canSignIn = secureOrigin || testModeEnabled
-  return <main className="auth-page"><section className="auth-card"><div className="auth-brand"><div className="brand-mark">S</div><div><strong>SA Chat</strong><small>Private conversations</small></div></div><p className="auth-eyebrow">YOUR CONVERSATIONS, YOUR SPACE</p><h1>{register ? 'Create your account' : 'Welcome back'}</h1><p className="auth-description">Use your SA Chat Matrix account. Your encryption keys stay in this browser’s crypto store.</p>{!secureOrigin && <div className="auth-error" role="alert">{testModeEnabled ? 'INSECURE LAN TEST MODE: passwords and sessions are unprotected. Use only a throwaway account on trusted Wi-Fi. Never use sensitive chats.' : canEnableTestMode ? 'This address uses plain HTTP. HTTPS is recommended. For private LAN testing only, explicitly enable the temporary test mode below.' : 'This address uses plain HTTP. HTTPS is required to protect your account and encrypted chats.'}{canEnableTestMode && <button type="button" className="http-test-toggle" onClick={onEnableTestMode}>{testModeEnabled ? 'Disable insecure test mode' : 'Enable private-LAN test mode'}</button>}</div>}<form onSubmit={onSubmit}><input type="hidden" name="mode" value={register ? 'register' : 'login'}/>{register && <label>Display name<input required name="displayName" minLength={1} maxLength={80} placeholder="Alex Morgan"/></label>}<label>Username or Matrix ID<input required name="username" autoComplete="username" placeholder={register ? 'alex' : '@alex:chat.example.com'}/></label><label>Password<input required name="password" minLength={register ? 12 : 1} maxLength={128} type="password" autoComplete={register ? 'new-password' : 'current-password'} placeholder={register ? 'At least 12 characters' : 'Your password'}/></label>{register && <label>Invitation token<input required name="inviteToken" autoComplete="off" placeholder="Ask an SA Chat admin for a token"/></label>}<label className="auth-remember"><input type="checkbox" name="rememberMe" defaultChecked={false}/><span><strong>Remember me on this device</strong><small>Stay signed in on this device and preserve your encrypted chat session between visits.</small></span></label>{error && <div className="auth-error" role="alert">{error}</div>}<button className="auth-submit" disabled={busy || !canSignIn}>{busy ? 'Please wait…' : register ? 'Create account' : 'Sign in'} <Send size={14}/></button></form><div className="auth-switch">{register ? 'Already have an account?' : 'New to SA Chat?'} <button onClick={() => setRegister((value) => !value)}>{register ? 'Sign in' : 'Create account'}</button></div><div className="auth-notice"><LockKeyhole size={15}/><span><strong>Encrypted direct rooms</strong><small>SAS device verification is available, but two-device security testing is incomplete. Do not use this build for sensitive messages.</small></span></div></section><div className="auth-foot">SA Chat <span>·</span> React + TypeScript · Matrix E2EE</div></main>
+  return <main className="auth-page"><section className="auth-card"><div className="auth-brand"><div className="brand-mark">S</div><div><strong>SA Chat</strong><small>Private conversations</small></div></div><p className="auth-eyebrow">YOUR CONVERSATIONS, YOUR SPACE</p><h1>{register ? 'Create your account' : 'Welcome back'}</h1><p className="auth-description">Use your SA Chat Matrix account. Your encryption keys stay in this browser’s crypto store.</p>{!secureOrigin && <div className="auth-error" role="alert">{testModeEnabled ? 'INSECURE LAN TEST MODE: passwords and sessions are unprotected. Use only a throwaway account on trusted Wi-Fi. Never use sensitive chats.' : canEnableTestMode ? 'This address uses plain HTTP. HTTPS is recommended. For private LAN testing only, explicitly enable the temporary test mode below.' : 'This address uses plain HTTP. HTTPS is required to protect your account and encrypted chats.'}{canEnableTestMode && <button type="button" className="http-test-toggle" onClick={onEnableTestMode}>{testModeEnabled ? 'Disable insecure test mode' : 'Enable private-LAN test mode'}</button>}</div>}<form onSubmit={onSubmit}><input type="hidden" name="mode" value={register ? 'register' : 'login'}/>{register && <label>Display name<input required name="displayName" minLength={1} maxLength={80} placeholder="Alex Morgan"/></label>}<label>Username or Matrix ID<input required name="username" autoComplete="username" placeholder={register ? 'alex' : '@alex:chat.example.com'}/></label><label>Password<div className="auth-password-field"><input required name="password" minLength={register ? 12 : 1} maxLength={128} type={showPassword ? 'text' : 'password'} autoComplete={register ? 'new-password' : 'current-password'} placeholder={register ? 'At least 12 characters' : 'Your password'}/><button type="button" className="auth-password-toggle" aria-label={showPassword ? 'Hide password' : 'Show password'} aria-pressed={showPassword} onClick={() => setShowPassword((value) => !value)}>{showPassword ? <EyeOff size={16} aria-hidden="true"/> : <Eye size={16} aria-hidden="true"/>}</button></div></label>{register && <label>Invitation token<input required name="inviteToken" autoComplete="off" placeholder="Ask an SA Chat admin for a token"/></label>}<label className="auth-remember"><input type="checkbox" name="rememberMe" defaultChecked={false}/><span><strong>Remember me on this device</strong><small>Stay signed in on this device and preserve your encrypted chat session between visits.</small></span></label>{error && <div className="auth-error" role="alert">{error}</div>}<button className="auth-submit" disabled={busy || !canSignIn}>{busy ? 'Please wait…' : register ? 'Create account' : 'Sign in'} <Send size={14}/></button></form><div className="auth-switch">{register ? 'Already have an account?' : 'New to SA Chat?'} <button type="button" onClick={() => { setShowPassword(false); setRegister((value) => !value) }}>{register ? 'Sign in' : 'Create account'}</button></div><div className="auth-notice"><LockKeyhole size={15}/><span><strong>Encrypted direct rooms</strong><small>SAS device verification is available, but two-device security testing is incomplete. Do not use this build for sensitive messages.</small></span></div></section><div className="auth-foot">SA Chat <span>·</span> React + TypeScript · Matrix E2EE</div></main>
 }

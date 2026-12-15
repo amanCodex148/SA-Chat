@@ -1012,23 +1012,32 @@ export function roomMessages(room: sdk.Room, outboxItems: PersistedPendingMessag
 
 export async function searchMatrixUsers(client: sdk.MatrixClient, term: string) {
   requireSecureContext()
-  const result = await client.searchUserDirectory({ term: term.trim(), limit: 10 })
+  const trimmed = term.trim()
+  if (!/^@[^:\s]+:[^\s]+$/.test(trimmed)) {
+    throw new Error('Enter a full Matrix ID, such as @alex:chat.example.com.')
+  }
   const ownUserId = client.getUserId()?.toLowerCase()
-  return result.results.filter((user) => user.user_id.toLowerCase() === term.trim().toLowerCase() && user.user_id.toLowerCase() !== ownUserId)
+  if (ownUserId && trimmed.toLowerCase() === ownUserId) {
+    throw new Error('You cannot start a direct chat with your own account.')
+  }
+  const result = await client.searchUserDirectory({ term: trimmed, limit: 10 })
+  return result.results.filter((user) => user.user_id.toLowerCase() === trimmed.toLowerCase() && user.user_id.toLowerCase() !== ownUserId)
 }
 
 export async function createEncryptedDirectRoom(client: sdk.MatrixClient, targetUserId: string, _title?: string) {
   requireSecureContext()
-  if (!/^@[^:\s]+:[^\s]+$/.test(targetUserId)) throw new Error('Enter a full Matrix ID, such as @alex:chat.example.com.')
-  if (targetUserId.toLowerCase() === client.getUserId()?.toLowerCase()) throw new Error('You cannot start a direct chat with your own account.')
+  const normalizedTarget = targetUserId.trim()
+  if (!/^@[^:\s]+:[^\s]+$/.test(normalizedTarget)) throw new Error('Enter a full Matrix ID, such as @alex:chat.example.com.')
+  if (normalizedTarget.toLowerCase() === client.getUserId()?.toLowerCase()) throw new Error('You cannot start a direct chat with your own account.')
   const existingRoom = client.getRooms().find((room) => {
-    const peerMembership = room.getMember(targetUserId)?.membership
+    const peerMember = room.getMembers().find((member) => member.userId.toLowerCase() === normalizedTarget.toLowerCase())
+    const peerMembership = peerMember?.membership
     const participants = room.getMembers().filter((member) => member.membership === 'join' || member.membership === 'invite')
     return room.hasEncryptionStateEvent() && participants.length === 2 && ['join', 'invite'].includes(room.getMyMembership()) && ['join', 'invite'].includes(peerMembership ?? '')
   })
   if (existingRoom) return existingRoom.roomId
   const result = await client.createRoom({
-    invite: [targetUserId],
+    invite: [normalizedTarget],
     is_direct: true,
     visibility: sdk.Visibility.Private,
     preset: sdk.Preset.TrustedPrivateChat,

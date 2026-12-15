@@ -1057,7 +1057,13 @@ export default function App() {
   useEffect(() => {
     const roomId = activeId
     return () => {
-      if (client && roomId && !loggingOutRef.current && !loggedOutClientsRef.current.has(client)) {
+      if (
+        client
+        && roomId
+        && !loggingOutRef.current
+        && !loggedOutClientsRef.current.has(client)
+        && client.getRoom(roomId)?.getMyMembership() === 'join'
+      ) {
         void client.sendTyping(roomId, false, 0).catch(() => undefined)
       }
     }
@@ -1875,7 +1881,7 @@ export default function App() {
             </div>}
           </div>
         })}
-        {!joinedRooms.length && <div className="empty-search">{syncStatus === 'connected' ? <>No conversations yet.<button className="empty-new-chat" onClick={() => setShowNewChat(true)}>Find someone to chat with</button></> : syncError || 'Loading conversations from the homeserver…'}</div>}
+        {!joinedRooms.length && <div className="empty-search">{syncStatus === 'connected' ? (filter.trim() ? 'No matching conversations.' : <>No conversations yet.<button className="empty-new-chat" onClick={() => setShowNewChat(true)}>Find someone to chat with</button></>) : syncError || 'Loading conversations from the homeserver…'}</div>}
       </nav>
       <button className="account-row" onClick={() => setShowAccount(true)}><div className="avatar avatar-self">{initials(session.userId)}</div><span><strong>{session.userId}</strong><small>Account · key recovery</small></span><LockKeyhole size={16}/></button>
     </aside>

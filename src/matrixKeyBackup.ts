@@ -565,6 +565,9 @@ export class MatrixKeyBackupService {
     const csStatus = await crypto.getCrossSigningStatus()
     const hasAllLocal = Object.values(csStatus.privateKeysCachedLocally).every(Boolean)
     if (!hasAllLocal && csStatus.privateKeysInSecretStorage) {
+      // Ensure the user's public cross-signing identity is fetched before importing private keys
+      // on a freshly logged-in device whose initial /keys/query may still be in flight.
+      await crypto.getUserDeviceInfo([this.userId], true).catch(() => undefined)
       await crypto.bootstrapCrossSigning({})
       await crypto.getUserDeviceInfo([this.userId], true).catch(() => undefined)
     }

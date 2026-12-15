@@ -2636,29 +2636,35 @@ function ChatMessageRow({ message, author, mine, selectionMode, selected, busy, 
     {!mine && <Avatar name={author} small/>}
     <div className="message-stack">
       {!mine && <span className="message-author">{author}</span>}
-      <div className="bubble">
-        {message.replyTo && <blockquote className="reply-quote"><strong>{message.replyTo.sender.split(':')[0].replace(/^@/, '')}</strong><span>{message.replyTo.body}</span></blockquote>}
-        <span>{isEmojiOnly ? message.body.trim() : message.body}</span>
-        {message.pendingAttachment && !message.attachment && <div className="pending-attachment-note"><File size={13}/> Encrypted file ({Math.max(1, Math.round(message.pendingAttachment.size / 1024))} KB)</div>}
-        {message.attachment && <div className="attachment-actions-row">
-          {message.kind === 'm.image' ? (
-            <>
-              {downloadedUrl && <button type="button" className="chat-image-thumb-btn" onClick={onOpenImageViewer} aria-label={`Open image ${message.body}`}><img className="chat-image-thumb" src={downloadedUrl} alt={message.body}/></button>}
-              {!downloadedUrl && downloading && <div className="chat-image-loading" role="status"><span>Decrypting image…</span><button type="button" className="attachment-cancel-btn" onClick={onCancelAttachment}>Cancel</button></div>}
-              {!downloadedUrl && !downloading && !downloadError && <button className="attachment-open" disabled={busy || !window.crypto?.subtle} onClick={onOpenAttachment}><File size={14}/>Decrypt & view image</button>}
-              {downloadError && <div className="attachment-error" role="alert"><span>{downloadError}</span><button type="button" onClick={onOpenAttachment}>Retry</button></div>}
-            </>
-          ) : (
-            <>
-              <button className="attachment-open" disabled={busy || Boolean(downloading) || !window.crypto?.subtle} onClick={onOpenAttachment}><File size={14}/>{downloading ? 'Decrypting…' : downloadedUrl ? 'Decrypt again' : 'Decrypt & download'}</button>
-              {downloading && <button type="button" className="attachment-cancel-btn" onClick={onCancelAttachment}>Cancel</button>}
-              {downloadError && <div className="attachment-error" role="alert"><span>{downloadError}</span><button type="button" onClick={onOpenAttachment}>Retry</button></div>}
-              {downloadedUrl && message.kind === 'm.video' && <video className="attachment-preview" src={downloadedUrl} controls/>}
-              {downloadedUrl && message.kind === 'm.audio' && <audio className="attachment-audio" src={downloadedUrl} controls/>}
-            </>
-          )}
-        </div>}
-      </div>
+      {isEmojiOnly ? (
+        <div className="emoji-only-content" data-emoji-only="true">
+          <span className="emoji-only-glyphs">{message.body.trim()}</span>
+        </div>
+      ) : (
+        <div className="bubble">
+          {message.replyTo && <blockquote className="reply-quote"><strong>{message.replyTo.sender.split(':')[0].replace(/^@/, '')}</strong><span>{message.replyTo.body}</span></blockquote>}
+          <span>{message.body}</span>
+          {message.pendingAttachment && !message.attachment && <div className="pending-attachment-note"><File size={13}/> Encrypted file ({Math.max(1, Math.round(message.pendingAttachment.size / 1024))} KB)</div>}
+          {message.attachment && <div className="attachment-actions-row">
+            {message.kind === 'm.image' ? (
+              <>
+                {downloadedUrl && <button type="button" className="chat-image-thumb-btn" onClick={onOpenImageViewer} aria-label={`Open image ${message.body}`}><img className="chat-image-thumb" src={downloadedUrl} alt={message.body}/></button>}
+                {!downloadedUrl && downloading && <div className="chat-image-loading" role="status"><span>Decrypting image…</span><button type="button" className="attachment-cancel-btn" onClick={onCancelAttachment}>Cancel</button></div>}
+                {!downloadedUrl && !downloading && !downloadError && <button className="attachment-open" disabled={busy || !window.crypto?.subtle} onClick={onOpenAttachment}><File size={14}/>Decrypt & view image</button>}
+                {downloadError && <div className="attachment-error" role="alert"><span>{downloadError}</span><button type="button" onClick={onOpenAttachment}>Retry</button></div>}
+              </>
+            ) : (
+              <>
+                <button className="attachment-open" disabled={busy || Boolean(downloading) || !window.crypto?.subtle} onClick={onOpenAttachment}><File size={14}/>{downloading ? 'Decrypting…' : downloadedUrl ? 'Decrypt again' : 'Decrypt & download'}</button>
+                {downloading && <button type="button" className="attachment-cancel-btn" onClick={onCancelAttachment}>Cancel</button>}
+                {downloadError && <div className="attachment-error" role="alert"><span>{downloadError}</span><button type="button" onClick={onOpenAttachment}>Retry</button></div>}
+                {downloadedUrl && message.kind === 'm.video' && <video className="attachment-preview" src={downloadedUrl} controls/>}
+                {downloadedUrl && message.kind === 'm.audio' && <audio className="attachment-audio" src={downloadedUrl} controls/>}
+              </>
+            )}
+          </div>}
+        </div>
+      )}
       {!!message.reactions?.length && <div className="reaction-list">{message.reactions.map((reaction) => <button key={reaction.key} type="button" className={`reaction-chip ${reaction.mine ? 'reaction-mine' : ''}`} disabled={busy || !canManage} onClick={() => onReact(reaction.key)}>{reaction.key} {reaction.count}</button>)}</div>}
       {message.status === 'failed' && message.statusError && <div className="message-status-error" role="alert">{message.statusError}</div>}
       <div className="message-meta">

@@ -78,6 +78,7 @@ services:
     pids_limit: 256
     depends_on:
       matrix-postgres: { condition: service_healthy }
+      sygnal: { condition: service_healthy }
     healthcheck:
       test: ["CMD", "curl", "-fSs", "http://localhost:8008/health"]
       interval: 15s
@@ -171,11 +172,42 @@ services:
     depends_on:
       api: { condition: service_healthy }
       synapse: { condition: service_healthy }
+      sygnal: { condition: service_healthy }
+    volumes:
+      - sygnal_public:/usr/share/nginx/html/push-config:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/"]
       interval: 10s
       timeout: 3s
       retries: 5
+  sygnal:
+    image: matrixdotorg/sygnal:latest@sha256:141f5e72fdf99a28e29ca87f3a46c19ed1cf21d5074aa3ef9df7c067e0c1c46a
+    restart: unless-stopped
+    environment:
+      SYGNAL_APP_ID: ${SYGNAL_APP_ID:-chat.sa.webpush}
+      SYGNAL_VAPID_CONTACT_EMAIL: ${SYGNAL_VAPID_CONTACT_EMAIL:-notifications@sa-chat.local}
+      SYGNAL_PUBLIC_NOTIFY_URL: ${SYGNAL_PUBLIC_NOTIFY_URL:-http://sygnal:5000/_matrix/push/v1/notify}
+    volumes:
+      - sygnal_data:/data
+      - sygnal_public:/public
+      - ./ops/sygnal/entrypoint.sh:/entrypoint.sh:ro
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    expose: ["5000"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    cap_drop: ["ALL"]
+    cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    cpus: "0.5"
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import http.client; c=http.client.HTTPConnection('127.0.0.1',5000,timeout=5); c.request('GET','/health'); r=c.getresponse(); assert r.status==200"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 10s
   caddy:
     image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
@@ -210,5 +242,7 @@ volumes:
   sa_files:
   matrix_postgres_data:
   synapse_data:
+  sygnal_data:
+  sygnal_public:
   caddy_data:
   caddy_config:

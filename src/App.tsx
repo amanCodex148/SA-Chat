@@ -24,13 +24,16 @@ import { clearSecretStorageKeyStore, getSecretStorageKeyStore } from './matrixSe
 import { MatrixKeyBackupService, labelForKeyBackupState, type KeyBackupSnapshot, type RecoveryProgress } from './matrixKeyBackup'
 import { inferDevicePlatformLabel } from './matrixDevices'
 import { MatrixSecuritySetupDialog } from './components/MatrixSecuritySetupDialog'
-import { loadInitialSession, sessionCoordinationKey, type TabActivityNotification, type TabLeadershipRole } from './tabCoordinator'
+import { loadInitialSession, sessionCoordinationKey, type TabLeadershipRole } from './tabCoordinator'
 import {
+  buildNotificationTag,
   classifyMatrixNotificationEvent,
   computeRoomUnreadCount,
+  dispatchOsNotification,
   formatTypingSummary,
   formatUnreadBadge,
   isEmojiOnlyText,
+  isRoomActivelyFocused,
   isRoomMuted,
   loadNotificationPreferences,
   NotificationDeduplicator,
@@ -47,7 +50,20 @@ import {
 import { handleComposerKeyDown } from './composerInput'
 import { AnchoredEmojiPicker } from './components/AnchoredEmojiPicker'
 import { ImageViewerModal, type ViewerImageItem } from './components/ImageViewerModal'
+import { NotificationSettingsSection } from './components/NotificationSettingsSection'
 import { extractClipboardImageFiles, readImageDimensions, revokePendingPastedImages, type PendingPastedImage } from './clipboardImagePaste'
+import {
+  clearStoredWebPushMeta,
+  DEFAULT_PUSH_APP_ID,
+  isLocalOnlyOrigin,
+  loadPushGatewayConfig,
+  loadStoredWebPushMeta,
+  registerDeviceWebPush,
+  unregisterDeviceWebPush,
+  unregisterPushersForRevokedDevice,
+  type PushGatewayConfig,
+  type PushSubscriptionStatus,
+} from './webPush'
 import { InvitationsView } from './components/InvitationsView'
 import {
   acceptMatrixInvitation,
@@ -128,10 +144,20 @@ export default function App() {
   const [typingParticipants, setTypingParticipants] = useState<TypingParticipant[]>([])
   const [unreadByRoom, setUnreadByRoom] = useState<Record<string, number>>({})
   const [notificationPrefs, setNotificationPrefs] = useState<NotificationPreferences>(() => loadNotificationPreferences(savedSession()?.userId))
-  const [activityToast, setActivityToast] = useState<TabActivityNotification | null>(null)
   const [browserNotificationPermission, setBrowserNotificationPermission] = useState<NotificationPermission | 'unsupported'>(() => (
     typeof window !== 'undefined' && typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
   ))
+  const [showNotificationSettings, setShowNotificationSettings] = useState(false)
+  const [pushGatewayConfig, setPushGatewayConfig] = useState<PushGatewayConfig>({
+    enabled: false,
+    appId: DEFAULT_PUSH_APP_ID,
+    vapidPublicKey: '',
+    gatewayNotifyUrl: '',
+    source: 'none',
+  })
+  const [pushStatus, setPushStatus] = useState<PushSubscriptionStatus>('not_subscribed')
+  const [pushDetail, setPushDetail] = useState('')
+  const [pushBusy, setPushBusy] = useState(false)
   const [cryptoReady, setCryptoReady] = useState(false)
   const [authReady, setAuthReady] = useState(false)
   const [showNewChat, setShowNewChat] = useState(false)
@@ -227,10 +253,17 @@ export default function App() {
   tabRoleRef.current = tabRole
   const notificationPrefsRef = useRef<NotificationPreferences>(notificationPrefs)
   notificationPrefsRef.current = notificationPrefs
+  const pushGatewayConfigRef = useRef<PushGatewayConfig>(pushGatewayConfig)
+  pushGatewayConfigRef.current = pushGatewayConfig
+  const swRegistrationRef = useRef<ServiceWorkerRegistration | null>(null)
+  const pendingOpenRoomRef = useRef<string | null>(null)
+  const openRoomRef = useRef<((room: sdk.Room) => Promise<void>) | null>(null)
+  const roomsRef = useRef<sdk.Room[]>(rooms)
+  roomsRef.current = rooms
+  const pushSyncedKeyRef = useRef('')
   const typingByRoomRef = useRef(new Map<string, TypingParticipant[]>())
   const notificationDedupeRef = useRef(new NotificationDeduplicator())
   const initialSyncDoneRef = useRef(false)
-  const activityToastTimerRef = useRef<number | undefined>(undefined)
   const focusComposerAfterSend = useRef(false)
   const timelineRef = useRef<HTMLDivElement>(null)
   const autoScrollTimeline = useRef(true)
@@ -294,12 +327,11 @@ export default function App() {
     typingByRoomRef.current.clear()
     setTypingParticipants([])
     setUnreadByRoom({})
-    setActivityToast(null)
-    if (activityToastTimerRef.current !== undefined) {
-      window.clearTimeout(activityToastTimerRef.current)
-      activityToastTimerRef.current = undefined
-    }
     notificationDedupeRef.current.clear()
+    pushSyncedKeyRef.current = ''
+    setShowNotificationSettings(false)
+    setPushStatus(pushGatewayConfigRef.current.enabled ? 'not_subscribed' : 'gateway_unconfigured')
+    setPushDetail('')
     initialSyncDoneRef.current = false
     setBackupSnapshot(null)
     setRecoveryProgress({ active: false, stage: 'idle' })
@@ -360,16 +392,181 @@ export default function App() {
     })
   }, [])
 
-  const showActivityToast = useCallback((notification: TabActivityNotification) => {
-    setActivityToast(notification)
-    if (activityToastTimerRef.current !== undefined) {
-      window.clearTimeout(activityToastTimerRef.current)
+  const postToServiceWorker = useCallback(async (message: Record<string, unknown>) => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return
+    try {
+      const reg = swRegistrationRef.current ?? (await navigator.serviceWorker.ready)
+      swRegistrationRef.current = reg
+      const worker = reg.active ?? navigator.serviceWorker.controller
+      worker?.postMessage(message)
+    } catch {
+      // Ignore unavailable service worker runtime
     }
-    activityToastTimerRef.current = window.setTimeout(() => {
-      setActivityToast(null)
-      activityToastTimerRef.current = undefined
-    }, 4500)
   }, [])
+
+  const syncServiceWorkerPrefs = useCallback((prefs: NotificationPreferences, userId?: string | null) => {
+    void postToServiceWorker({
+      type: 'SA_CHAT_SYNC_PREFS',
+      prefs: {
+        userId: userId ?? null,
+        osEnabled: prefs.desktopEnabled,
+        backgroundPushEnabled: prefs.backgroundPushEnabled,
+        showMessagePreview: prefs.showMessagePreview,
+        mutedRoomIds: prefs.mutedRoomIds,
+      },
+    })
+  }, [postToServiceWorker])
+
+  const getActiveSwRegistration = useCallback(async (): Promise<ServiceWorkerRegistration | null> => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null
+    if (swRegistrationRef.current) return swRegistrationRef.current
+    try {
+      const reg = await navigator.serviceWorker.ready
+      swRegistrationRef.current = reg
+      return reg
+    } catch {
+      return null
+    }
+  }, [])
+
+  useEffect(() => {
+    syncServiceWorkerPrefs(notificationPrefs, session?.userId)
+  }, [notificationPrefs, session?.userId, syncServiceWorkerPrefs])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const params = new URLSearchParams(window.location.search)
+    const openRoomParam = params.get('openRoom')
+    if (openRoomParam) {
+      pendingOpenRoomRef.current = openRoomParam
+      params.delete('openRoom')
+      const nextSearch = params.toString()
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`
+      window.history.replaceState(null, '', nextUrl)
+    }
+
+    void loadPushGatewayConfig().then((cfg) => {
+      setPushGatewayConfig(cfg)
+      pushGatewayConfigRef.current = cfg
+      if (!cfg.enabled) {
+        setPushStatus('gateway_unconfigured')
+      }
+    })
+
+    if (!('serviceWorker' in navigator)) return
+    let cancelled = false
+    void navigator.serviceWorker.register('/sw.js', { scope: '/' })
+      .then((reg) => {
+        if (cancelled) return
+        swRegistrationRef.current = reg
+        syncServiceWorkerPrefs(notificationPrefsRef.current, sessionRef.current?.userId)
+      })
+      .catch(() => undefined)
+
+    const onSwMessage = (event: MessageEvent) => {
+      const data = event.data && typeof event.data === 'object' ? event.data as Record<string, unknown> : null
+      if (!data || typeof data.type !== 'string') return
+      if (data.type === 'SA_CHAT_OPEN_CONVERSATION') {
+        const roomId = typeof data.roomId === 'string' ? data.roomId : ''
+        if (!roomId) return
+        const target = socketClient.current?.getRoom(roomId) ?? roomsRef.current.find((r) => r.roomId === roomId)
+        if (target && openRoomRef.current) {
+          try { window.focus() } catch {}
+          void openRoomRef.current(target)
+        } else {
+          pendingOpenRoomRef.current = roomId
+        }
+        return
+      }
+      if (data.type === 'SA_CHAT_RESOLVE_PUSH_EVENT') {
+        const port = event.ports?.[0]
+        if (!port) return
+        void (async () => {
+          const roomId = typeof data.roomId === 'string' ? data.roomId : ''
+          const eventId = typeof data.eventId === 'string' ? data.eventId : ''
+          const prefs = notificationPrefsRef.current
+          const activeClient = socketClient.current
+          const activeSession = sessionRef.current
+          if (roomId && isRoomMuted(prefs, roomId)) {
+            port.postMessage({ suppress: true, muted: true })
+            return
+          }
+          if (eventId && notificationDedupeRef.current.hasSeen(eventId)) {
+            port.postMessage({ suppress: true, handled: true })
+            return
+          }
+          const isVisible = typeof document !== 'undefined' && document.visibilityState === 'visible'
+          const isFocused = typeof document !== 'undefined' && typeof document.hasFocus === 'function' ? document.hasFocus() : isVisible
+          if (isRoomActivelyFocused({ activeRoomId: activeRoomRef.current, targetRoomId: roomId, visibilityState: document.visibilityState, hasFocus: isFocused })) {
+            port.postMessage({ suppress: true, handled: true })
+            return
+          }
+          if (!activeClient || !activeSession || !roomId || !eventId) {
+            port.postMessage(null)
+            return
+          }
+          const room = activeClient.getRoom(roomId)
+          if (!room) {
+            port.postMessage(null)
+            return
+          }
+          try {
+            let targetEvent = room.getLiveTimeline().getEvents().find((ev) => ev.getId?.() === eventId)
+            if (!targetEvent && typeof activeClient.fetchRoomEvent === 'function') {
+              const rawEvent = await activeClient.fetchRoomEvent(roomId, eventId)
+              if (rawEvent && typeof rawEvent === 'object') {
+                const { MatrixEvent } = await import('matrix-js-sdk')
+                targetEvent = new MatrixEvent(rawEvent as Record<string, unknown>)
+                if (targetEvent.isEncrypted?.() && typeof activeClient.decryptEventIfNeeded === 'function') {
+                  await activeClient.decryptEventIfNeeded(targetEvent).catch(() => undefined)
+                }
+              }
+            }
+            if (!targetEvent) {
+              port.postMessage(null)
+              return
+            }
+            const classified = classifyMatrixNotificationEvent(targetEvent, room, activeSession.userId, {
+              showMessagePreview: prefs.showMessagePreview,
+            })
+            if (!classified) {
+              port.postMessage(targetEvent.getSender?.() === activeSession.userId ? { suppress: true } : null)
+              return
+            }
+            if (classified.kind === 'redaction') {
+              port.postMessage({ suppress: true })
+              return
+            }
+            notificationDedupeRef.current.markSeen(classified.eventId)
+            port.postMessage({
+              suppressed: false,
+              title: classified.title,
+              body: classified.desktopBody,
+              silent: !prefs.soundEnabled,
+            })
+          } catch {
+            port.postMessage(null)
+          }
+        })()
+      }
+    }
+
+    navigator.serviceWorker.addEventListener('message', onSwMessage)
+    return () => {
+      cancelled = true
+      navigator.serviceWorker.removeEventListener('message', onSwMessage)
+    }
+  }, [syncServiceWorkerPrefs])
+
+  useEffect(() => {
+    const pendingRoomId = pendingOpenRoomRef.current
+    if (!pendingRoomId || !rooms.length || !openRoomRef.current) return
+    const target = rooms.find((r) => r.roomId === pendingRoomId && r.getMyMembership() === 'join')
+    if (target) {
+      pendingOpenRoomRef.current = null
+      void openRoomRef.current(target)
+    }
+  }, [rooms])
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -729,6 +926,8 @@ export default function App() {
             clearDeviceId: true,
           })
         }
+        clearStoredWebPushMeta(targetSession)
+        void postToServiceWorker({ type: 'SA_CHAT_CLEAR_PREFS' })
         if (broadcast) coordinator?.broadcastSessionTerminated(message)
         coordinator?.dispose()
         if (coordinatorRef.current === coordinator) coordinatorRef.current = null
@@ -967,50 +1166,54 @@ export default function App() {
             })
             if (!classified) return
             if (classified.kind === 'redaction') {
-              if (classified.targetEventId) {
-                setActivityToast((current) => current?.eventId === classified.targetEventId ? null : current)
+              if (classified.targetEventId && swRegistrationRef.current && typeof swRegistrationRef.current.getNotifications === 'function') {
+                void swRegistrationRef.current.getNotifications({ tag: buildNotificationTag(room.roomId, classified.targetEventId) })
+                  .then((items) => items.forEach((n) => n.close()))
+                  .catch(() => undefined)
               }
               return
             }
             if (!notificationDedupeRef.current.markSeen(classified.eventId)) return
-            if (isRoomMuted(prefs, room.roomId)) return
+            if (isRoomMuted(prefs, room.roomId)) {
+              void postToServiceWorker({ type: 'SA_CHAT_MARK_EVENT_SEEN', eventId: classified.eventId })
+              return
+            }
             const isVisible = typeof document !== 'undefined' && document.visibilityState === 'visible'
             const isFocused = typeof document !== 'undefined' && typeof document.hasFocus === 'function' ? document.hasFocus() : isVisible
-            if (room.roomId === activeRoomRef.current && isVisible) return
+            if (isRoomActivelyFocused({ activeRoomId: activeRoomRef.current, targetRoomId: room.roomId, visibilityState: document.visibilityState, hasFocus: isFocused })) {
+              void postToServiceWorker({ type: 'SA_CHAT_MARK_EVENT_SEEN', eventId: classified.eventId })
+              return
+            }
 
-            const payload: TabActivityNotification = {
-              eventId: classified.eventId,
-              roomId: classified.roomId,
-              title: classified.title,
-              body: classified.inAppBody,
-              kind: classified.kind,
-            }
-            if (prefs.inAppEnabled) {
-              showActivityToast(payload)
-              coordinator?.broadcastActivityNotification(payload)
-            }
             if (prefs.soundEnabled) {
               playNotificationChime()
             }
-            if (
-              prefs.desktopEnabled
-              && typeof Notification !== 'undefined'
-              && Notification.permission === 'granted'
-              && (!isVisible || !isFocused)
-            ) {
-              try {
-                const desktopNotice = new Notification(classified.title, {
+            const permissionNow = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
+            if (prefs.desktopEnabled && permissionNow === 'granted') {
+              void dispatchOsNotification(
+                {
+                  title: classified.title,
                   body: classified.desktopBody,
-                  tag: classified.roomId,
-                })
-                desktopNotice.onclick = () => {
-                  try { window.focus() } catch {}
-                  void openRoom(room)
-                  desktopNotice.close()
+                  roomId: classified.roomId,
+                  eventId: classified.eventId,
+                  kind: classified.kind,
+                  silent: !prefs.soundEnabled,
+                },
+                {
+                  permission: permissionNow,
+                  serviceWorkerRegistration: swRegistrationRef.current,
+                  onFocusAndOpenRoom: (targetRoomId) => {
+                    const target = matrix?.getRoom(targetRoomId) ?? roomsRef.current.find((r) => r.roomId === targetRoomId)
+                    if (target) void openRoom(target)
+                  },
+                },
+              ).then((res) => {
+                if (!res.shown || res.channel !== 'service-worker') {
+                  void postToServiceWorker({ type: 'SA_CHAT_MARK_EVENT_SEEN', eventId: classified.eventId })
                 }
-              } catch {
-                // Ignore Notification construction errors in restricted environments
-              }
+              })
+            } else {
+              void postToServiceWorker({ type: 'SA_CHAT_MARK_EVENT_SEEN', eventId: classified.eventId })
             }
           }
           const updateRoom = (room: sdk.Room) => {
@@ -1203,11 +1406,7 @@ export default function App() {
           },
           onActivityNotification: (notification) => {
             if (!mounted || sessionEnded) return
-            const prefs = notificationPrefsRef.current
-            if (!prefs.inAppEnabled || isRoomMuted(prefs, notification.roomId)) return
-            if (activeRoomRef.current === notification.roomId && document.visibilityState === 'visible') return
-            if (!notificationDedupeRef.current.markSeen(notification.eventId)) return
-            showActivityToast(notification)
+            notificationDedupeRef.current.markSeen(notification.eventId)
           },
           onTakeoverRequested: () => {
             if (!mounted || sessionEnded) return
@@ -1513,6 +1712,160 @@ export default function App() {
     }
     void import('./matrixChat').then(({ roomMessages }) => setMessages(roomMessages(room, outboxRef.current)))
   }
+
+  openRoomRef.current = openRoom
+
+  async function requestNotificationPermissionFromUser(): Promise<NotificationPermission | 'unsupported'> {
+    if (typeof Notification === 'undefined') {
+      setBrowserNotificationPermission('unsupported')
+      return 'unsupported'
+    }
+    if (Notification.permission === 'granted' || Notification.permission === 'denied') {
+      setBrowserNotificationPermission(Notification.permission)
+      return Notification.permission
+    }
+    try {
+      const perm = await Notification.requestPermission()
+      setBrowserNotificationPermission(perm)
+      return perm
+    } catch {
+      const current = Notification.permission
+      setBrowserNotificationPermission(current)
+      return current
+    }
+  }
+
+  async function handleEnableNotifications() {
+    const perm = await requestNotificationPermissionFromUser()
+    if (perm === 'granted') {
+      updateNotificationPrefs((prev) => ({ ...prev, desktopEnabled: true }))
+      notify('Native OS notifications enabled.')
+    } else if (perm === 'denied') {
+      updateNotificationPrefs((prev) => ({ ...prev, desktopEnabled: false, backgroundPushEnabled: false }))
+      notify('Browser notification permission was blocked.')
+    }
+  }
+
+  async function handleToggleOsNotifications(enabled: boolean) {
+    if (!enabled) {
+      updateNotificationPrefs((prev) => ({ ...prev, desktopEnabled: false }))
+      return
+    }
+    const perm = await requestNotificationPermissionFromUser()
+    updateNotificationPrefs((prev) => ({ ...prev, desktopEnabled: perm === 'granted' }))
+  }
+
+  async function handleToggleBackgroundPush(enabled: boolean) {
+    const activeClient = client ?? socketClient.current
+    const currentSession = sessionRef.current
+    const reg = await getActiveSwRegistration()
+    if (!enabled) {
+      updateNotificationPrefs((prev) => ({ ...prev, backgroundPushEnabled: false }))
+      setPushBusy(true)
+      try {
+        await unregisterDeviceWebPush({
+          client: activeClient,
+          session: currentSession,
+          appId: pushGatewayConfig.appId,
+          registration: reg,
+        })
+        setPushStatus(pushGatewayConfig.enabled ? 'not_subscribed' : 'gateway_unconfigured')
+        setPushDetail('Background push unregistered for this device.')
+      } finally {
+        setPushBusy(false)
+      }
+      return
+    }
+
+    const perm = await requestNotificationPermissionFromUser()
+    if (perm !== 'granted') {
+      updateNotificationPrefs((prev) => ({ ...prev, backgroundPushEnabled: false }))
+      setPushStatus(perm === 'denied' ? 'permission_denied' : perm === 'unsupported' ? 'unsupported' : 'permission_required')
+      return
+    }
+    if (!activeClient || !currentSession) {
+      setPushDetail('Sign in and wait for Matrix connection before enabling Web Push.')
+      return
+    }
+    setPushBusy(true)
+    setPushStatus('subscribing')
+    try {
+      const result = await registerDeviceWebPush({
+        client: activeClient,
+        session: currentSession,
+        deviceDisplayName: inferDevicePlatformLabel(),
+        gateway: pushGatewayConfig,
+        registration: reg,
+        permission: perm,
+      })
+      setPushStatus(result.status)
+      setPushDetail(result.detail)
+      updateNotificationPrefs((prev) => ({ ...prev, backgroundPushEnabled: result.status === 'subscribed', desktopEnabled: true }))
+    } finally {
+      setPushBusy(false)
+    }
+  }
+
+  async function handleTestOsNotification() {
+    const perm = await requestNotificationPermissionFromUser()
+    if (perm !== 'granted') {
+      notify(perm === 'denied' ? 'Allow notifications in browser settings to test OS alerts.' : 'Grant notification permission first.')
+      return
+    }
+    if (!notificationPrefs.desktopEnabled) {
+      updateNotificationPrefs((prev) => ({ ...prev, desktopEnabled: true }))
+    }
+    const reg = await getActiveSwRegistration()
+    if (notificationPrefs.soundEnabled) {
+      playNotificationChime()
+    }
+    const result = await dispatchOsNotification(
+      {
+        title: 'SA Chat',
+        body: 'Native OS notifications are active on this device.',
+        eventId: `test-${Date.now()}`,
+        kind: 'test',
+        silent: !notificationPrefs.soundEnabled,
+        renotify: true,
+      },
+      {
+        permission: perm,
+        serviceWorkerRegistration: reg,
+      },
+    )
+    if (result.shown) {
+      notify(`Test notification sent (${result.channel === 'service-worker' ? 'Service Worker' : 'Browser Notifications API'}).`)
+    } else {
+      notify(`Could not show OS notification (${result.reason || 'blocked'}).`)
+    }
+  }
+
+  useEffect(() => {
+    if (!client || !session || syncStatus !== 'connected' || tabRole !== 'leader') return
+    const storedMeta = loadStoredWebPushMeta(session)
+    if (storedMeta && pushStatus === 'not_subscribed') {
+      setPushStatus('subscribed')
+    }
+    if (!notificationPrefs.backgroundPushEnabled || browserNotificationPermission !== 'granted' || !pushGatewayConfig.enabled) {
+      return
+    }
+    const key = `${sessionIdentityKey}|${pushGatewayConfig.vapidPublicKey}`
+    if (pushSyncedKeyRef.current === key) return
+    pushSyncedKeyRef.current = key
+    void (async () => {
+      const reg = await getActiveSwRegistration()
+      const res = await registerDeviceWebPush({
+        client,
+        session,
+        deviceDisplayName: inferDevicePlatformLabel(),
+        gateway: pushGatewayConfig,
+        registration: reg,
+        permission: browserNotificationPermission,
+      })
+      setPushStatus(res.status)
+      setPushDetail(res.detail)
+    })()
+  }, [browserNotificationPermission, client, getActiveSwRegistration, notificationPrefs.backgroundPushEnabled, pushGatewayConfig, pushStatus, session, sessionIdentityKey, syncStatus, tabRole])
 
   async function handleAcceptInvitation(roomId: string) {
     if (!client || invitationBusyRoomId) return
@@ -2174,6 +2527,16 @@ export default function App() {
     try {
       const matrixApi = await import('./matrixChat')
       if (current) {
+        const reg = await getActiveSwRegistration()
+        if (currentSession) {
+          await unregisterDeviceWebPush({
+            client: current,
+            session: currentSession,
+            appId: pushGatewayConfig.appId,
+            registration: reg,
+          }).catch(() => undefined)
+          void postToServiceWorker({ type: 'SA_CHAT_CLEAR_PREFS' })
+        }
         const result = await matrixApi.signOutMatrix(current, currentSession, {
           coordinator: currentCoordinator ?? undefined,
           clearScheduledMessages: true,
@@ -2340,7 +2703,8 @@ export default function App() {
 
     {showNewChat && <div className="modal-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowNewChat(false) }}><section className="new-chat-modal" role="dialog" aria-modal="true" aria-labelledby="new-chat-title"><div className="modal-heading"><div><span>NEW ENCRYPTED CONVERSATION</span><h2 id="new-chat-title">Find a person</h2></div><button className="icon-btn" aria-label="Close" onClick={() => setShowNewChat(false)}><X size={17}/></button></div><p>Search with the exact Matrix ID. SA Chat will invite them to a private encrypted room.</p><form className="contact-search-form" onSubmit={findUser}><input required value={query} onChange={(event) => { setQuery(event.target.value); setFoundUsers([]); setDialogError('') }} placeholder="@person:chat.example.com"/><button className="auth-submit" disabled={busy}><Search size={14}/> Search</button></form>{dialogError && <div className="auth-error" role="alert">{dialogError}</div>}{foundUsers.map((contact) => <div className="found-contact" key={contact.user_id}><Avatar name={contact.display_name || contact.user_id}/><div><strong>{contact.display_name || contact.user_id}</strong><small>{contact.user_id}</small></div><button className="auth-submit" disabled={busy} onClick={() => void startChat(contact)}>{busy ? 'Opening…' : 'Start chat'}</button></div>)}<div className="modal-security"><LockKeyhole size={14}/><span>The room is created with Matrix Megolm encryption. The other person must accept the invitation.</span></div></section></div>}
     {emptyRoomToRemove && <div className="modal-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !emptyRoomRemoveBusy) setEmptyRoomToRemove(null) }}><section className="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="remove-empty-room-title"><div className="modal-heading"><div><span>EMPTY ROOM</span><h2 id="remove-empty-room-title">Remove from chats?</h2></div><button type="button" className="icon-btn" aria-label="Cancel" disabled={emptyRoomRemoveBusy} onClick={() => setEmptyRoomToRemove(null)}><X size={17}/></button></div><p><strong>{roomTitle(emptyRoomToRemove, session.userId)}</strong> has no messages. Removing it will leave and forget this room for your account (<code>{session.userId}</code>) only; it will not globally delete the room for anyone else.</p>{emptyRoomRemoveError && <div className="auth-error" role="alert">{emptyRoomRemoveError}</div>}<div className="confirm-actions"><button type="button" className="chat-header-action" disabled={emptyRoomRemoveBusy} onClick={() => setEmptyRoomToRemove(null)}>Cancel</button><button type="button" className="auth-submit danger-submit" disabled={emptyRoomRemoveBusy} onClick={() => void removeEmptyRoom()}>{emptyRoomRemoveBusy ? 'Removing…' : 'Remove from chats'}</button></div></section></div>}
-    {confirmDeleteChat && <div className="modal-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setConfirmDeleteChat(false) }}><section className="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="delete-chat-title"><div className="modal-heading"><div><span>REMOVE CONVERSATION</span><h2 id="delete-chat-title">Delete this chat?</h2></div><button className="icon-btn" aria-label="Cancel" onClick={() => setConfirmDeleteChat(false)}><X size={17}/></button></div><p>This leaves the Matrix room and removes it from your account. It does not delete the other person’s copy or erase the room from the homeserver.</p><div className="confirm-actions"><button type="button" className="chat-header-action" disabled={busy} onClick={() => setConfirmDeleteChat(false)}>Cancel</button><button type="button" className="auth-submit danger-submit" disabled={busy} onClick={() => void removeChat()}>{busy ? 'Removing…' : 'Leave and remove chat'}</button></div></section></div>}    {showAccount && <div className="modal-scrim account-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowAccount(false) }}><section className="account-modal" role="dialog" aria-modal="true" aria-labelledby="account-title"><div className="modal-heading"><div><span>YOUR SA CHAT PROFILE</span><h2 id="account-title">Account</h2></div><button className="icon-btn" aria-label="Close account" onClick={() => setShowAccount(false)}><X size={17}/></button></div><div className="account-profile"><Avatar name={session.userId}/><strong>{session.userId}</strong><small>Matrix account</small></div><div className="account-session-meta"><div><span>Device ID</span><strong><code>{session.deviceId}</code></strong></div><div><span>Platform</span><strong>{inferDevicePlatformLabel()}</strong></div><div><span>Session mode</span><strong>{session.rememberMe ? 'Remembered on this device' : 'Session-only'}</strong></div>{session.sessionExpiresAt && <div><span>Remembered until</span><strong>{new Date(session.sessionExpiresAt).toLocaleString()}</strong></div>}<div><span>Key backup</span><strong>{backupSnapshot ? labelForKeyBackupState(backupSnapshot.state) : 'Checking…'}</strong></div></div><div className="account-security"><LockKeyhole size={16}/><span><strong>Encrypted chats</strong><small>Device verification requires an explicit SAS comparison. Encrypted chat backup protects history across devices.</small></span></div><div className="verification-account-actions"><button type="button" className="chat-header-action" onClick={() => { setShowAccount(false); setShowVerificationDialog(true); void verificationServiceRef.current?.refreshDevices(); void refreshSecuritySetupStatus() }}>Sessions & devices</button><button type="button" className="chat-header-action" onClick={() => { setShowAccount(false); setKeyRecoveryStatus(''); setRecoveryModalTab('recovery_key'); setShowKeyRecovery(true) }}>Encryption & chat recovery</button></div><button className="auth-submit account-signout" onClick={() => { setShowAccount(false); void logout() }}><LogOut size={15}/> Sign out</button></section></div>}
+    {confirmDeleteChat && <div className="modal-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setConfirmDeleteChat(false) }}><section className="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="delete-chat-title"><div className="modal-heading"><div><span>REMOVE CONVERSATION</span><h2 id="delete-chat-title">Delete this chat?</h2></div><button className="icon-btn" aria-label="Cancel" onClick={() => setConfirmDeleteChat(false)}><X size={17}/></button></div><p>This leaves the Matrix room and removes it from your account. It does not delete the other person’s copy or erase the room from the homeserver.</p><div className="confirm-actions"><button type="button" className="chat-header-action" disabled={busy} onClick={() => setConfirmDeleteChat(false)}>Cancel</button><button type="button" className="auth-submit danger-submit" disabled={busy} onClick={() => void removeChat()}>{busy ? 'Removing…' : 'Leave and remove chat'}</button></div></section></div>}    {showAccount && <div className="modal-scrim account-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowAccount(false) }}><section className="account-modal" role="dialog" aria-modal="true" aria-labelledby="account-title"><div className="modal-heading"><div><span>YOUR SA CHAT PROFILE</span><h2 id="account-title">Account</h2></div><button className="icon-btn" aria-label="Close account" onClick={() => setShowAccount(false)}><X size={17}/></button></div><div className="account-profile"><Avatar name={session.userId}/><strong>{session.userId}</strong><small>Matrix account</small></div><div className="account-session-meta"><div><span>Device ID</span><strong><code>{session.deviceId}</code></strong></div><div><span>Platform</span><strong>{inferDevicePlatformLabel()}</strong></div><div><span>Session mode</span><strong>{session.rememberMe ? 'Remembered on this device' : 'Session-only'}</strong></div>{session.sessionExpiresAt && <div><span>Remembered until</span><strong>{new Date(session.sessionExpiresAt).toLocaleString()}</strong></div>}<div><span>Key backup</span><strong>{backupSnapshot ? labelForKeyBackupState(backupSnapshot.state) : 'Checking…'}</strong></div></div><div className="account-security"><LockKeyhole size={16}/><span><strong>Encrypted chats</strong><small>Device verification requires an explicit SAS comparison. Encrypted chat backup protects history across devices.</small></span></div><div className="verification-account-actions"><button type="button" className="chat-header-action" onClick={() => { setShowAccount(false); setShowVerificationDialog(true); void verificationServiceRef.current?.refreshDevices(); void refreshSecuritySetupStatus() }}>Sessions & devices</button><button type="button" className="chat-header-action" onClick={() => { setShowAccount(false); setKeyRecoveryStatus(''); setRecoveryModalTab('recovery_key'); setShowKeyRecovery(true) }}>Encryption & chat recovery</button><button type="button" className="chat-header-action" onClick={() => { setShowAccount(false); setShowNotificationSettings(true) }}>Notifications</button></div><button className="auth-submit account-signout" onClick={() => { setShowAccount(false); void logout() }}><LogOut size={15}/> Sign out</button></section></div>}
+    {showNotificationSettings && <div className="modal-scrim account-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowNotificationSettings(false) }}><section className="account-modal" role="dialog" aria-modal="true" aria-labelledby="notification-settings-title"><div className="modal-heading"><div><span>NATIVE ALERTS &amp; WEB PUSH</span><h2 id="notification-settings-title">Notifications</h2></div><button type="button" className="icon-btn" aria-label="Close notification settings" onClick={() => setShowNotificationSettings(false)}><X size={17}/></button></div><NotificationSettingsSection prefs={notificationPrefs} permission={browserNotificationPermission} pushStatus={pushStatus} pushDetail={pushDetail} gatewayConfig={pushGatewayConfig} localOnlyOrigin={isLocalOnlyOrigin()} busy={pushBusy} onEnableNotifications={() => void handleEnableNotifications()} onToggleOsNotifications={(enabled) => void handleToggleOsNotifications(enabled)} onToggleBackgroundPush={(enabled) => void handleToggleBackgroundPush(enabled)} onToggleSound={(enabled) => updateNotificationPrefs((prev) => ({ ...prev, soundEnabled: enabled }))} onToggleShowPreview={(enabled) => updateNotificationPrefs((prev) => ({ ...prev, showMessagePreview: enabled }))} onTestNotification={() => void handleTestOsNotification()} onUnmuteAll={() => updateNotificationPrefs((prev) => ({ ...prev, mutedRoomIds: [] }))} /></section></div>}
     {showKeyRecovery && <EncryptionRecoveryModal
       open={showKeyRecovery}
       connected={syncStatus === 'connected'}
@@ -2416,27 +2780,22 @@ export default function App() {
       onSignOut={() => { setShowKeyRecovery(false); void logout() }}
       settingsSlot={<>
         <div className="chat-settings-section"><h3>Chat settings</h3><label className="setting-toggle"><span>Typing indicators</span><input type="checkbox" checked={typingEnabled} onChange={(event) => setTypingEnabled(event.target.checked)}/></label><label className="setting-toggle"><span>Press Enter to send</span><input type="checkbox" checked={sendOnEnter} onChange={(event) => setSendOnEnter(event.target.checked)}/></label><label className="setting-toggle"><span>Send read receipts</span><input type="checkbox" checked={readReceiptsEnabled} onChange={(event) => setReadReceiptsEnabled(event.target.checked)}/></label></div>
-        <div className="chat-settings-section">
-          <h3>Notifications</h3>
-          <label className="setting-toggle"><span>In-app notifications</span><input type="checkbox" checked={notificationPrefs.inAppEnabled} onChange={(event) => updateNotificationPrefs((prev) => ({ ...prev, inAppEnabled: event.target.checked }))}/></label>
-          <label className="setting-toggle"><span>Desktop notifications</span><input type="checkbox" checked={notificationPrefs.desktopEnabled} disabled={browserNotificationPermission === 'unsupported' || browserNotificationPermission === 'denied'} onChange={(event) => {
-            const checked = event.target.checked
-            if (!checked) { updateNotificationPrefs((prev) => ({ ...prev, desktopEnabled: false })); return }
-            if (typeof Notification === 'undefined') { setBrowserNotificationPermission('unsupported'); return }
-            if (Notification.permission === 'granted') { setBrowserNotificationPermission('granted'); updateNotificationPrefs((prev) => ({ ...prev, desktopEnabled: true })); return }
-            if (Notification.permission === 'denied') { setBrowserNotificationPermission('denied'); return }
-            void Notification.requestPermission().then((perm) => {
-              setBrowserNotificationPermission(perm)
-              updateNotificationPrefs((prev) => ({ ...prev, desktopEnabled: perm === 'granted' }))
-            }).catch(() => undefined)
-          }}/></label>
-          <label className="setting-toggle"><span>Notification sound</span><input type="checkbox" checked={notificationPrefs.soundEnabled} onChange={(event) => updateNotificationPrefs((prev) => ({ ...prev, soundEnabled: event.target.checked }))}/></label>
-          <label className="setting-toggle"><span>Show message previews in desktop alerts</span><input type="checkbox" checked={notificationPrefs.showMessagePreview} onChange={(event) => updateNotificationPrefs((prev) => ({ ...prev, showMessagePreview: event.target.checked }))}/></label>
-          {browserNotificationPermission === 'denied' && <p className="reaction-settings-help">Desktop notification permission is blocked in your browser settings. In-app alerts still work.</p>}
-          {browserNotificationPermission === 'unsupported' && <p className="reaction-settings-help">Desktop notifications are not supported in this browser environment.</p>}
-          <p className="reaction-settings-help">Desktop previews stay hidden by default to protect encrypted message contents. Notifications only arrive while SA Chat is open.</p>
-          {notificationPrefs.mutedRoomIds.length > 0 && <div className="muted-rooms-row"><small>{notificationPrefs.mutedRoomIds.length} muted conversation(s)</small><button type="button" className="chat-header-action" onClick={() => updateNotificationPrefs((prev) => ({ ...prev, mutedRoomIds: [] }))}>Unmute all</button></div>}
-        </div>
+        <NotificationSettingsSection
+          prefs={notificationPrefs}
+          permission={browserNotificationPermission}
+          pushStatus={pushStatus}
+          pushDetail={pushDetail}
+          gatewayConfig={pushGatewayConfig}
+          localOnlyOrigin={isLocalOnlyOrigin()}
+          busy={pushBusy}
+          onEnableNotifications={() => void handleEnableNotifications()}
+          onToggleOsNotifications={(enabled) => void handleToggleOsNotifications(enabled)}
+          onToggleBackgroundPush={(enabled) => void handleToggleBackgroundPush(enabled)}
+          onToggleSound={(enabled) => updateNotificationPrefs((prev) => ({ ...prev, soundEnabled: enabled }))}
+          onToggleShowPreview={(enabled) => updateNotificationPrefs((prev) => ({ ...prev, showMessagePreview: enabled }))}
+          onTestNotification={() => void handleTestOsNotification()}
+          onUnmuteAll={() => updateNotificationPrefs((prev) => ({ ...prev, mutedRoomIds: [] }))}
+        />
         <div className="chat-settings-section"><h3>Quick reactions</h3><p className="reaction-settings-help">Choose up to 8 emoji to show in the reaction menu. Your choices and recent reactions stay in this browser.</p><div className="reaction-settings-list">{quickReactionEmojis.map((emoji,index)=><span className="reaction-setting-item" key={`${emoji}-${index}`}><button type="button" title="Replace emoji" onClick={()=>{setReactionSearch('');setReactionEditSlot(index)}}>{emoji}</button><button type="button" aria-label={`Remove ${emoji}`} onClick={()=>setQuickReactionEmojis((items)=>items.filter((_,itemIndex)=>itemIndex!==index))}><X size={12}/></button></span>)}</div><div className="reaction-settings-actions"><button type="button" className="chat-header-action" disabled={quickReactionEmojis.length>=8} onClick={()=>{setReactionSearch('');setReactionEditSlot(-1)}}><Plus size={13}/> Add emoji</button><button type="button" className="chat-header-action" onClick={()=>setQuickReactionEmojis(defaultQuickReactionEmojis)}>Reset defaults</button></div>{reactionEditSlot!==null&&<ReactionEmojiChooser recent={recentReactionEmojis} query={reactionSearch} onQueryChange={setReactionSearch} onChoose={chooseQuickReactionEmoji} onClose={()=>setReactionEditSlot(null)} label="Choose a quick reaction"/>}</div>
       </>}
     />}
@@ -2497,6 +2856,14 @@ export default function App() {
     if (current) loggedOutClientsRef.current.add(current)
             const currentSession = sessionRef.current
             const matrixApi = await import('./matrixChat')
+            const reg = await getActiveSwRegistration()
+            await unregisterDeviceWebPush({
+              client: current,
+              session: currentSession,
+              appId: pushGatewayConfig.appId,
+              registration: reg,
+            }).catch(() => undefined)
+            void postToServiceWorker({ type: 'SA_CHAT_CLEAR_PREFS' })
             await matrixApi.clearLocalSessionState(current, currentSession, {
               clearScheduledMessages: true,
               clearDeviceId: true,
@@ -2511,6 +2878,7 @@ export default function App() {
             setSession(null)
             setAuthReady(true)
           } else {
+            await unregisterPushersForRevokedDevice(client ?? socketClient.current, deviceId, pushGatewayConfig.appId).catch(() => undefined)
             setVerificationSnapshot(service.getSnapshot())
             notify('Device revoked. Its active Matrix session has been terminated.')
           }
@@ -2526,6 +2894,7 @@ export default function App() {
         setVerificationBusy(true)
         try {
           const revokedIds = await service.revokeOtherDevices(requestPassword)
+          await Promise.all(revokedIds.map((revokedId) => unregisterPushersForRevokedDevice(client ?? socketClient.current, revokedId, pushGatewayConfig.appId)))
           setVerificationSnapshot(service.getSnapshot())
           if (revokedIds.length > 0) {
             notify(`Signed out ${revokedIds.length} other Matrix device(s).`)
@@ -2557,13 +2926,6 @@ export default function App() {
       onRefresh={refreshSecuritySetupStatus}
       onSetup={runSecuritySetup}
     />}
-    {activityToast && <div className="toast activity-toast" role="status" aria-live="polite">
-      <div className="activity-toast-copy"><strong>{activityToast.title}</strong><span>{activityToast.body}</span></div>
-      <div className="activity-toast-actions">
-        <button type="button" className="chat-header-action" onClick={() => { const target = rooms.find((r) => r.roomId === activityToast.roomId); setActivityToast(null); if (target) void openRoom(target) }}>Open</button>
-        <button type="button" className="icon-btn" aria-label="Dismiss notification" onClick={() => setActivityToast(null)}><X size={14}/></button>
-      </div>
-    </div>}
     {toast && <div className="toast" role="status">{toast}</div>}
     {viewerImageId && active && session && (() => {
       const viewerImages: ViewerImageItem[] = messages

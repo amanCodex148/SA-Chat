@@ -13,6 +13,7 @@ export type TypingParticipant = {
 export type NotificationPreferences = {
   inAppEnabled: boolean
   desktopEnabled: boolean
+  backgroundPushEnabled: boolean
   soundEnabled: boolean
   showMessagePreview: boolean
   mutedRoomIds: string[]
@@ -47,8 +48,9 @@ export type ClassifiedNotification = {
 }
 
 const DEFAULT_NOTIFICATION_PREFS: NotificationPreferences = {
-  inAppEnabled: true,
+  inAppEnabled: false,
   desktopEnabled: false,
+  backgroundPushEnabled: false,
   soundEnabled: false,
   showMessagePreview: false,
   mutedRoomIds: [],
@@ -69,6 +71,7 @@ export function loadNotificationPreferences(userId: string | null | undefined, s
     return {
       inAppEnabled: typeof parsed.inAppEnabled === 'boolean' ? parsed.inAppEnabled : DEFAULT_NOTIFICATION_PREFS.inAppEnabled,
       desktopEnabled: typeof parsed.desktopEnabled === 'boolean' ? parsed.desktopEnabled : DEFAULT_NOTIFICATION_PREFS.desktopEnabled,
+      backgroundPushEnabled: typeof parsed.backgroundPushEnabled === 'boolean' ? parsed.backgroundPushEnabled : DEFAULT_NOTIFICATION_PREFS.backgroundPushEnabled,
       soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : DEFAULT_NOTIFICATION_PREFS.soundEnabled,
       showMessagePreview: typeof parsed.showMessagePreview === 'boolean' ? parsed.showMessagePreview : DEFAULT_NOTIFICATION_PREFS.showMessagePreview,
       mutedRoomIds: Array.isArray(parsed.mutedRoomIds)
@@ -90,6 +93,7 @@ export function saveNotificationPreferences(
     const sanitized: NotificationPreferences = {
       inAppEnabled: Boolean(prefs.inAppEnabled),
       desktopEnabled: Boolean(prefs.desktopEnabled),
+      backgroundPushEnabled: Boolean(prefs.backgroundPushEnabled),
       soundEnabled: Boolean(prefs.soundEnabled),
       showMessagePreview: Boolean(prefs.showMessagePreview),
       mutedRoomIds: [...new Set((prefs.mutedRoomIds || []).filter((id): id is string => typeof id === 'string' && id.length > 0))],
@@ -517,5 +521,169 @@ export function playNotificationChime(): void {
     osc.onended = () => { void ctx.close().catch(() => undefined) }
   } catch {
     // Ignore autoplay/AudioContext restrictions
+  }
+}
+
+export function isRoomActivelyFocused(params: {
+  activeRoomId: string | null | undefined
+  targetRoomId: string | null | undefined
+  visibilityState?: DocumentVisibilityState | string
+  hasFocus?: boolean
+}): boolean {
+  if (!params.activeRoomId || !params.targetRoomId) return false
+  if (params.activeRoomId !== params.targetRoomId) return false
+  const visible = params.visibilityState === undefined ? true : params.visibilityState === 'visible'
+  const focused = params.hasFocus === undefined ? visible : params.hasFocus
+  return visible && focused
+}
+
+export function buildNotificationTag(roomId?: string | null, eventId?: string | null): string {
+  if (eventId && eventId.trim()) return `sa-chat-event-${eventId.trim()}`
+  if (roomId && roomId.trim()) return `sa-chat-room-${roomId.trim()}`
+  return 'sa-chat-notification'
+}
+
+export type OsNotificationPayload = {
+  title: string
+  body: string
+  roomId?: string
+  eventId?: string
+  kind?: string
+  silent?: boolean
+  renotify?: boolean
+}
+
+export type OsNotificationResult = {
+  shown: boolean
+  channel: 'service-worker' | 'notification-api' | 'none'
+  reason?: string
+}
+
+export type OsNotificationEnvironment = {
+  permission?: NotificationPermission | 'unsupported'
+  serviceWorkerRegistration?: Pick<ServiceWorkerRegistration, 'active' | 'showNotification'> | null
+  createDirectNotification?: ((title: string, options: NotificationOptions) => { onclick: ((ev: Event) => unknown) | null; close: () => void }) | null
+  onFocusAndOpenRoom?: (roomId: string, eventId?: string) => void
+}
+
+/**
+ * Display a genuine OS-level notification using ServiceWorkerRegistration.showNotification()
+ * as the primary path and Notification API as fallback when no active Service Worker is ready.
+ * Never embeds tokens, keys, or unencrypted secrets in notification data.
+ */
+export async function dispatchOsNotification(
+  payload: OsNotificationPayload,
+  env: OsNotificationEnvironment = {},
+): Promise<OsNotificationResult> {
+  const permission = env.permission ?? (
+    typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
+  )
+  if (permission !== 'granted') {
+    return { shown: false, channel: 'none', reason: `permission-${permission}` }
+  }
+
+  const tag = buildNotificationTag(payload.roomId, payload.eventId)
+  const roomId = payload.roomId ?? ''
+  const eventId = payload.eventId ?? ''
+  const options: NotificationOptions = {
+    body: payload.body,
+    tag,
+    silent: Boolean(payload.silent),
+    data: {
+      roomId,
+      eventId,
+      kind: payload.kind ?? 'message',
+    },
+  }
+
+  const reg = env.serviceWorkerRegistration
+  if (reg) {
+    try {
+      const worker = reg.active
+      if (worker && typeof MessageChannel === 'function') {
+        const ack = await new Promise<{ ok?: boolean; shown?: boolean; reason?: string } | null>((resolve) => {
+          const channel = new MessageChannel()
+          const timer = setTimeout(() => {
+            channel.port1.onmessage = null
+            resolve(null)
+          }, 1200)
+          channel.port1.onmessage = (event) => {
+            clearTimeout(timer)
+            channel.port1.onmessage = null
+            resolve(event.data && typeof event.data === 'object' ? event.data : null)
+          }
+          try {
+            worker.postMessage(
+              {
+                type: 'SA_CHAT_SHOW_NOTIFICATION',
+                payload: {
+                  title: payload.title,
+                  body: payload.body,
+                  tag,
+                  roomId,
+                  eventId,
+                  kind: payload.kind ?? 'message',
+                  silent: Boolean(payload.silent),
+                  renotify: Boolean(payload.renotify),
+                },
+              },
+              [channel.port2],
+            )
+          } catch {
+            clearTimeout(timer)
+            resolve(null)
+          }
+        })
+        if (ack && ack.ok) {
+          return { shown: Boolean(ack.shown), channel: ack.shown ? 'service-worker' : 'none', reason: ack.reason }
+        }
+      }
+      if (typeof reg.showNotification === 'function') {
+        await reg.showNotification(payload.title, options)
+        return { shown: true, channel: 'service-worker' }
+      }
+    } catch (error) {
+      return {
+        shown: false,
+        channel: 'none',
+        reason: error instanceof Error ? error.message : 'service-worker-showNotification-failed',
+      }
+    }
+  }
+
+  const createNotice = env.createDirectNotification === undefined
+    ? (typeof Notification !== 'undefined'
+        ? (title: string, opts: NotificationOptions) => new Notification(title, opts)
+        : null)
+    : env.createDirectNotification
+
+  if (!createNotice) {
+    return { shown: false, channel: 'none', reason: 'notification-api-unavailable' }
+  }
+
+  try {
+    const notice = createNotice(payload.title, options)
+    notice.onclick = () => {
+      try {
+        if (typeof window !== 'undefined') window.focus()
+      } catch {
+        // Ignore focus errors
+      }
+      if (roomId) {
+        env.onFocusAndOpenRoom?.(roomId, eventId || undefined)
+      }
+      try {
+        notice.close()
+      } catch {
+        // Ignore close errors
+      }
+    }
+    return { shown: true, channel: 'notification-api' }
+  } catch (error) {
+    return {
+      shown: false,
+      channel: 'none',
+      reason: error instanceof Error ? error.message : 'notification-api-failed',
+    }
   }
 }

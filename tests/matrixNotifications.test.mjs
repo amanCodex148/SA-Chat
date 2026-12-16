@@ -206,11 +206,12 @@ test('computeRoomUnreadCount respects read receipts, excludes own/edited/redacte
   assert.equal(formatUnreadBadge(120), '99+')
 })
 
-test('notification preferences and mute state are isolated per account and default desktop previews to false', () => {
+test('notification preferences and mute state are isolated per account and default desktop previews and opt-in OS/push to false', () => {
   const storage = createFakeStorage()
   const defaults = loadNotificationPreferences(ALEX, storage)
-  assert.equal(defaults.inAppEnabled, true)
+  assert.equal(defaults.inAppEnabled, false)
   assert.equal(defaults.desktopEnabled, false)
+  assert.equal(defaults.backgroundPushEnabled, false)
   assert.equal(defaults.showMessagePreview, false)
 
   const mutedPrefs = toggleRoomMuted(defaults, '!room1:example.test')

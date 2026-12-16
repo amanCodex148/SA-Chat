@@ -86,15 +86,19 @@ def test_compose_production_architecture_and_migration_gating():
     entrypoint = (REPO_ROOT / "backend" / "entrypoint.sh").read_text(encoding="utf-8")
     assert "alembic" not in entrypoint
 
-    # Long-running services have restart policies, non-exposed DB/Redis, and persistent volumes.
-    for svc_name in ("postgres", "matrix-postgres", "synapse", "redis", "api", "web", "caddy"):
+    # Long-running services have restart policies, non-exposed DB/Redis/Sygnal, and persistent volumes.
+    for svc_name in ("postgres", "matrix-postgres", "synapse", "sygnal", "redis", "api", "web", "caddy"):
         assert services[svc_name]["restart"] == "unless-stopped"
 
-    for internal_svc in ("postgres", "matrix-postgres", "redis"):
+    for internal_svc in ("postgres", "matrix-postgres", "redis", "sygnal"):
         assert "ports" not in services[internal_svc]
 
-    for vol in ("postgres_data", "redis_data", "sa_files", "matrix_postgres_data", "synapse_data", "caddy_data", "caddy_config"):
+    for vol in ("postgres_data", "redis_data", "sa_files", "matrix_postgres_data", "synapse_data", "sygnal_data", "sygnal_public", "caddy_data", "caddy_config"):
         assert vol in base["volumes"]
+
+    homeserver_cfg = yaml.safe_load((REPO_ROOT / "ops" / "matrix" / "homeserver.yaml").read_text(encoding="utf-8"))
+    assert homeserver_cfg["push"]["enabled"] is True
+    assert homeserver_cfg["push"]["include_content"] is False
 
     # Production override resets internal service host ports and only exposes 80/443 on Caddy.
     assert prod["services"]["api"]["ports"] == []

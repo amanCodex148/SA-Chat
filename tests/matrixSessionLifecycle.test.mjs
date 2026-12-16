@@ -242,7 +242,7 @@ function installFakeScheduledDb({ messages = [], keys = [['default', { key: 'wra
   return { msgMap, keyMap, isClosed: () => closed }
 }
 
-test('signOutMatrix stops sync, logs out current device, clears crypto stores with exact prefix, and cleans session state', async () => {
+test('signOutMatrix stops sync, logs out current device, clears auth and scheduled data, notifies peer tabs, and preserves crypto stores and remembered device', async () => {
   const { sessionMap, localMap } = setupBrowserEnv()
   localMap.setItem(LEGACY_DEVICE_KEY, 'SAWEB_TAB1')
   const db = installFakeScheduledDb({
@@ -258,6 +258,7 @@ test('signOutMatrix stops sync, logs out current device, clears crypto stores wi
     accessToken: 'token-1',
     refreshToken: 'refresh-1',
     homeserver: 'https://chat.example.test',
+    rememberMe: true,
   }
   saveSession(session)
 
@@ -275,17 +276,20 @@ test('signOutMatrix stops sync, logs out current device, clears crypto stores wi
   const result = await signOutMatrix(client, session, { coordinator, reason: 'explicit logout' })
 
   assert.equal(result.serverLoggedOut, true)
-  assert.equal(result.storesCleared, true)
+  assert.equal(result.storesCleared, false)
   assert.equal(result.scheduledClearedCount, 1)
   assert.deepEqual(result.warnings, [])
   assert.equal(client.clientRunning, false)
   assert.equal(client.listenerCount('sync'), 0)
   assert.equal(events[0], 'logout:true')
   assert.equal(events[1], 'stopClient')
-  assert.ok(events.includes(`clearStores:${getCryptoDatabasePrefix(session)}`))
+  assert.equal(events.some((event) => event.startsWith('clearStores:')), false)
+  assert.equal(getSavedSession(), null)
   assert.equal(sessionMap.getItem(SESSION_STORAGE_KEY), null)
-  assert.equal(sessionMap.getItem(TAB_DEVICE_KEY), null)
-  assert.equal(localMap.getItem(LEGACY_DEVICE_KEY), null)
+  assert.equal(localMap.getItem(REMEMBERED_SESSION_STORAGE_KEY), null)
+  assert.equal(sessionMap.getItem(TAB_DEVICE_KEY), 'SAWEB_TAB1')
+  assert.equal(localMap.getItem(LEGACY_DEVICE_KEY), 'SAWEB_TAB1')
+  assert.equal(getRememberedDeviceIdForUser('https://chat.example.test', '@alice:example.test', localMap), 'SAWEB_TAB1')
   assert.equal(db.msgMap.has('m1'), false)
   assert.equal(db.msgMap.has('m2'), true)
   assert.equal(db.keyMap.size, 1, 'encryption key remains while another user has a scheduled message')
@@ -293,7 +297,7 @@ test('signOutMatrix stops sync, logs out current device, clears crypto stores wi
   peerChannel.close()
 })
 
-test('signOutMatrix still cleans local crypto stores, device IDs, and all user scheduled data on server logout failure', async () => {
+test('signOutMatrix cleans auth session and user scheduled data on server logout failure while preserving crypto stores and remembered device', async () => {
   const { sessionMap, localMap } = setupBrowserEnv()
   const db = installFakeScheduledDb({
     messages: [{ id: 'only-alice', userId: '@alice:example.test', iv: [], ciphertext: [] }],
@@ -303,8 +307,17 @@ test('signOutMatrix still cleans local crypto stores, device IDs, and all user s
     deviceId: 'SAWEB_OFFLINE',
     accessToken: 'token-offline',
     homeserver: 'https://chat.example.test',
+    rememberMe: true,
   }
   saveSession(session)
+
+  let terminatedReason
+  const hub = createFakeBroadcastHub()
+  const peerChannel = hub('sa-chat.session-sync')
+  peerChannel.onmessage = (event) => {
+    if (event.data.type === 'session-terminated') terminatedReason = event.data.reason ?? 'signed-out'
+  }
+  const coordinator = new MatrixTabCoordinator(session, {}, { createChannel: hub, locks: null, localStorage: null })
 
   const { client, events } = createFakeClient({
     deviceId: 'SAWEB_OFFLINE',
@@ -313,18 +326,50 @@ test('signOutMatrix still cleans local crypto stores, device IDs, and all user s
     },
   })
 
-  const result = await signOutMatrix(client, session)
+  const result = await signOutMatrix(client, session, { coordinator, reason: 'offline failure logout' })
   assert.equal(result.serverLoggedOut, false)
-  assert.equal(result.storesCleared, true)
+  assert.equal(result.storesCleared, false)
   assert.equal(result.scheduledClearedCount, 1)
   assert.equal(result.warnings.length, 1)
   assert.match(result.warnings[0], /Could not reach the homeserver/i)
   assert.ok(events.includes('stopClient'))
-  assert.ok(events.includes(`clearStores:${getCryptoDatabasePrefix(session)}`))
+  assert.equal(events.some((event) => event.startsWith('clearStores:')), false)
+  assert.equal(getSavedSession(), null)
   assert.equal(sessionMap.getItem(SESSION_STORAGE_KEY), null)
-  assert.equal(localMap.getItem(LEGACY_DEVICE_KEY), null)
+  assert.equal(localMap.getItem(REMEMBERED_SESSION_STORAGE_KEY), null)
+  assert.equal(sessionMap.getItem(TAB_DEVICE_KEY), 'SAWEB_OFFLINE')
+  assert.equal(getRememberedDeviceIdForUser('https://chat.example.test', '@alice:example.test', localMap), 'SAWEB_OFFLINE')
   assert.equal(db.msgMap.size, 0)
   assert.equal(db.keyMap.size, 0, 'AES key store cleared once all scheduled messages are deleted')
+  assert.equal(terminatedReason, 'offline failure logout')
+  peerChannel.close()
+})
+
+test('signOutMatrix preserves scheduled messages when clearScheduledMessages is false while preserving E2EE state', async () => {
+  const { sessionMap, localMap } = setupBrowserEnv()
+  const db = installFakeScheduledDb({
+    messages: [{ id: 'keep-alice', userId: '@alice:example.test', iv: [], ciphertext: [] }],
+  })
+  const session = {
+    userId: '@alice:example.test',
+    deviceId: 'SAWEB_KEEP_SCHED',
+    accessToken: 'token-sched',
+    homeserver: 'https://chat.example.test',
+    rememberMe: true,
+  }
+  saveSession(session)
+
+  const { client, events } = createFakeClient({ deviceId: 'SAWEB_KEEP_SCHED' })
+  const result = await signOutMatrix(client, session, { clearScheduledMessages: false })
+
+  assert.equal(result.serverLoggedOut, true)
+  assert.equal(result.storesCleared, false)
+  assert.equal(result.scheduledClearedCount, 0)
+  assert.equal(events.some((event) => event.startsWith('clearStores:')), false)
+  assert.equal(getSavedSession(), null)
+  assert.equal(sessionMap.getItem(SESSION_STORAGE_KEY), null)
+  assert.equal(getRememberedDeviceIdForUser('https://chat.example.test', '@alice:example.test', localMap), 'SAWEB_KEEP_SCHED')
+  assert.equal(db.msgMap.has('keep-alice'), true)
 })
 
 test('clearScheduledMessages safely returns 0 when IndexedDB is unavailable', async () => {
@@ -805,7 +850,7 @@ test('expired remembered sessions invalidate tokens cleanly while expireLocalAut
   assert.equal(clearStoresCalled, 0)
   assert.equal(getRememberedDeviceIdForUser('https://chat.example.test', '@alice:example.test', localMap), 'SAWEB_PRESERVED')
 
-  // Explicit clearLocalSessionState / logout clears crypto store & remembered device ID
+  // Explicit destructive clearLocalSessionState cleanup (e.g., device revocation) clears crypto store & remembered device ID
   await clearLocalSessionState(fakeClient, expiredSession, { clearScheduledMessages: false, clearDeviceId: true })
   assert.equal(clearStoresCalled, 1)
   assert.equal(getRememberedDeviceIdForUser('https://chat.example.test', '@alice:example.test', localMap), null)
@@ -905,7 +950,7 @@ test('revokeOtherMatrixDevices signs out other devices via UIA while strictly ex
   assert.equal(deletedBatch, null)
 })
 
-test('signOutMatrix clears local state and crypto stores even when offline', async () => {
+test('signOutMatrix clears auth state while preserving crypto stores and remembered device even when offline', async () => {
   const prevWindow = globalThis.window
   const prevLocal = globalThis.localStorage
   const prevSession = globalThis.sessionStorage
@@ -924,14 +969,23 @@ test('signOutMatrix clears local state and crypto stores even when offline', asy
   }
   try {
     const calls = []
-    saveSession({
+    const session = {
       userId: '@alice:chat.example.test',
       accessToken: 'syt_offline_test',
       deviceId: 'DEV_OFFLINE',
       homeserver: 'https://chat.example.test',
       rememberMe: true,
       sessionExpiresAt: Date.now() + 60_000,
-    })
+    }
+    saveSession(session)
+    let terminatedReason
+    const hub = createFakeBroadcastHub()
+    const peerChannel = hub('sa-chat.session-sync')
+    peerChannel.onmessage = (event) => {
+      if (event.data.type === 'session-terminated') terminatedReason = event.data.reason ?? 'signed-out'
+    }
+    const coordinator = new MatrixTabCoordinator(session, {}, { createChannel: hub, locks: null, localStorage: null })
+
     const offlineClient = {
       getUserId: () => '@alice:chat.example.test',
       getDeviceId: () => 'DEV_OFFLINE',
@@ -944,26 +998,76 @@ test('signOutMatrix clears local state and crypto stores even when offline', asy
       },
       async clearStores() { calls.push('clearStores') },
     }
-    const result = await signOutMatrix(offlineClient, {
-      userId: '@alice:chat.example.test',
-      accessToken: 'syt_offline_test',
-      deviceId: 'DEV_OFFLINE',
-      homeserver: 'https://chat.example.test',
-    })
+    const result = await signOutMatrix(offlineClient, session, { coordinator, reason: 'offline logout' })
     assert.equal(result.serverLoggedOut, false)
-    assert.equal(result.storesCleared, true)
+    assert.equal(result.storesCleared, false)
     assert.equal(result.warnings.length, 1)
     assert.equal(calls.includes('logout'), true)
     assert.equal(calls.includes('stopClient'), true)
-    assert.equal(calls.includes('clearStores'), true)
+    assert.equal(calls.includes('clearStores'), false)
     assert.equal(getSavedSession(), null)
-    assert.equal(localMap.get('sa-chat.remembered-matrix-session'), undefined)
-    assert.equal(sessionMap.size, 0)
+    assert.equal(localMap.get(REMEMBERED_SESSION_STORAGE_KEY), undefined)
+    assert.equal(sessionMap.get(SESSION_STORAGE_KEY), undefined)
+    assert.equal(sessionMap.get(TAB_DEVICE_KEY), 'DEV_OFFLINE')
+    assert.equal(getRememberedDeviceIdForUser('https://chat.example.test', '@alice:chat.example.test', globalThis.localStorage), 'DEV_OFFLINE')
+    assert.equal(terminatedReason, 'offline logout')
+    peerChannel.close()
   } finally {
     globalThis.window = prevWindow
     globalThis.localStorage = prevLocal
     globalThis.sessionStorage = prevSession
   }
+})
+
+test('App.tsx no-client logout fallback preserves crypto store and remembered device while clearing auth and scheduled data', async () => {
+  const { sessionMap, localMap } = setupBrowserEnv()
+  const db = installFakeScheduledDb({
+    messages: [{ id: 'fallback-msg', userId: '@alice:example.test', iv: [], ciphertext: [] }],
+  })
+  const session = {
+    userId: '@alice:example.test',
+    deviceId: 'SAWEB_NOCLIENT',
+    accessToken: 'token-noclient',
+    homeserver: 'https://chat.example.test',
+    rememberMe: true,
+  }
+  saveSession(session)
+
+  let terminatedReason
+  const hub = createFakeBroadcastHub()
+  const peerChannel = hub('sa-chat.session-sync')
+  peerChannel.onmessage = (event) => {
+    if (event.data.type === 'session-terminated') terminatedReason = event.data.reason ?? 'signed-out'
+  }
+  const coordinator = new MatrixTabCoordinator(session, {}, { createChannel: hub, locks: null, localStorage: null })
+
+  const cleanup = await clearLocalSessionState(null, session, {
+    clearScheduledMessages: true,
+    clearDeviceId: false,
+    clearCryptoStore: false,
+    clearRememberedDevice: false,
+  })
+  coordinator.broadcastSessionTerminated('Signed out in another tab.')
+  coordinator.dispose()
+
+  assert.equal(cleanup.storesCleared, false)
+  assert.equal(cleanup.scheduledClearedCount, 1)
+  assert.equal(db.msgMap.size, 0)
+  assert.equal(getSavedSession(), null)
+  assert.equal(sessionMap.getItem(SESSION_STORAGE_KEY), null)
+  assert.equal(localMap.getItem(REMEMBERED_SESSION_STORAGE_KEY), null)
+  assert.equal(sessionMap.getItem(TAB_DEVICE_KEY), 'SAWEB_NOCLIENT')
+  assert.equal(getRememberedDeviceIdForUser('https://chat.example.test', '@alice:example.test', localMap), 'SAWEB_NOCLIENT')
+  assert.equal(terminatedReason, 'Signed out in another tab.')
+  peerChannel.close()
+
+  const appSource = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8')
+  const fallbackMatch = appSource.match(/await matrixApi\.clearLocalSessionState\(null,\s*currentSession,\s*\{[\s\S]*?\}\)/)
+  assert.ok(fallbackMatch, 'App.tsx must contain no-client logout fallback clearLocalSessionState call')
+  assert.match(fallbackMatch[0], /clearScheduledMessages:\s*true/)
+  assert.match(fallbackMatch[0], /clearDeviceId:\s*false/)
+  assert.match(fallbackMatch[0], /clearCryptoStore:\s*false/)
+  assert.match(fallbackMatch[0], /clearRememberedDevice:\s*false/)
 })
 
 test('App.tsx guards post-logout sendTyping cleanup with loggedOutClientsRef and resets modal/filter state', () => {

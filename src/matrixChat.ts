@@ -1674,14 +1674,16 @@ export async function signOutMatrix(
       serverLoggedOut = true
     } catch (error) {
       if (!isSessionExpiredError(error)) {
-        warnings.push('Could not reach the homeserver to revoke the session remotely; local keys and session data were still cleared.')
+        warnings.push('Could not reach the homeserver to revoke the session remotely; local session data was cleared while encrypted device storage was preserved.')
       }
     }
   }
 
   const cleanup = await clearLocalSessionState(client, session, {
     clearScheduledMessages: options.clearScheduledMessages !== false,
-    clearDeviceId: true,
+    clearDeviceId: false,
+    clearCryptoStore: false,
+    clearRememberedDevice: false,
   })
   warnings.push(...cleanup.warnings)
 

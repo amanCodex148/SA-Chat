@@ -2545,7 +2545,9 @@ export default function App() {
       } else {
         await matrixApi.clearLocalSessionState(null, currentSession, {
           clearScheduledMessages: true,
-          clearDeviceId: true,
+          clearDeviceId: false,
+          clearCryptoStore: false,
+          clearRememberedDevice: false,
         })
         currentCoordinator?.broadcastSessionTerminated('Signed out in another tab.')
         currentCoordinator?.dispose()

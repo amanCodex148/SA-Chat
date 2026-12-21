@@ -85,7 +85,7 @@ function makeCrypto() {
     ['DEVICE_C', { deviceId: 'DEVICE_C', displayName: 'Second phone' }],
   ])
   const peerDevices = new Map([['DEVICE_B', { deviceId: 'DEVICE_B', displayName: 'Bob’s phone' }]])
-  const requests = { own: null, device: null, dm: null }
+  const requests = { own: null, device: null, dm: null, inProgressToDevice: [], inProgressDm: new Map() }
   const crypto = {
     getUserDeviceInfo: async (userIds) => new Map(userIds.map((userId) => [userId, userId === ownUserId ? ownDevices : peerDevices])),
     getDeviceVerificationStatus: async (_userId, deviceId) => ({
@@ -106,6 +106,8 @@ function makeCrypto() {
     isSecretStorageReady: async () => crypto.secretStorageReady,
     userHasCrossSigningKeys: async () => crypto.identityExists,
     getUserCrossSigningKeys: async () => crypto.identityExists ? { master_key: {} } : null,
+    getVerificationRequestsToDeviceInProgress: (userId) => userId === ownUserId ? requests.inProgressToDevice : [],
+    findVerificationRequestDMInProgress: (roomId, userId) => requests.inProgressDm.get(`${roomId}|${userId}`),
     crossSigningReady: false,
     secretStorageReady: false,
     identityExists: false,
@@ -284,6 +286,7 @@ test('cancel, timeout, and listener cleanup are handled without stale updates', 
   assert.equal(client.listenerCount(CryptoEvent.VerificationRequestReceived), 0)
   assert.equal(client.listenerCount(CryptoEvent.DevicesUpdated), 0)
   assert.equal(client.listenerCount(CryptoEvent.UserTrustStatusChanged), 0)
+  assert.equal(client.listenerCount(CryptoEvent.KeysChanged), 0)
   client.emit(CryptoEvent.VerificationRequestReceived, new FakeRequest({ transactionId: 'late' }))
   assert.equal(snapshots.length, before)
 })
@@ -333,4 +336,308 @@ test('unverified current device with only localVerified=true is reported as unve
   const own = service.getSnapshot().users.find((u) => u.userId === ownUserId)
   const current = own.devices.find((d) => d.isCurrent)
   assert.equal(current.trust, 'unverified')
+})
+
+test('reconciles incoming to-device request that arrived before service startup', async (t) => {
+  const { crypto, requests } = makeCrypto()
+  const client = new FakeClient(crypto)
+  const preExisting = new FakeRequest({ otherUserId: ownUserId, otherDeviceId: 'DEVICE_C', roomId: undefined, transactionId: 'pre-start-txn' })
+  requests.inProgressToDevice = [preExisting]
+  const service = new MatrixVerificationService(client, ownUserId, ownDeviceId, {
+    isSecureContext: () => true,
+    onSnapshot: () => {},
+  })
+  t.after(() => service.dispose())
+  service.start()
+  const flows = service.getSnapshot().flows
+  assert.equal(flows.length, 1)
+  assert.equal(flows[0].direction, 'incoming')
+  assert.equal(flows[0].otherDeviceId, 'DEVICE_C')
+  assert.equal(flows[0].phase, VerificationPhase.Requested)
+})
+
+test('reconciles pending requests after reconnect and observes active DM verification', async (t) => {
+  const { service, requests } = createHarness({ room: makeRoom() })
+  t.after(() => service.dispose())
+  const dmReq = new FakeRequest({ otherUserId: peerUserId, otherDeviceId: 'DEVICE_B', roomId: '!dm:example.test', transactionId: 'dm-txn' })
+  requests.inProgressDm.set(`!dm:example.test|${peerUserId}`, dmReq)
+  service.setObservedUsers([ownUserId, peerUserId])
+  service.setObservedRooms(['!dm:example.test'])
+  const flows = service.getSnapshot().flows
+  assert.equal(flows.length, 1)
+  assert.equal(flows[0].direction, 'incoming')
+  assert.equal(flows[0].roomId, '!dm:example.test')
+  // Re-running reconciliation on reconnect must not duplicate the flow
+  assert.equal(service.reconcileInProgressRequests(), 0)
+  assert.equal(service.getSnapshot().flows.length, 1)
+})
+
+test('reconciliation handles SDK errors safely without throwing', async (t) => {
+  const { service, crypto } = createHarness()
+  t.after(() => service.dispose())
+  crypto.getVerificationRequestsToDeviceInProgress = () => { throw new Error('store unavailable') }
+  assert.equal(service.reconcileInProgressRequests(), 0)
+  assert.equal(service.getSnapshot().flows.length, 0)
+})
+
+test('deduplicates fresh SDK wrappers for the same transaction when otherDeviceId populates', async (t) => {
+  const { service, client, crypto } = createHarness()
+  t.after(() => service.dispose())
+  const initialOut = new FakeRequest({ otherUserId: ownUserId, roomId: undefined, transactionId: 'same-txn' })
+  initialOut.otherDeviceId = undefined
+  initialOut.initiatedByMe = true
+  crypto.requestOwnUserVerification = async () => initialOut
+  const id = await service.requestOwnUserVerification()
+  assert.equal(service.getSnapshot().flows.length, 1)
+  assert.equal(service.getSnapshot().flows[0].otherDeviceId, undefined)
+  const firstKey = service.getSnapshot().flows[0].requestKey
+
+  // Simulate SDK emitting a brand new wrapper object with otherDeviceId populated after ready
+  const updatedWrapper = new FakeRequest({ otherUserId: ownUserId, otherDeviceId: 'DEVICE_C', roomId: undefined, phase: VerificationPhase.Ready, transactionId: 'same-txn' })
+  updatedWrapper.initiatedByMe = true
+  client.emit(CryptoEvent.VerificationRequestReceived, updatedWrapper)
+
+  const flows = service.getSnapshot().flows
+  assert.equal(flows.length, 1)
+  assert.equal(flows[0].id, id)
+  assert.equal(flows[0].direction, 'outgoing')
+  assert.equal(flows[0].otherDeviceId, 'DEVICE_C')
+  assert.equal(flows[0].phase, VerificationPhase.Ready)
+  assert.equal(flows[0].requestKey, firstKey)
+  assert.equal(initialOut.listenerCount(VerificationRequestEvent.Change), 0)
+  assert.equal(updatedWrapper.listenerCount(VerificationRequestEvent.Change), 1)
+})
+
+test('blocks starting a second own-user verification request while one is already in progress', async (t) => {
+  const { service, crypto } = createHarness()
+  t.after(() => service.dispose())
+  let sdkCalls = 0
+  const activeReq = new FakeRequest({ otherUserId: ownUserId, roomId: undefined, transactionId: 'active-own' })
+  activeReq.otherDeviceId = undefined
+  activeReq.initiatedByMe = true
+  crypto.requestOwnUserVerification = async () => { sdkCalls += 1; return activeReq }
+
+  const id = await service.requestOwnUserVerification()
+  assert.ok(id)
+  assert.equal(sdkCalls, 1)
+  await assert.rejects(service.requestOwnUserVerification(), /already in progress/i)
+  assert.equal(sdkCalls, 1)
+  assert.equal(activeReq.cancelCalls, 0)
+  assert.equal(service.getSnapshot().flows.length, 1)
+})
+
+test('refreshes device trust when CryptoEvent.KeysChanged fires after completion and avoids false positives', async (t) => {
+  const { service, client, crypto } = createHarness()
+  t.after(() => service.dispose())
+  let phoneVerified = false
+  crypto.getDeviceVerificationStatus = async (_userId, deviceId) => {
+    const isVerified = deviceId === ownDeviceId || phoneVerified
+    return {
+      blocked: false,
+      localVerified: deviceId === ownDeviceId,
+      crossSigningVerified: isVerified,
+      signedByOwner: isVerified,
+      isVerified: () => isVerified,
+    }
+  }
+  const showSas = { sas: { emoji: [['🐶', 'Dog']] }, confirm: async () => {}, mismatch: () => {}, cancel: () => {} }
+  const req = new FakeRequest({ otherUserId: ownUserId, otherDeviceId: 'DEVICE_C', roomId: undefined, showSas, transactionId: 'trust-lag-txn' })
+  client.emit(CryptoEvent.VerificationRequestReceived, req)
+  const id = service.getSnapshot().flows[0].id
+  await service.acceptRequest(id)
+  await service.startSas(id)
+  await nextFrame()
+  await service.confirmSas(id)
+  req.verifier.finish()
+  await nextFrame()
+
+  // Immediately after SAS dialog completes, signatures have not propagated yet
+  const ownBefore = service.getSnapshot().users.find((u) => u.userId === ownUserId)
+  assert.equal(ownBefore.devices.find((d) => d.deviceId === 'DEVICE_C').trust, 'unverified')
+
+  // Simulate async signature upload + /keys/query completing and firing KeysChanged
+  phoneVerified = true
+  client.emit(CryptoEvent.KeysChanged, {})
+  await nextFrame()
+  const ownAfter = service.getSnapshot().users.find((u) => u.userId === ownUserId)
+  assert.equal(ownAfter.devices.find((d) => d.deviceId === 'DEVICE_C').trust, 'verified')
+})
+
+test('recovers missed VerificationRequestEvent.Change transition via clock tick without starting duplicate verifiers', async (t) => {
+  const { service, client } = createHarness()
+  t.after(() => service.dispose())
+  const showSas = { sas: { emoji: [['🐶', 'Dog']] }, confirm: async () => {}, mismatch: () => {}, cancel: () => {} }
+  const req = new FakeRequest({ otherUserId: ownUserId, otherDeviceId: 'DEVICE_C', roomId: undefined, showSas, transactionId: 'missed-change-txn' })
+  client.emit(CryptoEvent.VerificationRequestReceived, req)
+  // Mutate phase & verifier directly without emitting VerificationRequestEvent.Change
+  const verifier = new FakeVerifier(showSas)
+  req.phase = VerificationPhase.Started
+  req.chosenMethod = 'm.sas.v1'
+  req.verifier = verifier
+  service.syncActiveFlows()
+  service.syncActiveFlows()
+  await nextFrame()
+  assert.equal(verifier.verifyCalls, 1)
+  assert.equal(service.getSnapshot().flows[0].phase, VerificationPhase.Started)
+  assert.ok(service.getSnapshot().flows[0].sas)
+})
+
+test('service replacement (tab takeover) preserves opaque stable requestKey without exposing raw IDs', async (t) => {
+  const { crypto, requests } = makeCrypto()
+  const client1 = new FakeClient(crypto)
+  const req = new FakeRequest({ otherUserId: ownUserId, otherDeviceId: 'DEVICE_C', roomId: undefined, transactionId: 'secret-txn-42' })
+  requests.inProgressToDevice = [req]
+
+  const first = new MatrixVerificationService(client1, ownUserId, ownDeviceId, {
+    isSecureContext: () => true,
+    onSnapshot: () => {},
+  })
+  first.start()
+  const firstFlow = first.getSnapshot().flows[0]
+  assert.ok(firstFlow.requestKey.startsWith('req-'))
+  assert.equal(firstFlow.requestKey.includes('secret-txn-42'), false)
+  assert.equal(firstFlow.requestKey.includes(ownUserId), false)
+  first.dispose()
+
+  const client2 = new FakeClient(crypto)
+  const second = new MatrixVerificationService(client2, ownUserId, ownDeviceId, {
+    isSecureContext: () => true,
+    onSnapshot: () => {},
+  })
+  t.after(() => second.dispose())
+  second.start()
+  const secondFlow = second.getSnapshot().flows[0]
+  assert.equal(second.getSnapshot().flows.length, 1)
+  assert.equal(secondFlow.requestKey, firstFlow.requestKey)
+  assert.equal(secondFlow.direction, 'incoming')
+})
+
+test('does not replace active request wrapper or duplicate verifier during mid-SAS reconciliation', async (t) => {
+  const { service, client, crypto, requests } = createHarness()
+  t.after(() => service.dispose())
+  const showSas = { sas: { emoji: [['🐶', 'Dog']] }, confirm: async () => {}, mismatch: () => {}, cancel: () => {} }
+  const original = new FakeRequest({ otherUserId: ownUserId, otherDeviceId: 'DEVICE_C', roomId: undefined, showSas, transactionId: 'mid-sas-txn' })
+  client.emit(CryptoEvent.VerificationRequestReceived, original)
+  const id = service.getSnapshot().flows[0].id
+  await service.acceptRequest(id)
+  await service.startSas(id)
+  await nextFrame()
+  const originalVerifier = original.verifier
+  assert.equal(originalVerifier.verifyCalls, 1)
+
+  // Simulate reconciliation AND duplicate event delivery returning a fresh wrapper mid-SAS
+  const freshWrapper = new FakeRequest({ otherUserId: ownUserId, otherDeviceId: 'DEVICE_C', roomId: undefined, phase: VerificationPhase.Started, transactionId: 'mid-sas-txn' })
+  requests.inProgressToDevice = [freshWrapper]
+  assert.equal(service.reconcileInProgressRequests(), 0)
+  client.emit(CryptoEvent.VerificationRequestReceived, freshWrapper)
+  assert.equal(original.listenerCount(VerificationRequestEvent.Change), 1)
+  assert.equal(freshWrapper.listenerCount(VerificationRequestEvent.Change), 0)
+  assert.equal(originalVerifier.verifyCalls, 1)
+  assert.ok(service.getSnapshot().flows[0].sas)
+
+  // Confirming on the original verifier completes normally
+  await service.confirmSas(id)
+  originalVerifier.finish()
+  await nextFrame()
+  assert.equal(service.getSnapshot().flows[0].completed, true)
+  crypto.getVerificationRequestsToDeviceInProgress = () => []
+})
+
+test('repeated reconciliation and unchanged wrapper delivery do not emit redundant snapshots', async (t) => {
+  const { service, client, requests, snapshots } = createHarness()
+  t.after(() => service.dispose())
+  const req = new FakeRequest({ otherUserId: ownUserId, otherDeviceId: 'DEVICE_C', roomId: undefined, transactionId: 'idempotent-txn' })
+  requests.inProgressToDevice = [req]
+  assert.equal(service.reconcileInProgressRequests(), 1)
+  const afterFirst = snapshots.length
+  assert.equal(service.reconcileInProgressRequests(), 0)
+  assert.equal(service.reconcileInProgressRequests(), 0)
+  client.emit(CryptoEvent.VerificationRequestReceived, req)
+  assert.equal(snapshots.length, afterFirst)
+  assert.equal(req.listenerCount(VerificationRequestEvent.Change), 1)
+})
+
+test('concurrent requestOwnUserVerification calls only invoke the SDK once and reset after failure', async (t) => {
+  const { service, crypto } = createHarness()
+  t.after(() => service.dispose())
+  let sdkCalls = 0
+  let releaseDevices
+  crypto.getUserDeviceInfo = async (userIds) => {
+    await new Promise((resolve) => { releaseDevices = resolve })
+    return new Map(userIds.map((userId) => [userId, new Map([
+      [ownDeviceId, { deviceId: ownDeviceId, displayName: 'This browser' }],
+      ['DEVICE_C', { deviceId: 'DEVICE_C', displayName: 'Phone' }],
+    ])]))
+  }
+  crypto.requestOwnUserVerification = async () => {
+    sdkCalls += 1
+    throw new Error('temporary network error')
+  }
+
+  const first = service.requestOwnUserVerification()
+  const second = service.requestOwnUserVerification()
+  releaseDevices()
+  const results = await Promise.allSettled([first, second])
+  assert.equal(sdkCalls, 1)
+  assert.equal(results[0].status, 'rejected')
+  assert.match(results[1].reason.message, /already in progress/i)
+
+  // After failure clears the in-flight guard, a subsequent retry is allowed
+  const retryReq = new FakeRequest({ otherUserId: ownUserId, roomId: undefined, transactionId: 'retry-own' })
+  retryReq.otherDeviceId = undefined
+  retryReq.initiatedByMe = true
+  crypto.getUserDeviceInfo = async (userIds) => new Map(userIds.map((userId) => [userId, new Map([
+    [ownDeviceId, { deviceId: ownDeviceId, displayName: 'This browser' }],
+    ['DEVICE_C', { deviceId: 'DEVICE_C', displayName: 'Phone' }],
+  ])]))
+  crypto.requestOwnUserVerification = async () => { sdkCalls += 1; return retryReq }
+  const retryId = await service.requestOwnUserVerification()
+  assert.ok(retryId)
+  assert.equal(sdkCalls, 2)
+})
+
+test('handles timeout reaching 0 before phase changes without affecting completed flows', async (t) => {
+  const { service, client } = createHarness()
+  t.after(() => service.dispose())
+  const pendingReq = new FakeRequest({ otherUserId: ownUserId, otherDeviceId: 'DEVICE_C', roomId: undefined, transactionId: 'timeout-early-txn' })
+  client.emit(CryptoEvent.VerificationRequestReceived, pendingReq)
+  pendingReq.timeout = 0
+  // Phase intentionally remains Requested to simulate lagging SDK cancel transition
+  service.syncActiveFlows()
+  const expiredFlow = service.getSnapshot().flows.find((f) => f.timeoutMs === 0)
+  assert.match(expiredFlow.error, /expired/i)
+
+  // Completed flow with timeout === 0 must not be marked timed out
+  const showSas = { sas: { emoji: [['🐶', 'Dog']] }, confirm: async () => {}, mismatch: () => {}, cancel: () => {} }
+  const doneReq = new FakeRequest({ otherUserId: ownUserId, otherDeviceId: 'DEVICE_C', roomId: undefined, showSas, transactionId: 'done-timeout-txn' })
+  client.emit(CryptoEvent.VerificationRequestReceived, doneReq)
+  const doneId = service.getSnapshot().flows.find((f) => f.id !== expiredFlow.id).id
+  await service.acceptRequest(doneId)
+  await service.startSas(doneId)
+  await nextFrame()
+  await service.confirmSas(doneId)
+  doneReq.verifier.finish()
+  await nextFrame()
+  doneReq.timeout = 0
+  service.syncActiveFlows()
+  const doneFlow = service.getSnapshot().flows.find((f) => f.id === doneId)
+  assert.equal(doneFlow.completed, true)
+  assert.equal(doneFlow.error, undefined)
+})
+
+test('KeysChanged cannot trigger refresh after dispose and DevicesUpdated clears pending trust refresh', async (t) => {
+  const { service, client, crypto } = createHarness()
+  let deviceInfoCalls = 0
+  const origGetUserDeviceInfo = crypto.getUserDeviceInfo
+  crypto.getUserDeviceInfo = async (...args) => {
+    deviceInfoCalls += 1
+    return origGetUserDeviceInfo(...args)
+  }
+  await service.refreshDevices()
+  const baseline = deviceInfoCalls
+  service.dispose()
+  client.emit(CryptoEvent.KeysChanged, {})
+  await nextFrame()
+  assert.equal(deviceInfoCalls, baseline)
+  assert.equal(client.listenerCount(CryptoEvent.KeysChanged), 0)
 })

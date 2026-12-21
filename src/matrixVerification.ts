@@ -23,6 +23,7 @@ export type SasDisplay = {
 
 export type VerificationFlowView = {
   id: string
+  requestKey: string
   direction: VerificationDirection
   phase: VerificationPhase
   otherUserId: string
@@ -112,6 +113,15 @@ function errorMessage(error: unknown, fallback: string) {
   return error instanceof Error && error.message ? error.message : fallback
 }
 
+function stableRequestHash(value: string): string {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return `req-${(hash >>> 0).toString(16).padStart(8, '0')}`
+}
+
 function diagnosticError(error: unknown) {
   const value = error as { name?: unknown; errcode?: unknown; message?: unknown }
   const raw = typeof value?.message === 'string' ? value.message : ''
@@ -150,6 +160,7 @@ export class MatrixVerificationService {
   private readonly requestIds = new WeakMap<VerificationRequest, string>()
   private readonly dedupeIds = new Map<string, string>()
   private readonly watchedUsers = new Set<string>()
+  private readonly observedRoomIds = new Set<string>()
   private users: UserDevicesView[] = []
   private crossSigningReady: boolean | null = null
   private secretStorageReady: boolean | null = null
@@ -159,6 +170,8 @@ export class MatrixVerificationService {
   private flowCounter = 0
   private refreshGeneration = 0
   private clock?: ReturnType<typeof setInterval>
+  private trustRefreshTimer?: ReturnType<typeof setTimeout>
+  private inFlightOwnVerificationRequest = false
   private readonly inFlightDeviceActions = new Set<string>()
 
   constructor(
@@ -193,11 +206,21 @@ export class MatrixVerificationService {
 
   private readonly onDevicesUpdated = (userIds: string[]) => {
     if (this.disposed || !userIds.some((userId) => this.watchedUsers.has(userId))) return
+    this.clearTrustRefreshTimer()
     void this.refreshDevices()
   }
 
   private readonly onTrustChanged = (userId: string) => {
     if (this.disposed || !this.watchedUsers.has(userId)) return
+    this.clearTrustRefreshTimer()
+    this.logDiagnostic('trust-status-changed', { isOwnUser: userId === this.ownUserId })
+    void this.refreshDevices()
+  }
+
+  private readonly onKeysChanged = () => {
+    if (this.disposed) return
+    this.clearTrustRefreshTimer()
+    this.logDiagnostic('keys-changed', { listenerAttached: this.attached })
     void this.refreshDevices()
   }
 
@@ -209,7 +232,9 @@ export class MatrixVerificationService {
     this.client.on(CryptoEvent.VerificationRequestReceived, this.onVerificationRequest)
     this.client.on(CryptoEvent.DevicesUpdated, this.onDevicesUpdated)
     this.client.on(CryptoEvent.UserTrustStatusChanged, this.onTrustChanged)
-    this.clock = setInterval(() => this.publish(), 1000)
+    this.client.on(CryptoEvent.KeysChanged, this.onKeysChanged)
+    this.clock = setInterval(() => this.syncActiveFlows(), 1000)
+    this.reconcileInProgressRequests()
     void this.refreshDevices()
     this.publish()
   }
@@ -220,15 +245,18 @@ export class MatrixVerificationService {
     this.refreshGeneration += 1
     if (this.clock !== undefined) clearInterval(this.clock)
     this.clock = undefined
+    this.clearTrustRefreshTimer()
     if (this.attached) {
       this.client.removeListener(CryptoEvent.VerificationRequestReceived, this.onVerificationRequest)
       this.client.removeListener(CryptoEvent.DevicesUpdated, this.onDevicesUpdated)
       this.client.removeListener(CryptoEvent.UserTrustStatusChanged, this.onTrustChanged)
+      this.client.removeListener(CryptoEvent.KeysChanged, this.onKeysChanged)
       this.attached = false
     }
     for (const flow of this.requests.values()) this.detachFlow(flow)
     this.requests.clear()
     this.dedupeIds.clear()
+    this.observedRoomIds.clear()
   }
 
   setObservedUsers(userIds: Array<string | undefined>) {
@@ -237,7 +265,70 @@ export class MatrixVerificationService {
     if (next.size === this.watchedUsers.size && [...next].every((userId) => this.watchedUsers.has(userId))) return
     this.watchedUsers.clear()
     next.forEach((userId) => this.watchedUsers.add(userId))
+    this.reconcileInProgressRequests()
     void this.refreshDevices()
+  }
+
+  setObservedRooms(roomIds: Array<string | undefined>) {
+    if (this.disposed) return
+    const next = new Set(roomIds.filter((roomId): roomId is string => Boolean(roomId)))
+    if (next.size === this.observedRoomIds.size && [...next].every((roomId) => this.observedRoomIds.has(roomId))) return
+    this.observedRoomIds.clear()
+    next.forEach((roomId) => this.observedRoomIds.add(roomId))
+    this.reconcileInProgressRequests()
+  }
+
+  reconcileInProgressRequests(): number {
+    if (this.disposed) return 0
+    const candidates: VerificationRequest[] = []
+    try {
+      if (typeof this.crypto.getVerificationRequestsToDeviceInProgress === 'function') {
+        const toDevice = this.crypto.getVerificationRequestsToDeviceInProgress(this.ownUserId)
+        if (Array.isArray(toDevice)) candidates.push(...toDevice)
+      }
+      if (typeof this.crypto.findVerificationRequestDMInProgress === 'function' && this.observedRoomIds.size > 0) {
+        const peerUsers = [...this.watchedUsers].filter((userId) => userId !== this.ownUserId)
+        if (peerUsers.length > 0) {
+          for (const roomId of this.observedRoomIds) {
+            for (const userId of peerUsers) {
+              const dmRequest = this.crypto.findVerificationRequestDMInProgress(roomId, userId)
+              if (dmRequest) candidates.push(dmRequest)
+            }
+          }
+        }
+      }
+    } catch (error) {
+      this.logDiagnostic('pending-requests-reconcile-error', diagnosticError(error))
+      return 0
+    }
+
+    let reconciledCount = 0
+    for (const request of candidates) {
+      if (!request) continue
+      const phase = request.phase
+      if (phase === VerificationPhase.Cancelled || phase === VerificationPhase.Done) continue
+      if (request.timeout === 0) continue
+      const dedupeKey = this.buildDedupeKey(request)
+      const existingId = this.requestIds.get(request) ?? (dedupeKey ? this.dedupeIds.get(dedupeKey) : undefined)
+      if (existingId && this.requests.has(existingId)) {
+        // Keep already-tracked flows intact during reconciliation to avoid wrapper churn
+        // and listener disruption, especially while a SAS verifier is active.
+        continue
+      }
+      const direction: VerificationDirection = request.initiatedByMe ? 'outgoing' : 'incoming'
+      this.trackRequest(request, direction)
+      reconciledCount += 1
+    }
+
+    if (reconciledCount > 0 || candidates.length > 0) {
+      this.logDiagnostic('pending-requests-reconciled', {
+        candidateCount: candidates.length,
+        reconciledCount,
+        activeFlowCount: [...this.requests.values()].filter((flow) => flow.request.pending).length,
+        listenerAttached: this.attached,
+      })
+    }
+    return reconciledCount
   }
 
   async refreshDevices() {
@@ -329,28 +420,51 @@ export class MatrixVerificationService {
 
   async requestOwnUserVerification() {
     this.requireSecureTransport()
-    const devices = await this.crypto.getUserDeviceInfo([this.ownUserId], true)
-    const ownDevices = devices.get(this.ownUserId)
-    const others = [...(ownDevices?.values() ?? [])].filter((device) => device.deviceId !== this.ownDeviceId)
-    this.logDiagnostic('own-device-request-attempt', {
-      currentDeviceListed: Boolean(ownDevices?.has(this.ownDeviceId)),
-      otherActiveDeviceCount: others.length,
-      authenticatedDeviceMatches: this.client.getDeviceId() === this.ownDeviceId,
-    })
-    if (!others.length) {
-      this.logDiagnostic('own-device-request-error', { reason: 'no-other-active-device', currentDeviceListed: Boolean(ownDevices?.has(this.ownDeviceId)) })
-      throw new Error('No other active SA Chat device was found for this account.')
+    if (this.inFlightOwnVerificationRequest) {
+      this.logDiagnostic('own-device-request-blocked-duplicate', {
+        reason: 'in-flight',
+        listenerAttached: this.attached,
+      })
+      throw new Error('A device verification request is already in progress. Finish or cancel it before starting another.')
     }
+    this.inFlightOwnVerificationRequest = true
     try {
+      this.reconcileInProgressRequests()
+      const activeOwnFlow = [...this.requests.values()].find(
+        (flow) => flow.request.isSelfVerification && flow.request.pending && flow.request.timeout !== 0,
+      )
+      if (activeOwnFlow) {
+        this.logDiagnostic('own-device-request-blocked-duplicate', {
+          ...this.flowSummary(activeOwnFlow),
+          listenerAttached: this.attached,
+        })
+        throw new Error('A device verification request is already in progress. Finish or cancel it before starting another.')
+      }
+      const devices = await this.crypto.getUserDeviceInfo([this.ownUserId], true)
+      const ownDevices = devices.get(this.ownUserId)
+      const others = [...(ownDevices?.values() ?? [])].filter((device) => device.deviceId !== this.ownDeviceId)
+      this.logDiagnostic('own-device-request-attempt', {
+        currentDeviceListed: Boolean(ownDevices?.has(this.ownDeviceId)),
+        otherActiveDeviceCount: others.length,
+        authenticatedDeviceMatches: this.client.getDeviceId() === this.ownDeviceId,
+      })
+      if (!others.length) {
+        this.logDiagnostic('own-device-request-error', { reason: 'no-other-active-device', currentDeviceListed: Boolean(ownDevices?.has(this.ownDeviceId)) })
+        throw new Error('No other active SA Chat device was found for this account.')
+      }
       const request = await this.crypto.requestOwnUserVerification()
       this.logDiagnostic('own-device-request-sent', this.requestSummary(request))
       return this.createOutgoing(request)
     } catch (error) {
-      this.logDiagnostic('own-device-request-error', diagnosticError(error))
+      if (!(error instanceof Error && /already in progress|no other active/i.test(error.message))) {
+        this.logDiagnostic('own-device-request-error', diagnosticError(error))
+      }
       if (error instanceof Error && /no existing cross-signing key/i.test(error.message)) {
         throw new Error('This Matrix account has no cross-signing identity yet. Set up cross-signing in a trusted Matrix client before verifying this device.')
       }
       throw error
+    } finally {
+      this.inFlightOwnVerificationRequest = false
     }
   }
 
@@ -645,22 +759,94 @@ export class MatrixVerificationService {
     return flow.id
   }
 
+  private buildDedupeKey(request: VerificationRequest) {
+    return request.transactionId
+      ? `${request.roomId ?? ''}|${request.otherUserId}|${request.transactionId}`
+      : ''
+  }
+
+  private clearTrustRefreshTimer() {
+    if (this.trustRefreshTimer !== undefined) {
+      clearTimeout(this.trustRefreshTimer)
+      this.trustRefreshTimer = undefined
+    }
+  }
+
+  private scheduleTrustRefresh(delayMs = 2000) {
+    this.clearTrustRefreshTimer()
+    this.trustRefreshTimer = setTimeout(() => {
+      this.trustRefreshTimer = undefined
+      if (!this.disposed) void this.refreshDevices()
+    }, delayMs)
+  }
+
+  private hasObservableFlowChange(flow: FlowRecord, nextRequest: VerificationRequest = flow.request) {
+    const isCompleted = flow.completed || nextRequest.phase === VerificationPhase.Done
+    const phaseChanged = flow.lastLoggedPhase !== nextRequest.phase
+    const missedVerifier = nextRequest.phase === VerificationPhase.Started && Boolean(nextRequest.verifier) && !flow.verifierRunning
+    const missedCancel = nextRequest.phase === VerificationPhase.Cancelled && !flow.error
+    const missedTimeout = !isCompleted && nextRequest.timeout === 0 && !flow.error
+    return phaseChanged || missedVerifier || missedCancel || missedTimeout
+  }
+
+  private syncActiveFlows() {
+    if (this.disposed) return
+    let changed = false
+    for (const flow of this.requests.values()) {
+      if (this.hasObservableFlowChange(flow)) {
+        this.onRequestChange(flow.id)
+        changed = true
+      }
+    }
+    if (!changed) this.publish()
+  }
+
   private trackRequest(request: VerificationRequest, direction: VerificationDirection) {
     const existingId = this.requestIds.get(request)
     if (existingId) {
       const existing = this.requests.get(existingId)
-      if (existing) return existing
+      if (existing) {
+        if (this.hasObservableFlowChange(existing, request)) {
+          this.onRequestChange(existingId)
+        }
+        return existing
+      }
       // A dismissed request may be emitted again by the SDK during replay. Do not
       // let its WeakMap entry point at a removed flow and produce an undefined flow.
       this.requestIds.delete(request)
     }
-    const dedupeKey = request.transactionId
-      ? `${request.roomId ?? ''}|${request.otherUserId}|${request.otherDeviceId ?? ''}|${request.transactionId}`
-      : ''
+    const dedupeKey = this.buildDedupeKey(request)
     const duplicateId = dedupeKey ? this.dedupeIds.get(dedupeKey) : undefined
     if (duplicateId && this.requests.has(duplicateId)) {
+      const existing = this.requests.get(duplicateId)!
       this.requestIds.set(request, duplicateId)
-      return this.requests.get(duplicateId)!
+      let replacedWrapper = false
+      const existingTerminal = existing.completed || existing.request.phase === VerificationPhase.Done || existing.request.phase === VerificationPhase.Cancelled
+      const incomingTerminal = request.phase === VerificationPhase.Done || request.phase === VerificationPhase.Cancelled
+      const stateChanged = (
+        existing.request.phase !== request.phase
+        || existing.request.otherDeviceId !== request.otherDeviceId
+        || existing.request.cancellationCode !== request.cancellationCode
+        || (!existingTerminal && request.timeout === 0 && !existing.error)
+      )
+      // Never swap the active request wrapper while a SAS verifier is running.
+      if (existing.request !== request && !existing.verifierRunning && (!existingTerminal || incomingTerminal)) {
+        existing.request.removeListener(VerificationRequestEvent.Change, existing.requestChange)
+        existing.request = request
+        request.on(VerificationRequestEvent.Change, existing.requestChange)
+        replacedWrapper = true
+      }
+      this.logDiagnostic('flow-deduped', {
+        direction: existing.direction,
+        phase: VerificationPhase[existing.request.phase] ?? String(existing.request.phase),
+        hasTransactionId: Boolean(request.transactionId),
+        hasOtherDeviceId: Boolean(request.otherDeviceId),
+        replacedWrapper,
+      })
+      if (replacedWrapper || stateChanged || this.hasObservableFlowChange(existing)) {
+        this.onRequestChange(duplicateId)
+      }
+      return existing
     }
     if (duplicateId) this.dedupeIds.delete(dedupeKey)
     const id = `verification-${++this.flowCounter}`
@@ -698,6 +884,9 @@ export class MatrixVerificationService {
       } else this.startVerifier(flow, verifier)
     }
     if (flow.request.phase === VerificationPhase.Cancelled) {
+      flow.sasCallbacks = undefined
+      if (!flow.error) flow.error = this.cancellationMessage(flow.request)
+    } else if (!flow.completed && flow.request.phase !== VerificationPhase.Done && flow.request.timeout === 0) {
       flow.sasCallbacks = undefined
       if (!flow.error) flow.error = this.cancellationMessage(flow.request)
     }
@@ -760,6 +949,7 @@ export class MatrixVerificationService {
       this.logDiagnostic('verification-completed', this.flowSummary(flow))
       this.publish()
       void this.refreshDevices()
+      this.scheduleTrustRefresh()
     }).catch((error: unknown) => {
       if (this.disposed || !this.requests.has(flow.id)) return
       if (flow.request.phase !== VerificationPhase.Cancelled) flow.error = errorMessage(error, 'Verification failed.')
@@ -789,9 +979,11 @@ export class MatrixVerificationService {
     return {
       phase: VerificationPhase[request.phase] ?? String(request.phase),
       selfVerification: request.isSelfVerification,
+      hasTransactionId: Boolean(request.transactionId),
       hasOtherDeviceId: Boolean(request.otherDeviceId),
       hasRoomId: Boolean(request.roomId),
       initiatedByMe: request.initiatedByMe,
+      listenerAttached: this.attached,
       timeoutMs: request.timeout,
       expired: request.cancellationCode === 'm.timeout',
       ...(request.cancellationCode ? { cancellationCode: request.cancellationCode } : {}),
@@ -803,9 +995,11 @@ export class MatrixVerificationService {
       direction: flow.direction,
       phase: VerificationPhase[flow.request.phase] ?? String(flow.request.phase),
       selfVerification: flow.request.isSelfVerification,
+      hasTransactionId: Boolean(flow.request.transactionId),
       hasOtherDeviceId: Boolean(flow.request.otherDeviceId),
       hasRoomId: Boolean(flow.request.roomId),
       sasVisible: Boolean(flow.sasCallbacks),
+      listenerAttached: this.attached,
       timeoutMs: flow.request.timeout,
       expired: flow.request.cancellationCode === 'm.timeout',
       ...(flow.request.cancellationCode ? { cancellationCode: flow.request.cancellationCode } : {}),
@@ -819,8 +1013,11 @@ export class MatrixVerificationService {
 
   private toView(flow: FlowRecord): VerificationFlowView {
     const sas = flow.sasCallbacks?.sas
+    const dedupeKey = this.buildDedupeKey(flow.request)
+    const requestKey = dedupeKey ? stableRequestHash(dedupeKey) : flow.id
     return {
       id: flow.id,
+      requestKey,
       direction: flow.direction,
       phase: flow.request.phase,
       otherUserId: flow.request.otherUserId,

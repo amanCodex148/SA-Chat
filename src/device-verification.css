@@ -75,8 +75,10 @@
 .verification-footer svg { flex: none; margin-top: 1px; }
 .verification-footer span { font-size: 9px; line-height: 1.5; }
 .verification-account-actions { display: flex; flex-wrap: wrap; gap: 7px; margin: 10px 0 14px; }
-.verification-header-button { display: grid; width: 32px; height: 32px; flex: none; place-items: center; border: 1px solid transparent; border-radius: 9px; background: transparent; cursor: pointer; }
+.verification-header-button { position: relative; display: grid; width: 32px; height: 32px; flex: none; place-items: center; border: 1px solid transparent; border-radius: 9px; background: transparent; cursor: pointer; }
 .verification-header-button:hover { background: #ffffff0b; border-color: #ffffff16; }
+.verification-header-button.has-incoming { border-color: #748c6866; background: #748c681c; }
+.verification-header-badge { position: absolute; top: 1px; right: 1px; min-width: 14px; height: 14px; padding: 0 3px; border-radius: 999px; background: #96bb8b; color: #050605; font-size: 9px; font-weight: 700; line-height: 14px; text-align: center; pointer-events: none; }
 .setup-modal { width: min(560px, 100%); }
 .security-setup-status { display: grid; gap: 8px; padding: 12px; border: 1px solid #252925; border-radius: 10px; background: #090b09; }
 .security-setup-status > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: #bdbdbd; font-size: 10px; }

@@ -126,6 +126,24 @@ function makeRoom({ encrypted = true, myMembership = 'join', peerMembership = 'j
     hasEncryptionStateEvent: () => encrypted,
     getMyMembership: () => myMembership,
     getMember: () => ({ membership: peerMembership }),
+
+    getJoinedMembers: () => [
+      ...(myMembership === 'join'
+        ? [{
+            userId: ownUserId,
+            name: 'Alice',
+            membership: 'join',
+          }]
+        : []),
+
+      ...(peerMembership === 'join'
+        ? [{
+            userId: peerUserId,
+            name: 'Bob',
+            membership: 'join',
+          }]
+        : []),
+    ],
   }
 }
 
@@ -991,4 +1009,459 @@ test('P3.2-E5: transitioned wrapper during reconciliation does not disturb activ
 test('P3.2-E5: App.tsx syncListener isolates verification reconciliation failures from SyncApi loop', () => {
   const appSource = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8')
   assert.match(appSource, /try\s*\{\s*verificationService\?\.reconcileInProgressRequests\(\)\s*\}\s*catch\s*\(error\)\s*\{\s*console\.warn\('\[SA Chat verification\] sync-reconcile-error'/)
+})
+
+// ── Room-level E2EE Security Summary regression tests ──────────────────────
+
+function createRoomSummaryHarness({
+  room = makeRoom(),
+  devicesByUser,
+  deviceStatus,
+  userStatus,
+  getUserDeviceInfoError,
+} = {}) {
+  const harness = createHarness({ room })
+  const { crypto, service } = harness
+
+  if (getUserDeviceInfoError) {
+    crypto.getUserDeviceInfo = async () => { throw getUserDeviceInfoError }
+  } else if (devicesByUser) {
+    crypto.getUserDeviceInfo = async (userIds) =>
+      new Map(userIds.map((id) => [id, devicesByUser.get(id) ?? new Map()]))
+  }
+  if (deviceStatus) {
+    crypto.getDeviceVerificationStatus = deviceStatus
+  }
+  if (userStatus) {
+    crypto.getUserVerificationStatus = userStatus
+  }
+
+  service.setObservedUsers([ownUserId, peerUserId])
+  return harness
+}
+
+function makeVerifiedStatus() {
+  return {
+    blocked: false,
+    localVerified: true,
+    crossSigningVerified: true,
+    signedByOwner: true,
+    isVerified: () => true,
+  }
+}
+
+function makeUnverifiedStatus() {
+  return {
+    blocked: false,
+    localVerified: false,
+    crossSigningVerified: false,
+    signedByOwner: false,
+    isVerified: () => false,
+  }
+}
+
+function makeBlockedStatus() {
+  return {
+    blocked: true,
+    localVerified: false,
+    crossSigningVerified: false,
+    signedByOwner: false,
+    isVerified: () => false,
+  }
+}
+
+test('getRoomSecuritySummary: all joined members devices verified -> verified', async (t) => {
+  const { service } = createRoomSummaryHarness({
+    deviceStatus: async () => makeVerifiedStatus(),
+  })
+  t.after(() => service.dispose())
+  await service.refreshDevices()
+
+  const summary = service.getRoomSecuritySummary('!dm:example.test')
+  assert.ok(summary)
+  assert.equal(summary.encrypted, true)
+  assert.equal(summary.memberCount, 2)
+  assert.equal(summary.overallStatus, 'verified')
+  assert.equal(summary.verifiedDeviceCount, 3)
+  assert.equal(summary.unverifiedDeviceCount, 0)
+  assert.equal(summary.pendingDeviceCount, 0)
+  assert.equal(summary.failedDeviceCount, 0)
+  assert.equal(summary.blockedDeviceCount, 0)
+  assert.equal(summary.unknownDeviceCount, 0)
+  for (const member of summary.members) {
+    assert.equal(member.loadState, 'loaded')
+    assert.equal(member.hasUnverifiedDevices, false)
+    assert.equal(member.hasChangedIdentity, false)
+  }
+})
+
+test('getRoomSecuritySummary: one or more unverified devices -> unverified', async (t) => {
+  const { service } = createRoomSummaryHarness({
+    deviceStatus: async (_userId, deviceId) =>
+      deviceId === 'DEVICE_B' ? makeUnverifiedStatus() : makeVerifiedStatus(),
+  })
+  t.after(() => service.dispose())
+  await service.refreshDevices()
+
+  const summary = service.getRoomSecuritySummary('!dm:example.test')
+  assert.ok(summary)
+  assert.equal(summary.overallStatus, 'unverified')
+  assert.equal(summary.verifiedDeviceCount, 2)
+  assert.equal(summary.unverifiedDeviceCount, 1)
+  const own = summary.members.find((m) => m.userId === ownUserId)
+  const peer = summary.members.find((m) => m.userId === peerUserId)
+  assert.equal(own.hasUnverifiedDevices, false)
+  assert.equal(peer.hasUnverifiedDevices, true)
+  assert.equal(peer.devices[0].status, 'unverified')
+})
+
+test('getRoomSecuritySummary: pending verification flow -> unverified', async (t) => {
+  const { service, client } = createRoomSummaryHarness({
+    deviceStatus: async (_userId, deviceId) =>
+      deviceId === 'DEVICE_B' ? makeUnverifiedStatus() : makeVerifiedStatus(),
+  })
+  t.after(() => service.dispose())
+  await service.refreshDevices()
+
+  client.emit(
+    CryptoEvent.VerificationRequestReceived,
+    new FakeRequest({ otherUserId: peerUserId, otherDeviceId: 'DEVICE_B', transactionId: 'pending-room-txn' }),
+  )
+
+  const summary = service.getRoomSecuritySummary('!dm:example.test')
+  assert.ok(summary)
+  assert.equal(summary.overallStatus, 'unverified')
+  assert.equal(summary.verifiedDeviceCount, 2)
+  assert.equal(summary.pendingDeviceCount, 1)
+  assert.equal(summary.unverifiedDeviceCount, 0)
+  const peer = summary.members.find((m) => m.userId === peerUserId)
+  assert.equal(peer.hasUnverifiedDevices, true)
+  assert.equal(peer.devices[0].status, 'pending')
+})
+
+test('getRoomSecuritySummary: device information still loading -> unknown', async (t) => {
+  let resolveDevices
+  let markDevicesRequested
+  const devicesRequested = new Promise((resolve) => { markDevicesRequested = resolve })
+  const { service, crypto } = createRoomSummaryHarness()
+  t.after(() => service.dispose())
+  crypto.getUserDeviceInfo = () => new Promise((resolve) => {
+    resolveDevices = resolve
+    markDevicesRequested()
+  })
+
+  const refreshPromise = service.refreshDevices()
+  await devicesRequested
+  const summary = service.getRoomSecuritySummary('!dm:example.test')
+  assert.ok(summary)
+  assert.equal(summary.overallStatus, 'unknown')
+  for (const member of summary.members) {
+    assert.equal(member.loadState, 'loading')
+    assert.equal(member.hasUnverifiedDevices, null)
+  }
+
+  resolveDevices(new Map())
+  await refreshPromise
+})
+
+test('getRoomSecuritySummary: device information error -> unknown', async (t) => {
+  const { service } = createRoomSummaryHarness({
+    getUserDeviceInfoError: new Error('network error'),
+  })
+  t.after(() => service.dispose())
+  await service.refreshDevices()
+
+  const summary = service.getRoomSecuritySummary('!dm:example.test')
+  assert.ok(summary)
+  assert.equal(summary.overallStatus, 'unknown')
+  for (const member of summary.members) {
+    assert.equal(member.loadState, 'error')
+    assert.equal(member.hasUnverifiedDevices, null)
+  }
+})
+
+test('getRoomSecuritySummary: participant with no active devices -> unknown', async (t) => {
+  const devicesByUser = new Map([
+    [ownUserId, new Map([[ownDeviceId, { deviceId: ownDeviceId, displayName: 'Laptop' }]])],
+    [peerUserId, new Map()],
+  ])
+  const { service } = createRoomSummaryHarness({
+    devicesByUser,
+    deviceStatus: async () => makeVerifiedStatus(),
+  })
+  t.after(() => service.dispose())
+  await service.refreshDevices()
+
+  const summary = service.getRoomSecuritySummary('!dm:example.test')
+  assert.ok(summary)
+  assert.equal(summary.overallStatus, 'unknown')
+  const own = summary.members.find((m) => m.userId === ownUserId)
+  const peer = summary.members.find((m) => m.userId === peerUserId)
+  assert.equal(own.loadState, 'loaded')
+  assert.equal(own.hasUnverifiedDevices, false)
+  assert.equal(peer.loadState, 'empty')
+  assert.equal(peer.hasUnverifiedDevices, null)
+})
+
+test('getRoomSecuritySummary: blocked device -> warning', async (t) => {
+  const { service } = createRoomSummaryHarness({
+    deviceStatus: async (_userId, deviceId) =>
+      deviceId === 'DEVICE_B' ? makeBlockedStatus() : makeVerifiedStatus(),
+  })
+  t.after(() => service.dispose())
+  await service.refreshDevices()
+
+  const summary = service.getRoomSecuritySummary('!dm:example.test')
+  assert.ok(summary)
+  assert.equal(summary.overallStatus, 'warning')
+  assert.equal(summary.blockedDeviceCount, 1)
+  assert.equal(summary.verifiedDeviceCount, 2)
+  const peer = summary.members.find((m) => m.userId === peerUserId)
+  assert.equal(peer.hasUnverifiedDevices, true)
+  assert.equal(peer.devices[0].status, 'blocked')
+})
+
+test('getRoomSecuritySummary: changed participant identity -> warning', async (t) => {
+  const { service } = createRoomSummaryHarness({
+    deviceStatus: async () => makeVerifiedStatus(),
+    userStatus: async (userId) => ({
+      known: true,
+      isVerified: () => true,
+      isCrossSigningVerified: () => true,
+      wasCrossSigningVerified: () => true,
+      needsUserApproval: userId === peerUserId,
+    }),
+  })
+  t.after(() => service.dispose())
+  await service.refreshDevices()
+
+  const summary = service.getRoomSecuritySummary('!dm:example.test')
+  assert.ok(summary)
+  assert.equal(summary.overallStatus, 'warning')
+  const peer = summary.members.find((m) => m.userId === peerUserId)
+  assert.equal(peer.hasChangedIdentity, true)
+})
+
+test('getRoomSecuritySummary: failed verification attempt -> warning', async (t) => {
+  const { service, client } = createRoomSummaryHarness({
+    deviceStatus: async (_userId, deviceId) =>
+      deviceId === 'DEVICE_B' ? makeUnverifiedStatus() : makeVerifiedStatus(),
+  })
+  t.after(() => service.dispose())
+  await service.refreshDevices()
+
+  const request = new FakeRequest({ otherUserId: peerUserId, otherDeviceId: 'DEVICE_B', transactionId: 'fail-room-txn' })
+  request.accept = async () => { throw new Error('accept failed') }
+  client.emit(CryptoEvent.VerificationRequestReceived, request)
+  const id = service.getSnapshot().flows[0].id
+  await service.acceptRequest(id)
+
+  const summary = service.getRoomSecuritySummary('!dm:example.test')
+  assert.ok(summary)
+  assert.equal(summary.overallStatus, 'warning')
+  assert.equal(summary.failedDeviceCount, 1)
+  const peer = summary.members.find((m) => m.userId === peerUserId)
+  assert.equal(peer.hasUnverifiedDevices, true)
+  assert.equal(peer.devices[0].status, 'failed')
+})
+
+test('getRoomSecuritySummary: unencrypted room -> unknown', async (t) => {
+  const { service } = createRoomSummaryHarness({
+    room: makeRoom({ encrypted: false }),
+    deviceStatus: async () => makeVerifiedStatus(),
+  })
+  t.after(() => service.dispose())
+  await service.refreshDevices()
+
+  const summary = service.getRoomSecuritySummary('!dm:example.test')
+  assert.ok(summary)
+  assert.equal(summary.encrypted, false)
+  assert.equal(summary.overallStatus, 'unknown')
+})
+
+test('getRoomSecuritySummary: missing room -> null', (t) => {
+  const { service } = createRoomSummaryHarness({ room: null })
+  t.after(() => service.dispose())
+
+  assert.equal(service.getRoomSecuritySummary('!nonexistent:example.test'), null)
+})
+
+test('getRoomSecuritySummary: multiple participants with mixed device trust states', async (t) => {
+  const devicesByUser = new Map([
+    [ownUserId, new Map([
+      [ownDeviceId, { deviceId: ownDeviceId, displayName: 'Laptop' }],
+      ['DEVICE_C', { deviceId: 'DEVICE_C', displayName: 'Phone' }],
+    ])],
+    [peerUserId, new Map([
+      ['DEVICE_B', { deviceId: 'DEVICE_B', displayName: 'Bob Laptop' }],
+      ['DEVICE_D', { deviceId: 'DEVICE_D', displayName: 'Bob Tablet' }],
+    ])],
+  ])
+  const { service } = createRoomSummaryHarness({
+    devicesByUser,
+    deviceStatus: async (_userId, deviceId) => {
+      if (deviceId === ownDeviceId || deviceId === 'DEVICE_B') return makeVerifiedStatus()
+      if (deviceId === 'DEVICE_C') return makeUnverifiedStatus()
+      return null
+    },
+  })
+  t.after(() => service.dispose())
+  await service.refreshDevices()
+
+  const summary = service.getRoomSecuritySummary('!dm:example.test')
+  assert.ok(summary)
+  assert.equal(summary.overallStatus, 'unknown')
+  assert.equal(summary.verifiedDeviceCount, 2)
+  assert.equal(summary.unverifiedDeviceCount, 1)
+  assert.equal(summary.unknownDeviceCount, 1)
+  assert.equal(summary.blockedDeviceCount, 0)
+  assert.equal(summary.failedDeviceCount, 0)
+  assert.equal(summary.pendingDeviceCount, 0)
+  const own = summary.members.find((m) => m.userId === ownUserId)
+  const peer = summary.members.find((m) => m.userId === peerUserId)
+  assert.equal(own.hasUnverifiedDevices, true)
+  assert.equal(peer.hasUnverifiedDevices, true)
+  assert.equal(peer.devices.find((d) => d.deviceId === 'DEVICE_B').status, 'verified')
+  assert.equal(peer.devices.find((d) => d.deviceId === 'DEVICE_D').status, 'unknown')
+})
+
+test('getRoomSecuritySummary: failed attempt followed by active attempt -> pending/unverified', async (t) => {
+  const { service, client } = createRoomSummaryHarness({
+    deviceStatus: async (_userId, deviceId) =>
+      deviceId === 'DEVICE_B' ? makeUnverifiedStatus() : makeVerifiedStatus(),
+  })
+  t.after(() => service.dispose())
+  await service.refreshDevices()
+
+  const failedReq = new FakeRequest({ otherUserId: peerUserId, otherDeviceId: 'DEVICE_B', transactionId: 'hist-fail-1' })
+  failedReq.accept = async () => { throw new Error('accept failed') }
+  client.emit(CryptoEvent.VerificationRequestReceived, failedReq)
+  await service.acceptRequest(service.getSnapshot().flows[0].id)
+
+  const retryReq = new FakeRequest({ otherUserId: peerUserId, otherDeviceId: 'DEVICE_B', transactionId: 'hist-retry-2' })
+  client.emit(CryptoEvent.VerificationRequestReceived, retryReq)
+
+  const summary = service.getRoomSecuritySummary('!dm:example.test')
+  assert.ok(summary)
+  assert.equal(summary.overallStatus, 'unverified')
+  assert.equal(summary.failedDeviceCount, 0)
+  assert.equal(summary.pendingDeviceCount, 1)
+  const peer = summary.members.find((m) => m.userId === peerUserId)
+  assert.equal(peer.devices[0].status, 'pending')
+})
+
+test('getRoomSecuritySummary: failed attempt followed by successful verification -> verified', async (t) => {
+  let verified = false
+  const { service, client } = createRoomSummaryHarness({
+    deviceStatus: async (_userId, deviceId) =>
+      deviceId === 'DEVICE_B' && !verified ? makeUnverifiedStatus() : makeVerifiedStatus(),
+  })
+  t.after(() => service.dispose())
+  await service.refreshDevices()
+
+  const failedReq = new FakeRequest({ otherUserId: peerUserId, otherDeviceId: 'DEVICE_B', transactionId: 'fail-then-ok-1' })
+  failedReq.accept = async () => { throw new Error('accept failed') }
+  client.emit(CryptoEvent.VerificationRequestReceived, failedReq)
+  await service.acceptRequest(service.getSnapshot().flows[0].id)
+
+  const okReq = new FakeRequest({ otherUserId: peerUserId, otherDeviceId: 'DEVICE_B', transactionId: 'fail-then-ok-2', phase: VerificationPhase.Done })
+  client.emit(CryptoEvent.VerificationRequestReceived, okReq)
+  verified = true
+  await service.refreshDevices()
+
+  const summary = service.getRoomSecuritySummary('!dm:example.test')
+  assert.ok(summary)
+  assert.equal(summary.overallStatus, 'verified')
+  assert.equal(summary.failedDeviceCount, 0)
+  assert.equal(summary.verifiedDeviceCount, 3)
+})
+
+test('getRoomSecuritySummary: user cancellation remains unverified, not failed', async (t) => {
+  const { service, client } = createRoomSummaryHarness({
+    deviceStatus: async (_userId, deviceId) =>
+      deviceId === 'DEVICE_B' ? makeUnverifiedStatus() : makeVerifiedStatus(),
+  })
+  t.after(() => service.dispose())
+  await service.refreshDevices()
+
+  const req = new FakeRequest({ otherUserId: peerUserId, otherDeviceId: 'DEVICE_B', transactionId: 'cancel-txn-1' })
+  client.emit(CryptoEvent.VerificationRequestReceived, req)
+  await service.rejectRequest(service.getSnapshot().flows[0].id)
+
+  const summary = service.getRoomSecuritySummary('!dm:example.test')
+  assert.ok(summary)
+  assert.equal(summary.overallStatus, 'unverified')
+  assert.equal(summary.failedDeviceCount, 0)
+  assert.equal(summary.unverifiedDeviceCount, 1)
+  const peer = summary.members.find((m) => m.userId === peerUserId)
+  assert.equal(peer.devices[0].status, 'unverified')
+})
+
+test('getRoomSecuritySummary: timeout remains unverified with expiration reason', async (t) => {
+  const { service, client } = createRoomSummaryHarness({
+    deviceStatus: async (_userId, deviceId) =>
+      deviceId === 'DEVICE_B' ? makeUnverifiedStatus() : makeVerifiedStatus(),
+  })
+  t.after(() => service.dispose())
+  await service.refreshDevices()
+
+  const req = new FakeRequest({ otherUserId: peerUserId, otherDeviceId: 'DEVICE_B', transactionId: 'timeout-txn-1' })
+  client.emit(CryptoEvent.VerificationRequestReceived, req)
+  req.expire()
+
+  const summary = service.getRoomSecuritySummary('!dm:example.test')
+  assert.ok(summary)
+  assert.equal(summary.overallStatus, 'unverified')
+  assert.equal(summary.failedDeviceCount, 0)
+  const peer = summary.members.find((m) => m.userId === peerUserId)
+  assert.equal(peer.devices[0].status, 'unverified')
+  assert.match(peer.devices[0].trustReason, /expired/i)
+})
+
+test('getRoomSecuritySummary: SAS mismatch remains unverified with mismatch reason', async (t) => {
+  const { service, client } = createRoomSummaryHarness({
+    deviceStatus: async (_userId, deviceId) =>
+      deviceId === 'DEVICE_B' ? makeUnverifiedStatus() : makeVerifiedStatus(),
+  })
+  t.after(() => service.dispose())
+  await service.refreshDevices()
+
+  const req = new FakeRequest({ otherUserId: peerUserId, otherDeviceId: 'DEVICE_B', transactionId: 'mismatch-txn-1' })
+  client.emit(CryptoEvent.VerificationRequestReceived, req)
+  req.phase = VerificationPhase.Cancelled
+  req.cancellationCode = 'm.mismatched_sas'
+  req.emit(VerificationRequestEvent.Change)
+
+  const summary = service.getRoomSecuritySummary('!dm:example.test')
+  assert.ok(summary)
+  assert.equal(summary.overallStatus, 'unverified')
+  assert.equal(summary.failedDeviceCount, 0)
+  const peer = summary.members.find((m) => m.userId === peerUserId)
+  assert.equal(peer.devices[0].status, 'unverified')
+  assert.match(peer.devices[0].trustReason, /did not match/i)
+})
+
+test('getRoomSecuritySummary: multiple historical requests use most recent flow', async (t) => {
+  const { service, client } = createRoomSummaryHarness({
+    deviceStatus: async (_userId, deviceId) =>
+      deviceId === 'DEVICE_B' ? makeUnverifiedStatus() : makeVerifiedStatus(),
+  })
+  t.after(() => service.dispose())
+  await service.refreshDevices()
+
+  const oldFail = new FakeRequest({ otherUserId: peerUserId, otherDeviceId: 'DEVICE_B', transactionId: 'multi-1' })
+  oldFail.accept = async () => { throw new Error('old accept failure') }
+  client.emit(CryptoEvent.VerificationRequestReceived, oldFail)
+  await service.acceptRequest(service.getSnapshot().flows[0].id)
+
+  const laterCancel = new FakeRequest({ otherUserId: peerUserId, otherDeviceId: 'DEVICE_B', transactionId: 'multi-2' })
+  client.emit(CryptoEvent.VerificationRequestReceived, laterCancel)
+  await service.rejectRequest(service.getSnapshot().flows[1].id)
+
+  const summary = service.getRoomSecuritySummary('!dm:example.test')
+  assert.ok(summary)
+  assert.equal(summary.overallStatus, 'unverified')
+  assert.equal(summary.failedDeviceCount, 0)
+  const peer = summary.members.find((m) => m.userId === peerUserId)
+  assert.equal(peer.devices[0].status, 'unverified')
 })

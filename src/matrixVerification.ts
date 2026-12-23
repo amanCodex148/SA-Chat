@@ -40,6 +40,51 @@ export type VerificationFlowView = {
 
 export type DeviceTrust = 'verified' | 'unverified' | 'blocked' | 'unknown'
 
+export type RoomDeviceTrustStatus = 'verified' | 'unverified' | 'pending' | 'failed' | 'blocked' | 'unknown'
+
+export type RoomDeviceSummary = {
+  userId: string
+  deviceId: string
+  displayName?: string
+  platform?: string
+  lastSeenIp?: string
+  lastSeenTs?: number
+  isCurrent: boolean
+  status: RoomDeviceTrustStatus
+  trustReason: string
+  locallyVerified: boolean
+  crossSigningVerified: boolean
+  signedByOwner: boolean
+}
+
+export type RoomMemberSecurityView = {
+  userId: string
+  displayName: string
+  membership: string
+  isSelf: boolean
+  trust: UserTrustView | null
+  loadState: DeviceLoadState
+  error?: string
+  devices: RoomDeviceSummary[]
+  hasUnverifiedDevices: boolean | null
+  hasChangedIdentity: boolean
+}
+
+export type RoomSecuritySummary = {
+  roomId: string
+  displayName: string
+  encrypted: boolean
+  memberCount: number
+  verifiedDeviceCount: number
+  unverifiedDeviceCount: number
+  pendingDeviceCount: number
+  failedDeviceCount: number
+  blockedDeviceCount: number
+  unknownDeviceCount: number
+  overallStatus: 'verified' | 'unverified' | 'warning' | 'unknown'
+  members: RoomMemberSecurityView[]
+}
+
 export type DeviceView = {
   userId: string
   deviceId: string
@@ -870,6 +915,194 @@ export class MatrixVerificationService {
       secretStorageReady: this.secretStorageReady,
       identityExists: this.identityExists,
       secureTransport: this.secureContext(),
+    }
+  }
+
+  /**
+   * Derive an authoritative per-room security summary from Matrix room state,
+   * cross-signing trust, device verification status, and active verification flows.
+   * Never classifies an unknown device as verified.
+   */
+  getRoomSecuritySummary(roomId: string): RoomSecuritySummary | null {
+    const room = this.client.getRoom(roomId)
+    if (!room) return null
+    const encrypted = room.hasEncryptionStateEvent()
+    const joinedMembers = room.getJoinedMembers()
+    const flows = [...this.requests.values()]
+    const usersById = new Map(this.users.map((u) => [u.userId, u]))
+
+    let verifiedDeviceCount = 0
+    let unverifiedDeviceCount = 0
+    let pendingDeviceCount = 0
+    let failedDeviceCount = 0
+    let blockedDeviceCount = 0
+    let unknownDeviceCount = 0
+    let anyChangedIdentity = false
+
+    const members: RoomMemberSecurityView[] = joinedMembers.map((member) => {
+      const userEntry = usersById.get(member.userId)
+      const trust = userEntry?.trust ?? null
+      const loadState: DeviceLoadState = userEntry?.loadState ?? 'idle'
+      const hasChangedIdentity = Boolean(trust?.needsUserApproval)
+      if (hasChangedIdentity) anyChangedIdentity = true
+
+      const devices: RoomDeviceSummary[] = (userEntry?.devices ?? []).map((device) => {
+        // Historical-failure policy:
+        // - Active (non-completed, non-errored, non-cancelled, non-timed-out) flow wins (`pending`).
+        // - Otherwise, inspect flows matching (userId, deviceId) in reverse chronological order
+        //   (most recently tracked flow wins) so an old failure never overrides a newer attempt
+        //   or a later completed verification.
+        // - Ordinary user cancellation, timeout, and SAS mismatch remain `unverified` (not `failed`).
+        const deviceFlows = flows.filter(
+          (f) =>
+            f.request.otherUserId === device.userId
+            && (!f.request.otherDeviceId || f.request.otherDeviceId === device.deviceId),
+        )
+        const activeFlow = [...deviceFlows].reverse().find(
+          (f) =>
+            !f.completed
+            && !f.error
+            && f.request.phase !== VerificationPhase.Done
+            && f.request.phase !== VerificationPhase.Cancelled
+            && f.request.timeout !== 0,
+        )
+        const exactDeviceFlows = deviceFlows.filter((f) => f.request.otherDeviceId === device.deviceId)
+        const latestExactFlow = !activeFlow && exactDeviceFlows.length > 0
+          ? exactDeviceFlows[exactDeviceFlows.length - 1]
+          : undefined
+        const cancelledFlow =
+          latestExactFlow?.request.phase === VerificationPhase.Cancelled
+            ? latestExactFlow
+            : undefined
+        const failedFlow =
+          latestExactFlow
+          && Boolean(latestExactFlow.error)
+          && !latestExactFlow.completed
+          && latestExactFlow.request.phase !== VerificationPhase.Done
+          && latestExactFlow.request.phase !== VerificationPhase.Cancelled
+            ? latestExactFlow
+            : undefined
+
+        let status: RoomDeviceTrustStatus
+        let trustReason: string
+        if (device.trust === 'blocked') {
+          status = 'blocked'
+          trustReason = 'Blocked locally on this device.'
+        } else if (device.trust === 'verified') {
+          status = 'verified'
+          trustReason = device.crossSigningVerified
+            ? 'Verified through valid Matrix cross-signing signatures.'
+            : device.locallyVerified
+              ? 'Verified locally on this device.'
+              : 'Verified by Matrix Crypto.'
+        } else if (activeFlow) {
+          status = 'pending'
+          trustReason = 'Interactive verification is currently in progress.'
+        } else if (failedFlow) {
+          status = 'failed'
+          trustReason = failedFlow.error || 'Verification attempt failed.'
+        } else if (device.trust === 'unknown') {
+          status = 'unknown'
+          trustReason = 'Verification status could not be determined from Matrix Crypto.'
+        } else {
+          status = 'unverified'
+
+          if (cancelledFlow) {
+            trustReason = this.cancellationMessage(cancelledFlow.request)
+          } else if (device.isCurrent && !device.crossSigningVerified) {
+            trustReason = 'This current session is not yet verified by your account’s cross-signing key.'
+          } else if (device.signedByOwner) {
+            trustReason = 'Signed by account owner, but full cross-signing verification is not established.'
+          } else {
+            trustReason = 'No trusted cross-signing or local verification signature found.'
+          }
+        }
+
+        if (status === 'verified') verifiedDeviceCount += 1
+        else if (status === 'unverified') unverifiedDeviceCount += 1
+        else if (status === 'pending') pendingDeviceCount += 1
+        else if (status === 'failed') failedDeviceCount += 1
+        else if (status === 'blocked') blockedDeviceCount += 1
+        else unknownDeviceCount += 1
+
+        return {
+          userId: device.userId,
+          deviceId: device.deviceId,
+          ...(device.displayName ? { displayName: device.displayName } : {}),
+          ...(device.platform ? { platform: device.platform } : {}),
+          ...(device.lastSeenIp ? { lastSeenIp: device.lastSeenIp } : {}),
+          ...(typeof device.lastSeenTs === 'number' ? { lastSeenTs: device.lastSeenTs } : {}),
+          isCurrent: device.isCurrent,
+          status,
+          trustReason,
+          locallyVerified: device.locallyVerified,
+          crossSigningVerified: device.crossSigningVerified,
+          signedByOwner: device.signedByOwner,
+        }
+      })
+
+      return {
+        userId: member.userId,
+        displayName: member.name || member.userId,
+
+        // getJoinedMembers() guarantees joined membership.
+        membership: member.membership ?? 'join',
+
+        isSelf: member.userId === this.ownUserId,
+        trust,
+        loadState,
+        ...(userEntry?.error ? { error: userEntry.error } : {}),
+        devices,
+        hasUnverifiedDevices:
+          loadState === 'loaded'
+            ? devices.some((d) => d.status !== 'verified')
+            : null,
+        hasChangedIdentity,
+      }
+    })
+
+    const totalDevices =
+      verifiedDeviceCount +
+      unverifiedDeviceCount +
+      pendingDeviceCount +
+      failedDeviceCount +
+      blockedDeviceCount +
+      unknownDeviceCount
+
+    const hasIncompleteDeviceData = members.some (
+      (member) => member.loadState !== 'loaded',
+    )
+
+    let overallStatus: RoomSecuritySummary['overallStatus']
+
+    if (anyChangedIdentity || blockedDeviceCount > 0 || failedDeviceCount > 0) {
+      overallStatus = 'warning'
+    } else if (
+      !encrypted ||
+      hasIncompleteDeviceData ||
+      totalDevices === 0 ||
+      unknownDeviceCount > 0
+    ) {
+      overallStatus = 'unknown'
+    } else if (unverifiedDeviceCount === 0 && pendingDeviceCount === 0 && verifiedDeviceCount === totalDevices) {
+      overallStatus = 'verified'
+    } else {
+      overallStatus = 'unverified'
+    }
+
+    return {
+      roomId: room.roomId,
+      displayName: room.name || room.roomId,
+      encrypted,
+      memberCount: joinedMembers.length,
+      verifiedDeviceCount,
+      unverifiedDeviceCount,
+      pendingDeviceCount,
+      failedDeviceCount,
+      blockedDeviceCount,
+      unknownDeviceCount,
+      overallStatus,
+      members,
     }
   }
 

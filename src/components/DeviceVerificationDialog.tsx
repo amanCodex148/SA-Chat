@@ -14,7 +14,7 @@ import {
   unhideRemoteDevice,
   type HiddenRemoteDeviceRecord,
 } from '../contactDevicePreferences'
-import type { DeviceView, MatrixVerificationSnapshot, VerificationFlowView } from '../matrixVerification'
+import type { DeviceView, MatrixVerificationSnapshot, RoomDeviceTrustStatus, RoomSecuritySummary, VerificationFlowView } from '../matrixVerification'
 import type { SecuritySetupStatus } from '../matrixSecuritySetup'
 
 type DialogPrompt =
@@ -49,6 +49,7 @@ type OpenDeviceMenu = {
 type Props = {
   open: boolean
   snapshot: MatrixVerificationSnapshot
+  roomSecuritySummary?: RoomSecuritySummary | null
   securitySetupStatus: SecuritySetupStatus | null
   sessionSummary?: SessionSummary
   ownUserId: string
@@ -119,9 +120,20 @@ function deviceTrustDetail(device: DeviceView) {
   return 'Verified by Matrix Crypto'
 }
 
+function roomDeviceStatusLabel(status: RoomDeviceTrustStatus) {
+  switch (status) {
+    case 'verified': return 'Verified'
+    case 'unverified': return 'Unverified'
+    case 'pending': return 'Verification pending'
+    case 'failed': return 'Verification failed'
+    case 'blocked': return 'Blocked'
+    case 'unknown': return 'Unknown / unavailable'
+  }
+}
+
 export function DeviceVerificationDialog(props: Props) {
   const {
-    open, snapshot, securitySetupStatus, sessionSummary, ownUserId, peerUserId, peerRoomId, availableContacts = [], initialTab, onSelectContact, connected, busy,
+    open, snapshot, roomSecuritySummary, securitySetupStatus, sessionSummary, ownUserId, peerUserId, peerRoomId, availableContacts = [], initialTab, onSelectContact, connected, busy,
     onClose, onRefresh, onOpenSecuritySetup, onOpenRecovery, onRequestOwn, onRequestDevice, onRequestPeer,
     onRenameDevice, onRevokeDevice, onRevokeOtherDevices,
     onAccept, onReject, onStartSas, onConfirmSas, onMismatchSas, onCancel, onDismiss,
@@ -631,6 +643,68 @@ export function DeviceVerificationDialog(props: Props) {
       </div>}
 
       {activeTab === 'contact' && <div className="verification-device-section">
+        {roomSecuritySummary && (
+          <div className="security-setup-status room-security-summary" aria-label="Conversation security overview">
+            <div>
+              <span>Conversation room ID</span>
+              <strong><code>{roomSecuritySummary.roomId}</code></strong>
+            </div>
+            <div>
+              <span>Encryption</span>
+              <strong className={roomSecuritySummary.encrypted ? 'is-ready' : ''}>
+                {roomSecuritySummary.encrypted ? 'Enabled (E2EE)' : 'Not encrypted'}
+              </strong>
+            </div>
+            <div>
+              <span>Participants</span>
+              <strong>{roomSecuritySummary.memberCount} member(s)</strong>
+            </div>
+            <div>
+              <span>Device trust summary</span>
+              <strong>
+                {roomSecuritySummary.verifiedDeviceCount} verified · {roomSecuritySummary.unverifiedDeviceCount} unverified
+                {roomSecuritySummary.pendingDeviceCount > 0 ? ` · ${roomSecuritySummary.pendingDeviceCount} pending` : ''}
+                {roomSecuritySummary.failedDeviceCount > 0 ? ` · ${roomSecuritySummary.failedDeviceCount} failed` : ''}
+                {roomSecuritySummary.blockedDeviceCount > 0 ? ` · ${roomSecuritySummary.blockedDeviceCount} blocked` : ''}
+                {roomSecuritySummary.unknownDeviceCount > 0 ? ` · ${roomSecuritySummary.unknownDeviceCount} unknown` : ''}
+              </strong>
+            </div>
+            {roomSecuritySummary.overallStatus === 'warning' && (
+              <div className="verification-device-error" role="alert">
+                <span>One or more participant identities changed or devices are blocked/failed verification. Review carefully before trusting this conversation.</span>
+              </div>
+            )}
+            {roomSecuritySummary.members.length > 0 && (
+              <div className="verification-device-list" aria-label="Per-room member and device verification status">
+                {roomSecuritySummary.members.map((member) => (
+                  <div key={member.userId} className="verification-device-item">
+                    <div className="verification-section-heading">
+                      <div>
+                        <strong>{member.displayName}{member.isSelf ? ' (You)' : ''}</strong>
+                        <small><code>{member.userId}</code> · {member.devices.length} device(s){member.hasChangedIdentity ? ' · Identity changed' : member.hasUnverifiedDevices === true ? ' · Has unverified devices' : member.hasUnverifiedDevices === false && member.loadState === 'loaded' ? ' · All devices verified' : member.loadState === 'error' ? ' · Device trust unavailable' : member.loadState === 'empty' ? ' · No active devices' : ' · Device trust loading'}</small>
+                      </div>
+                    </div>
+                    {member.devices.map((device) => (
+                      <div key={`${device.userId}:${device.deviceId}`} className={`verification-device-row verification-trust-${device.status === 'pending' || device.status === 'failed' ? 'unverified' : device.status}`}>
+                        <span className="verification-device-icon"><Smartphone size={14}/></span>
+                        <span className="verification-device-copy">
+                          <strong>{device.displayName || (device.isCurrent ? 'This device' : 'Matrix device')}</strong>
+                          <small className="verification-device-meta"><code>{device.deviceId}</code>{device.isCurrent ? ' · This device' : ''}{device.lastSeenTs ? ` · Last active ${new Date(device.lastSeenTs).toLocaleString()}` : ''}</small>
+                        </span>
+                        <span className="verification-device-status">
+                          <span>
+                            <strong>{roomDeviceStatusLabel(device.status)}</strong>
+                            <small>{device.trustReason}</small>
+                          </span>
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         <div className="verification-section-heading">
           <div>
             <h3>Conversation contact</h3>
@@ -835,7 +909,7 @@ export function DeviceVerificationDialog(props: Props) {
         )}
 
         {effectivePeerRoomId && <button type="button" className="chat-header-action verification-own-request" disabled={!actionsEnabled || !canVerifyPeer || Boolean(peer?.trust?.crossSigningVerified && !peer.trust.needsUserApproval)} onClick={() => { if (effectivePeerUserId) { setActiveTab('requests'); onRequestPeer(effectivePeerUserId, effectivePeerRoomId) } }}>
-          {peer?.trust?.needsUserApproval ? 'Re-verify changed identity' : peer?.trust?.crossSigningVerified ? 'Identity verified' : 'Verify this person in this encrypted chat'}
+          {peer?.trust?.needsUserApproval ? 'Re-verify changed identity' : peer?.trust?.crossSigningVerified ? (roomSecuritySummary?.unverifiedDeviceCount ? 'Cross-signing verified (unverified devices remain)' : 'Cross-signing identity verified') : 'Verify this person in this encrypted chat'}
         </button>}
       </div>}
 

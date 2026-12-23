@@ -1554,7 +1554,22 @@ export default function App() {
   }, [sessionIdentityKey, refreshRooms, startupRetryToken])
 
   useEffect(() => {
-    verificationServiceRef.current?.setObservedUsers([session?.userId, peerUserId, selectedVerificationContactId ?? undefined])
+    const activeMemberIds = active ? active.getJoinedMembers().map((member) => member.userId) : []
+    const activeFlowUserIds = verificationSnapshot.flows
+      .filter((flow) => (
+        !flow.completed
+        && flow.phase !== VerificationPhase.Done
+        && flow.phase !== VerificationPhase.Cancelled
+        && flow.timeoutMs !== 0
+      ))
+      .map((flow) => flow.otherUserId)
+    verificationServiceRef.current?.setObservedUsers([
+      session?.userId,
+      peerUserId,
+      selectedVerificationContactId ?? undefined,
+      ...activeMemberIds,
+      ...activeFlowUserIds,
+    ])
     if (client) {
       verificationServiceRef.current?.setObservedRooms(
         rooms
@@ -1562,7 +1577,7 @@ export default function App() {
           .map((room) => room.roomId),
       )
     }
-  }, [client, session?.userId, peerUserId, selectedVerificationContactId, rooms])
+  }, [client, active, session?.userId, peerUserId, selectedVerificationContactId, rooms, verificationSnapshot.flows])
 
   useEffect(() => {
     if (!client || !active || active.getMyMembership() !== 'join') { setMessages([]); setTypingParticipants([]); return }
@@ -2073,6 +2088,7 @@ export default function App() {
       const { createEncryptedDirectRoom } = await import('./matrixChat')
       const roomId = await createEncryptedDirectRoom(client, contact.user_id, contact.display_name || contact.user_id)
       refreshRooms(client)
+      void verificationServiceRef.current?.refreshDevices()
       activeRoomRef.current = roomId
       setEditingMessage(null); setReplyingTo(null); setChatSearch(''); setShowChatSearch(false); setShowEmojiPicker(false); setDraft(''); setSelectedMessages([]); setSelectingMessages(false)
       setShowNewChat(false); setQuery(''); setFoundUsers([]); setActiveId(roomId); setMessages([])
@@ -3041,6 +3057,7 @@ export default function App() {
     {showVerificationDialog && <DeviceVerificationDialog
       open={showVerificationDialog}
       snapshot={verificationSnapshot}
+      roomSecuritySummary={active ? verificationServiceRef.current?.getRoomSecuritySummary(active.roomId) ?? null : null}
       securitySetupStatus={securitySetupStatus}
       sessionSummary={{
         rememberMe: Boolean(session.rememberMe),

@@ -461,3 +461,39 @@ test('public/sw.js handles E2EE push events, muted rooms, deduplication, and not
   assert.equal(focused, true)
   assert.deepEqual({ ...clientMessages[0] }, { type: 'SA_CHAT_OPEN_CONVERSATION', roomId: '!room1:test', eventId: '$e1' })
 })
+
+test('P1-3: unregisterDeviceWebPush does not count failed removePusher calls and handles repeated cleanup safely', async () => {
+  const session = { homeserver: 'https://chat.example.test', userId: '@a:test', deviceId: 'DEV1' }
+  let unsubCalls = 0
+  const registration = {
+    pushManager: {
+      getSubscription: async () => ({
+        toJSON: () => ({ keys: { p256dh: 'pk-1' } }),
+        unsubscribe: async () => { unsubCalls += 1; return true },
+      }),
+    },
+  }
+  const failingClient = {
+    getPushers: async () => ({
+      pushers: [{ app_id: 'chat.sa.web', pushkey: 'pk-1', data: { device_id: 'DEV1' } }],
+    }),
+    removePusher: async () => { throw new Error('network down') },
+  }
+  const removed = await unregisterDeviceWebPush({
+    client: failingClient,
+    session,
+    appId: 'chat.sa.web',
+    registration,
+  })
+  assert.equal(removed, 0, 'failed removePusher must NOT increment removed count')
+  assert.equal(unsubCalls, 1)
+
+  // Repeated cleanup with client: null stays safe and returns 0
+  const second = await unregisterDeviceWebPush({
+    client: null,
+    session,
+    appId: 'chat.sa.web',
+    registration: { pushManager: { getSubscription: async () => null } },
+  })
+  assert.equal(second, 0)
+})

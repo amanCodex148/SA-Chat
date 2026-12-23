@@ -147,9 +147,14 @@ export class MatrixSecuritySetup {
       }
 
       status = await this.getStatus()
-      const hasBackupAlready = typeof crypto.getKeyBackupInfo === 'function'
-        ? Boolean(await crypto.getKeyBackupInfo().catch(() => null))
-        : false
+      let hasBackupAlready = false
+      if (typeof crypto.getKeyBackupInfo === 'function') {
+        try {
+          hasBackupAlready = Boolean(await crypto.getKeyBackupInfo())
+        } catch {
+          throw new Error('Could not verify whether an encrypted key backup already exists on the homeserver. Check your connection and try again; no new backup was created.')
+        }
+      }
       if (!status.secretStorageReady) {
         if (prompts.createPassphrase !== undefined && prompts.createPassphrase.trim().length < 12) {
           throw new Error('Choose an encryption recovery passphrase with at least 12 characters.')

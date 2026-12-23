@@ -125,6 +125,8 @@ def test_real_redis_pubsub_websocket_cleanup_and_no_duplicate_delivery(test_env,
     assert counts[f"user:{alice.id}"] == 0
     assert counts[f"user:{bob.id}"] == 0
 
+
+
     # Reconnect and retry same client_message_id -> idempotent ack, no duplicate delivery.
     with (
         client.websocket_connect("/api/v1/ws", headers={"Authorization": f"Bearer {alice_token}"}) as ws_alice,

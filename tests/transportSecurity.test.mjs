@@ -59,3 +59,12 @@ test('development builds isolate insecure LAN test mode strictly to explicit pri
   assert.equal(enableInsecureLanTestMode(true), false)
   assert.equal(isSecureOrTestContext(true), false)
 })
+
+test('P2-6: isPrivateLanHost recognizes bracketed IPv6 loopback/ULA/link-local and rejects public IPv6', () => {
+  assert.equal(isPrivateLanHost('[::1]'), true)
+  assert.equal(isPrivateLanHost('::1'), true)
+  assert.equal(isPrivateLanHost('[fd00::1]'), true)
+  assert.equal(isPrivateLanHost('[fe80::1]'), true)
+  assert.equal(isPrivateLanHost('[2001:db8::1]'), false)
+  assert.equal(isPrivateLanHost('2606:4700:4700::1111'), false)
+})

@@ -1,7 +1,7 @@
 import * as sdk from 'matrix-js-sdk'
 import { decryptAttachment, encryptAttachment } from 'matrix-encrypt-attachment'
 import type { IEncryptedFile } from 'matrix-encrypt-attachment'
-import { isSecureOrTestContext } from './transportSecurity.ts'
+import { isPrivateLanHost, isSecureOrTestContext } from './transportSecurity.ts'
 import { attachSecretStorageKeyStore, MatrixSecretStorageKeyStore, clearSecretStorageKeyStore } from './matrixSecretStorage.ts'
 import { clearScheduledMessages } from './scheduledMessages.ts'
 import {
@@ -51,11 +51,52 @@ export type SignInOptions = {
   createClientFn?: typeof sdk.createClient
 }
 
+export type SessionExpiredErrorOptions = {
+  softLogout?: boolean
+  errcode?: string
+  httpStatus?: number
+}
+
 export class SessionExpiredError extends Error {
-  constructor(message = 'Your SA Chat session expired. Please sign in again. Your conversations remain on the homeserver.') {
+  readonly softLogout: boolean
+  readonly errcode?: string
+  readonly httpStatus?: number
+  readonly data?: { soft_logout?: boolean; errcode?: string }
+
+  constructor(
+    message = 'Your SA Chat session expired. Please sign in again. Your conversations remain on the homeserver.',
+    options: SessionExpiredErrorOptions = {},
+  ) {
     super(message)
     this.name = 'SessionExpiredError'
+    this.softLogout = options.softLogout === true
+    this.errcode = typeof options.errcode === 'string' ? options.errcode : undefined
+    this.httpStatus = typeof options.httpStatus === 'number' ? options.httpStatus : undefined
+    this.data = {
+      ...(typeof options.softLogout === 'boolean' ? { soft_logout: options.softLogout } : {}),
+      ...(typeof options.errcode === 'string' ? { errcode: options.errcode } : {}),
+    }
   }
+}
+
+export function isSoftLogoutError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  if (error instanceof SessionExpiredError) return error.softLogout === true
+  const candidate = error as { softLogout?: unknown; data?: { soft_logout?: unknown } }
+  return candidate.softLogout === true || candidate.data?.soft_logout === true
+}
+
+export function toSessionExpiredError(error: unknown, fallbackMessage?: string): SessionExpiredError {
+  if (error instanceof SessionExpiredError) return error
+  const candidate = (error && typeof error === 'object')
+    ? error as { errcode?: unknown; httpStatus?: unknown; data?: { errcode?: unknown; soft_logout?: unknown } }
+    : undefined
+  const errcode = typeof candidate?.errcode === 'string'
+    ? candidate.errcode
+    : (typeof candidate?.data?.errcode === 'string' ? candidate.data.errcode : undefined)
+  const httpStatus = typeof candidate?.httpStatus === 'number' ? candidate.httpStatus : undefined
+  const softLogout = typeof candidate?.data?.soft_logout === 'boolean' ? candidate.data.soft_logout : undefined
+  return new SessionExpiredError(fallbackMessage, { softLogout, errcode, httpStatus })
 }
 
 export function isSessionExpiredError(error: unknown): boolean {
@@ -65,6 +106,9 @@ export function isSessionExpiredError(error: unknown): boolean {
   const errcode = candidate.errcode ?? candidate.data?.errcode
   return errcode === 'M_UNKNOWN_TOKEN' || errcode === 'M_USER_DEACTIVATED' || candidate.httpStatus === 401
 }
+
+const terminatedClients = new WeakSet<sdk.MatrixClient>()
+const latestClientSessions = new WeakMap<sdk.MatrixClient, MatrixSession>()
 
 export type ConnectMatrixOptions = {
   coordinator?: MatrixTabCoordinator
@@ -197,8 +241,26 @@ function requireSecureContext() {
   }
 }
 
+export function validateMatrixBaseUrl(url: string, options: { requireHttps?: boolean } = {}): string {
+  const trimmed = url.trim().replace(/\/$/, '')
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new Error('Matrix homeserver URL is invalid.')
+  }
+  if (parsed.protocol === 'https:') return trimmed
+  const requireHttps = options.requireHttps ?? Boolean(typeof window !== 'undefined' && window.isSecureContext)
+  if (parsed.protocol === 'http:') {
+    if (!requireHttps || isPrivateLanHost(parsed.hostname)) return trimmed
+    throw new Error('Insecure HTTP Matrix homeserver URLs are blocked outside private LAN/localhost development.')
+  }
+  throw new Error('Matrix homeserver URL must use HTTPS.')
+}
+
 export function matrixBaseUrl() {
-  return (import.meta.env?.VITE_MATRIX_BASE_URL || window.location.origin).replace(/\/$/, '')
+  const raw = (import.meta.env?.VITE_MATRIX_BASE_URL || window.location.origin).replace(/\/$/, '')
+  return validateMatrixBaseUrl(raw)
 }
 
 function sanitizeSessionForStorage(session: MatrixSession, now = Date.now()): MatrixSession {
@@ -319,20 +381,26 @@ export async function connectMatrix(session: MatrixSession, options: ConnectMatr
   const secretStorageKeyStore = new MatrixSecretStorageKeyStore()
   const makeClient = options.createClientFn ?? sdk.createClient
   const client = makeClient({
-    baseUrl: session.homeserver || matrixBaseUrl(),
+    baseUrl: validateMatrixBaseUrl(session.homeserver || matrixBaseUrl()),
     accessToken: session.accessToken,
     refreshToken: session.refreshToken,
     onTokenRefresh: (tokens) => {
+      if (terminatedClients.has(client)) return
+      const saved = getSavedSession()
+      const matchingSaved = saved && saved.userId === session.userId && saved.deviceId === session.deviceId ? saved : null
+      const base = latestClientSessions.get(client) ?? matchingSaved ?? activeSession
       const updated: MatrixSession = {
-        ...activeSession,
+        ...base,
         accessToken: tokens.accessToken,
-        refreshToken: tokens.refreshToken ?? activeSession.refreshToken,
+        refreshToken: tokens.refreshToken ?? base.refreshToken,
         ...(tokens.expiry ? { accessTokenExpiresAt: tokens.expiry.getTime() } : {}),
         lastActiveAt: Date.now(),
       }
       activeSession = updated
+      latestClientSessions.set(client, updated)
       saveSession(updated)
       options.onTokenRefresh?.(updated)
+      options.coordinator?.broadcastTokensUpdated(updated)
     },
     userId: session.userId,
     deviceId: session.deviceId,
@@ -341,6 +409,7 @@ export async function connectMatrix(session: MatrixSession, options: ConnectMatr
     scheduler: options.scheduler ?? new sdk.MatrixScheduler(),
     localTimeoutMs: 60_000,
   })
+  latestClientSessions.set(client, activeSession)
   attachSecretStorageKeyStore(client, secretStorageKeyStore)
   try {
     if (activeSession.refreshToken) {
@@ -371,7 +440,7 @@ export async function connectMatrix(session: MatrixSession, options: ConnectMatr
         await client.whoami()
       } catch (error) {
         if (isSessionExpiredError(error)) {
-          throw new SessionExpiredError()
+          throw toSessionExpiredError(error)
         }
         throw error
       }
@@ -394,8 +463,12 @@ export async function refreshMatrixSession(
   if (existing) return await existing
 
   const execute = async (): Promise<MatrixSession> => {
+    if (terminatedClients.has(client)) {
+      throw new SessionExpiredError('Your SA Chat session was signed out.')
+    }
     const saved = getSavedSession()
     const matchingSaved = saved && saved.userId === session.userId && saved.deviceId === session.deviceId ? saved : null
+    const baseSession = latestClientSessions.get(client) ?? matchingSaved ?? session
     if (
       !options.force
       && matchingSaved?.refreshToken
@@ -403,20 +476,24 @@ export async function refreshMatrixSession(
       && typeof matchingSaved.accessTokenExpiresAt === 'number'
       && matchingSaved.accessTokenExpiresAt - Date.now() > 60_000
     ) {
+      if (terminatedClients.has(client)) {
+        throw new SessionExpiredError('Your SA Chat session was signed out.')
+      }
       client.setAccessToken(matchingSaved.accessToken)
       if (client.http?.opts) client.http.opts.refreshToken = matchingSaved.refreshToken
+      latestClientSessions.set(client, matchingSaved)
       options.onTokenRefresh?.(matchingSaved)
       return matchingSaved
     }
 
-    const activeRefreshToken = matchingSaved?.refreshToken || client.getRefreshToken() || session.refreshToken
+    const activeRefreshToken = matchingSaved?.refreshToken || client.getRefreshToken() || baseSession.refreshToken
     if (!activeRefreshToken) {
       try {
         await client.whoami()
-        return matchingSaved ?? session
+        return matchingSaved ?? baseSession
       } catch (error) {
         if (isSessionExpiredError(error)) {
-          throw new SessionExpiredError()
+          throw toSessionExpiredError(error)
         }
         throw error
       }
@@ -424,24 +501,30 @@ export async function refreshMatrixSession(
 
     try {
       const refreshed = await client.refreshToken(activeRefreshToken)
+      if (terminatedClients.has(client)) {
+        throw new SessionExpiredError('Your SA Chat session was signed out.')
+      }
       const now = Date.now()
       const accessTokenExpiresAt = expiresAtFromLifetimeMs(refreshed.expires_in_ms, now)
+      const nextRefreshToken = refreshed.refresh_token ?? activeRefreshToken
+      const latestBase = latestClientSessions.get(client) ?? matchingSaved ?? baseSession
       const next: MatrixSession = {
-        ...session,
+        ...latestBase,
         accessToken: refreshed.access_token,
-        refreshToken: refreshed.refresh_token,
+        refreshToken: nextRefreshToken,
         lastActiveAt: now,
         ...(accessTokenExpiresAt !== undefined ? { accessTokenExpiresAt } : {}),
       }
       client.setAccessToken(refreshed.access_token)
-      if (client.http?.opts) client.http.opts.refreshToken = refreshed.refresh_token
+      if (client.http?.opts) client.http.opts.refreshToken = nextRefreshToken
+      latestClientSessions.set(client, next)
       saveSession(next)
       options.onTokenRefresh?.(next)
       options.coordinator?.broadcastTokensUpdated(next)
       return next
     } catch (error) {
       if (isSessionExpiredError(error)) {
-        throw new SessionExpiredError()
+        throw toSessionExpiredError(error)
       }
       throw error
     }
@@ -1596,6 +1679,8 @@ export async function clearLocalSessionState(
   }
 
   if (client) {
+    terminatedClients.add(client)
+    latestClientSessions.delete(client)
     try { client.stopClient() } catch { /* ignore stopClient error */ }
     try { client.removeAllListeners?.() } catch { /* ignore listener teardown error */ }
     clearSecretStorageKeyStore(client)
@@ -1687,7 +1772,7 @@ export async function signOutMatrix(
   })
   warnings.push(...cleanup.warnings)
 
-  options.coordinator?.broadcastSessionTerminated(options.reason)
+  options.coordinator?.broadcastSessionTerminated(options.reason, { preserveCryptoStore: true })
   options.coordinator?.dispose()
 
   return {

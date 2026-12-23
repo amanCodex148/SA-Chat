@@ -62,7 +62,7 @@ export type TabActivityNotification = {
 
 type ChannelPayload =
   | { type: 'tokens-updated'; coordinationKey: string; fromTabId: string; session: SyncedSessionTokens }
-  | { type: 'session-terminated'; coordinationKey: string; fromTabId: string; reason?: string }
+  | { type: 'session-terminated'; coordinationKey: string; fromTabId: string; reason?: string; preserveCryptoStore?: boolean }
   | { type: 'request-takeover'; coordinationKey: string; fromTabId: string }
   | { type: 'leadership-released'; coordinationKey: string; fromTabId: string }
   | { type: 'unread-updated'; coordinationKey: string; fromTabId: string; unreadByRoom: Record<string, number> }
@@ -81,7 +81,7 @@ export type TabCoordinatorEnv = {
 export type TabCoordinatorCallbacks = {
   onRoleChange?: (role: TabLeadershipRole) => void
   onTokensSynced?: (session: SyncedSessionTokens) => void
-  onSessionTerminated?: (reason?: string) => void
+  onSessionTerminated?: (reason?: string, details?: { preserveCryptoStore?: boolean }) => void
   onTakeoverRequested?: () => void
   onUnreadSynced?: (unreadByRoom: Record<string, number>) => void
   onActivityNotification?: (notification: TabActivityNotification) => void
@@ -581,12 +581,13 @@ export class MatrixTabCoordinator {
   /**
    * Broadcast explicit logout or unrecoverable session revocation to all tabs sharing this device.
    */
-  broadcastSessionTerminated(reason?: string): void {
+  broadcastSessionTerminated(reason?: string, options?: { preserveCryptoStore?: boolean }): void {
     this.postChannel({
       type: 'session-terminated',
       coordinationKey: this.coordinationKey,
       fromTabId: this.tabId,
       ...(reason ? { reason } : {}),
+      ...(options?.preserveCryptoStore ? { preserveCryptoStore: true } : {}),
     })
   }
 
@@ -611,14 +612,42 @@ export class MatrixTabCoordinator {
   }
 
   /**
-   * Serialize token refresh execution both inside this tab and across tabs using Web Locks when available.
+   * Serialize token refresh execution both inside this tab and across tabs using Web Locks when available,
+   * falling back to an owner-checked storage lease with bounded retry when Web Locks are unavailable.
    */
   async withRefreshLock<T>(operation: () => Promise<T>): Promise<T> {
     const run = async (): Promise<T> => {
       if (this.locks) {
         return await this.locks.request(`${REFRESH_LOCK_PREFIX}${this.coordinationKey}`, { mode: 'exclusive' }, () => operation())
       }
-      return await operation()
+      if (!this.sharedStorage) {
+        return await operation()
+      }
+      const key = `${REFRESH_LOCK_PREFIX}${this.coordinationKey}`
+      const acquired = await this.acquireStorageLockWithRetry(key)
+      let renewTimer: ReturnType<typeof setInterval> | null = null
+      const stopRenewal = () => {
+        if (renewTimer !== null) {
+          clearInterval(renewTimer)
+          renewTimer = null
+        }
+      }
+      if (acquired) {
+        const renewIntervalMs = Math.max(50, Math.floor(this.leaseTtlMs / 3))
+        renewTimer = setInterval(() => {
+          if (this.disposed || !this.renewOwnStorageLock(key)) {
+            stopRenewal()
+          }
+        }, renewIntervalMs)
+      }
+      try {
+        return await operation()
+      } finally {
+        stopRenewal()
+        if (acquired) {
+          this.releaseOwnStorageLock(key)
+        }
+      }
     }
 
     const pending = this.inTabRefreshPromise
@@ -631,6 +660,63 @@ export class MatrixTabCoordinator {
     })
     this.inTabRefreshPromise = guarded
     return await guarded
+  }
+
+  private async acquireStorageLockWithRetry(key: string, timeoutMs = 5_000, pollMs = 50): Promise<boolean> {
+    if (!this.sharedStorage) return false
+    const deadline = this.now() + timeoutMs
+    while (this.now() <= deadline) {
+      if (this.tryAcquireNamedStorageLease(key)) return true
+      await new Promise((resolve) => setTimeout(resolve, pollMs))
+    }
+    throw new Error('Timed out waiting for cross-tab token refresh lock.')
+  }
+
+  private tryAcquireNamedStorageLease(key: string): boolean {
+    if (!this.sharedStorage) return true
+    const now = this.now()
+    try {
+      const raw = this.sharedStorage.getItem(key)
+      if (raw) {
+        const parsed = JSON.parse(raw) as { tabId?: string; expiresAt?: number }
+        if (parsed.tabId && parsed.tabId !== this.tabId && typeof parsed.expiresAt === 'number' && parsed.expiresAt > now) {
+          return false
+        }
+      }
+      this.sharedStorage.setItem(key, JSON.stringify({ tabId: this.tabId, expiresAt: now + this.leaseTtlMs }))
+      const confirmed = JSON.parse(this.sharedStorage.getItem(key) ?? '{}') as { tabId?: string }
+      return confirmed.tabId === this.tabId
+    } catch {
+      return false
+    }
+  }
+
+  private renewOwnStorageLock(key: string): boolean {
+    if (!this.sharedStorage) return false
+    const now = this.now()
+    try {
+      const raw = this.sharedStorage.getItem(key)
+      if (!raw) return false
+      const parsed = JSON.parse(raw) as { tabId?: string; expiresAt?: number }
+      if (parsed.tabId !== this.tabId) return false
+      this.sharedStorage.setItem(key, JSON.stringify({ tabId: this.tabId, expiresAt: now + this.leaseTtlMs }))
+      const confirmed = JSON.parse(this.sharedStorage.getItem(key) ?? '{}') as { tabId?: string }
+      return confirmed.tabId === this.tabId
+    } catch {
+      return false
+    }
+  }
+
+  private releaseOwnStorageLock(key: string): void {
+    if (!this.sharedStorage) return
+    try {
+      const raw = this.sharedStorage.getItem(key)
+      if (!raw) return
+      const parsed = JSON.parse(raw) as { tabId?: string }
+      if (parsed.tabId === this.tabId) this.sharedStorage.removeItem(key)
+    } catch {
+      // Ignore storage cleanup errors.
+    }
   }
 
   /**
@@ -720,6 +806,12 @@ export class MatrixTabCoordinator {
       return 'leader'
     }
     this.setRole('standby')
+    this.startLeasePoll()
+    return 'standby'
+  }
+
+  private startLeasePoll(): void {
+    this.stopLeasePoll()
     this.leasePollTimer = setInterval(() => {
       if (this.disposed || this.role === 'leader') return
       if (this.tryAcquireStorageLease()) {
@@ -728,7 +820,6 @@ export class MatrixTabCoordinator {
         this.startHeartbeat()
       }
     }, Math.max(250, Math.floor(this.heartbeatMs / 2)))
-    return 'standby'
   }
 
   private leaseKey(): string {
@@ -755,14 +846,34 @@ export class MatrixTabCoordinator {
     }
   }
 
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
+    }
+  }
+
   private startHeartbeat(): void {
     this.stopFallbackTimers()
     this.heartbeatTimer = setInterval(() => {
       if (this.disposed || this.role !== 'leader' || !this.sharedStorage) return
       try {
+        const key = this.leaseKey()
+        const now = this.now()
+        const raw = this.sharedStorage.getItem(key)
+        if (raw) {
+          const parsed = JSON.parse(raw) as { tabId?: string; expiresAt?: number }
+          if (parsed.tabId && parsed.tabId !== this.tabId && typeof parsed.expiresAt === 'number' && parsed.expiresAt > now) {
+            // Another tab holds an active lease: stop obsolete heartbeat, demote to standby, and resume election polling.
+            this.stopHeartbeat()
+            this.setRole('standby')
+            this.startLeasePoll()
+            return
+          }
+        }
         this.sharedStorage.setItem(
-          this.leaseKey(),
-          JSON.stringify({ tabId: this.tabId, expiresAt: this.now() + this.leaseTtlMs }),
+          key,
+          JSON.stringify({ tabId: this.tabId, expiresAt: now + this.leaseTtlMs }),
         )
       } catch {
         // Ignore transient storage write errors.
@@ -791,10 +902,7 @@ export class MatrixTabCoordinator {
   }
 
   private stopFallbackTimers(): void {
-    if (this.heartbeatTimer !== null) {
-      clearInterval(this.heartbeatTimer)
-      this.heartbeatTimer = null
-    }
+    this.stopHeartbeat()
     this.stopLeasePoll()
   }
 
@@ -821,7 +929,10 @@ export class MatrixTabCoordinator {
       return
     }
     if (msg.type === 'session-terminated') {
-      this.callbacks.onSessionTerminated?.(msg.reason)
+      this.callbacks.onSessionTerminated?.(
+        msg.reason,
+        msg.preserveCryptoStore === true ? { preserveCryptoStore: true } : undefined,
+      )
       return
     }
     if (msg.type === 'request-takeover' && this.role === 'leader') {

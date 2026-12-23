@@ -11,6 +11,7 @@ import {
   addPassphraseToExistingSecretStorage,
   findPassphraseSecretStorageKey,
   getSecretStorageKeyStore,
+  redactRecoveryDiagnostic,
   tryUnlockSecretStorageWithRecoveryKey,
   unlockSecretStorageWithPassphrase,
   unlockSecretStorageWithRecoveryPrompt,
@@ -85,12 +86,17 @@ function safeErrorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback
 }
 
+export { redactRecoveryDiagnostic }
+
 function mapRecoveryError(error: unknown, fallback = 'Could not restore encrypted room keys.'): {
   message: string
   diagnostic?: string
 } {
   const raw = safeErrorMessage(error, fallback)
-  const diagnostic = error instanceof Error ? `${error.name || 'Error'}: ${raw}` : raw
+  const sanitizedRaw = redactRecoveryDiagnostic(raw)
+  const diagnostic = error instanceof Error
+    ? redactRecoveryDiagnostic(`${error.name || 'Error'}: ${raw}`)
+    : sanitizedRaw
 
   if (/loadSessionBackupPrivateKeyFromSecretStorage|missing decryption key in secret storage/i.test(raw)) {
     return {
@@ -146,7 +152,7 @@ function mapRecoveryError(error: unknown, fallback = 'Could not restore encrypte
       diagnostic,
     }
   }
-  return { message: raw, diagnostic }
+  return { message: sanitizedRaw || fallback, diagnostic }
 }
 
 function backupStatusMessage(state: KeyBackupState): string {
@@ -667,7 +673,7 @@ export class MatrixKeyBackupService {
           }
           // Secret Storage unlocked, but m.megolm_backup.v1 is missing or encrypted under another key: check direct backup key.
           if (typeof crypto.storeSessionBackupPrivateKey === 'function') {
-            await crypto.storeSessionBackupPrivateKey(decoded, info.version).catch(() => undefined)
+            await crypto.storeSessionBackupPrivateKey(decoded, info.version)
             const trust = await crypto.isKeyBackupTrusted(info)
             if (trust.matchesDecryptionKey) {
               await this.healBackupSecretInStorage(decoded)
@@ -683,7 +689,7 @@ export class MatrixKeyBackupService {
         if (typeof crypto.storeSessionBackupPrivateKey !== 'function') {
           throw new Error('That recovery key does not match this account’s Secret Storage key.')
         }
-        await crypto.storeSessionBackupPrivateKey(decoded, info.version).catch(() => undefined)
+        await crypto.storeSessionBackupPrivateKey(decoded, info.version)
         const trust = await crypto.isKeyBackupTrusted(info)
         if (!trust.matchesDecryptionKey) {
           throw new Error('That recovery key does not match this account’s Secret Storage or server key backup.')
@@ -747,18 +753,31 @@ export class MatrixKeyBackupService {
     })
   }
 
+  private inFlightPassphraseMigration: Promise<PassphraseMigrationResult> | null = null
+
   async addRecoveryPassphraseToAccount(
     existingRecoveryKey: string,
     newPassphrase: string,
   ): Promise<PassphraseMigrationResult> {
-    const result = await addPassphraseToExistingSecretStorage(
-      this.client,
-      this.keyStore,
-      existingRecoveryKey,
-      newPassphrase,
-    )
-    await this.refreshStatus({ forceServerCheck: true })
-    return result
+    if (this.inFlightPassphraseMigration) {
+      throw new Error('A recovery passphrase update is already in progress.')
+    }
+    const run = (async () => {
+      const result = await addPassphraseToExistingSecretStorage(
+        this.client,
+        this.keyStore,
+        existingRecoveryKey,
+        newPassphrase,
+      )
+      await this.refreshStatus({ forceServerCheck: true })
+      return result
+    })().finally(() => {
+      if (this.inFlightPassphraseMigration === run) {
+        this.inFlightPassphraseMigration = null
+      }
+    })
+    this.inFlightPassphraseMigration = run
+    return await run
   }
 
   private async restoreCrossSigningIfStoredAndMissing(crypto: CryptoApi): Promise<void> {

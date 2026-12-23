@@ -557,8 +557,12 @@ export async function unregisterDeviceWebPush(params: {
         const { pushers } = await params.client.getPushers()
         const matching = (pushers ?? []).filter((p) => pusherBelongsToDevice(p, params.session!.deviceId, appId))
         for (const item of matching) {
-          await params.client.removePusher(item.pushkey, item.app_id).catch(() => undefined)
-          removed += 1
+          try {
+            await params.client.removePusher(item.pushkey, item.app_id)
+            removed += 1
+          } catch {
+            // Do not increment removed when remote pusher removal fails.
+          }
         }
       }
     } catch {

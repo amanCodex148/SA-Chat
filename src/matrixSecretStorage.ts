@@ -15,10 +15,23 @@ type RecoveryKeyPrompt = (
   secretName: string,
 ) => Promise<[string, Uint8Array<ArrayBuffer>] | null>
 
+export function redactRecoveryDiagnostic(input: string): string {
+  return input
+    .replace(/[\u0000-\u001F\u007F]+/g, ' ')
+    .replace(/https?:\/\/[^\s"'<>]+/gi, '[redacted-url]')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
+    .replace(/[@!#][^:\s]+:[^\s:]+(?::\d{1,5})?/g, '[redacted-id]')
+    .replace(/\b(?:[A-Za-z0-9]{4}\s+){5,}[A-Za-z0-9]{1,4}\b/g, '[redacted-key]')
+    .replace(/[A-Za-z0-9+/_-]{32,}={0,2}/g, '[redacted-secret]')
+    .trim()
+    .slice(0, 180)
+}
+
 /** Holds Secret Storage key bytes in memory for one MatrixClient only. */
 export class MatrixSecretStorageKeyStore {
   private cachedKey: CachedKey | null = null
   private recoveryKeyPrompt: RecoveryKeyPrompt | null = null
+  private promptChain: Promise<void> = Promise.resolve()
 
   readonly callbacks: CryptoCallbacks = {
     getSecretStorageKey: async ({ keys }, secretName) => {
@@ -35,10 +48,17 @@ export class MatrixSecretStorageKeyStore {
   }
 
   async withRecoveryKeyPrompt<T>(prompt: RecoveryKeyPrompt, operation: () => Promise<T>): Promise<T> {
+    let releaseQueue!: () => void
+    const previousQueue = this.promptChain
+    this.promptChain = new Promise<void>((resolve) => { releaseQueue = resolve })
+    await previousQueue
     const previous = this.recoveryKeyPrompt
     this.recoveryKeyPrompt = prompt
     try { return await operation() }
-    finally { this.recoveryKeyPrompt = previous }
+    finally {
+      this.recoveryKeyPrompt = previous
+      releaseQueue()
+    }
   }
 
   async validateAndCacheRecoveryKey(client: MatrixClient, encodedKey: string) {
@@ -392,9 +412,17 @@ export async function addPassphraseToExistingSecretStorage(
         return null
       },
       async () => {
-        for (const [secretName, plaintextSecret] of decryptedSecrets.entries()) {
-          await client.secretStorage.store(secretName, plaintextSecret, dualKeyIds)
-          migratedSecrets.push(secretName)
+        try {
+          for (const [secretName, plaintextSecret] of decryptedSecrets.entries()) {
+            await client.secretStorage.store(secretName, plaintextSecret, dualKeyIds)
+            migratedSecrets.push(secretName)
+          }
+        } catch (error) {
+          const rawDetail = error instanceof Error && error.message ? error.message : 'Server rejected secret update.'
+          const detail = redactRecoveryDiagnostic(rawDetail) || 'Server rejected secret update.'
+          throw new Error(
+            `Recovery passphrase migration stopped after updating ${migratedSecrets.length} of ${decryptedSecrets.size} secrets (${detail}). Your existing recovery key remains valid; retry the migration when connected.`,
+          )
         }
       },
     )

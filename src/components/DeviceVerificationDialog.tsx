@@ -54,6 +54,9 @@ type Props = {
   ownUserId: string
   peerUserId?: string
   peerRoomId?: string
+  availableContacts?: Array<{ userId: string; roomId: string; displayName: string }>
+  initialTab?: 'requests' | 'contact' | 'devices'
+  onSelectContact?: (userId: string) => void
   connected: boolean
   busy: boolean
   onClose: () => void
@@ -91,9 +94,11 @@ function phaseLabel(flow: VerificationFlowView) {
     if (flow.cancellationCode === 'm.mismatched_sas') return 'SAS did not match'
     return 'Verification cancelled'
   }
-  if (flow.sas) return 'Compare these values'
-  if (flow.phase === VerificationPhase.Started) return 'Starting SAS comparison…'
-  if (flow.phase === VerificationPhase.Ready) return 'Ready to verify'
+  if (flow.timeoutMs === 0) return 'Request expired'
+  if (flow.sasConfirmed) return 'Waiting for confirmation…'
+  if (flow.sas) return 'Compare emoji or numbers'
+  if (flow.phase === VerificationPhase.Started) return 'Starting verification…'
+  if (flow.phase === VerificationPhase.Ready) return 'Request accepted · Ready to verify'
   return flow.direction === 'incoming' ? 'Incoming request' : 'Waiting for acceptance'
 }
 
@@ -116,7 +121,7 @@ function deviceTrustDetail(device: DeviceView) {
 
 export function DeviceVerificationDialog(props: Props) {
   const {
-    open, snapshot, securitySetupStatus, sessionSummary, ownUserId, peerUserId, peerRoomId, connected, busy,
+    open, snapshot, securitySetupStatus, sessionSummary, ownUserId, peerUserId, peerRoomId, availableContacts = [], initialTab, onSelectContact, connected, busy,
     onClose, onRefresh, onOpenSecuritySetup, onOpenRecovery, onRequestOwn, onRequestDevice, onRequestPeer,
     onRenameDevice, onRevokeDevice, onRevokeOtherDevices,
     onAccept, onReject, onStartSas, onConfirmSas, onMismatchSas, onCancel, onDismiss,
@@ -160,6 +165,9 @@ export function DeviceVerificationDialog(props: Props) {
       setConfirmHideDevice(null)
       setShowHiddenDevicesManager(false)
       setConfirmSelfRevokeAck(false)
+      setConfirmRevokeId(null)
+      setConfirmRevokeOthers(false)
+      setDeviceNameInput('')
     }
   }, [open])
 
@@ -418,11 +426,40 @@ export function DeviceVerificationDialog(props: Props) {
     }
   }
 
+  const [selectedContactRoomId, setSelectedContactRoomId] = useState<string>('')
+  const activeFlowCount = snapshot.flows.filter((flow) => (
+    !flow.completed
+    && flow.phase !== VerificationPhase.Done
+    && flow.phase !== VerificationPhase.Cancelled
+  )).length
+  const [activeTab, setActiveTab] = useState<'requests' | 'contact' | 'devices'>(() => (
+    initialTab ?? (activeFlowCount > 0 ? 'requests' : 'devices')
+  ))
+  useEffect(() => {
+    if (!open) return
+    if (initialTab) setActiveTab(initialTab)
+    else if (activeFlowCount > 0) setActiveTab('requests')
+  }, [open, initialTab])
+  useEffect(() => {
+    if (activeFlowCount > 0 && snapshot.flows.some((flow) => flow.direction === 'incoming' && !flow.completed && flow.phase === VerificationPhase.Requested)) {
+      setActiveTab('requests')
+    }
+  }, [activeFlowCount, snapshot.flows])
+
+  const selectedContact = (peerUserId && peerRoomId)
+    ? { userId: peerUserId, roomId: peerRoomId, displayName: availableContacts.find((c) => c.roomId === peerRoomId)?.displayName ?? peerUserId }
+    : availableContacts.find((c) => c.roomId === selectedContactRoomId) ?? availableContacts[0] ?? null
+  const effectivePeerUserId = selectedContact?.userId
+  const effectivePeerRoomId = selectedContact?.roomId
+  useEffect(() => {
+    if (open && effectivePeerUserId) onSelectContact?.(effectivePeerUserId)
+  }, [open, effectivePeerUserId, onSelectContact])
+
   const isDialogBusy = busy || localActionBusy
   const secure = snapshot.secureTransport
   const actionsEnabled = secure && connected && !isDialogBusy && !activePrompt
   const own = snapshot.users.find((user) => user.userId === ownUserId)
-  const peer = peerUserId ? snapshot.users.find((user) => user.userId === peerUserId) : undefined
+  const peer = effectivePeerUserId ? snapshot.users.find((user) => user.userId === effectivePeerUserId) : undefined
   const otherOwnDevices = own?.devices.filter((device) => !device.isCurrent) ?? []
   const hiddenDeviceIdSet = new Set(hiddenDevices.map((record) => record.deviceId))
   const visiblePeerDevices = peer?.devices.filter((device) => (
@@ -433,7 +470,15 @@ export function DeviceVerificationDialog(props: Props) {
     (securitySetupStatus?.crossSigningReady ?? snapshot.crossSigningReady)
     && (securitySetupStatus?.secretStorageReady ?? snapshot.secretStorageReady),
   )
-  const canVerifyPeer = Boolean(peerUserId && peerRoomId && connected && snapshot.users.some((user) => user.userId === peerUserId))
+  const canVerifyPeer = Boolean(effectivePeerUserId && effectivePeerRoomId && connected && snapshot.users.some((user) => user.userId === effectivePeerUserId))
+  const hasActiveFlows = activeFlowCount > 0
+  const flowsSection = (
+    <div className={`verification-flow-section ${hasActiveFlows ? 'is-priority' : ''}`}>
+      <div className="verification-section-heading"><div><h3>Verification requests</h3><small>Incoming requests are never accepted automatically.</small></div></div>
+      {!snapshot.flows.length && <p className="verification-muted">No active verification requests.</p>}
+      {snapshot.flows.map((flow) => <VerificationFlow key={flow.id} flow={flow} busy={busy || !secure || !connected || Boolean(activePrompt)} onAccept={onAccept} onReject={onReject} onStartSas={onStartSas} onConfirmSas={(id) => void handleConfirmSas(id)} onMismatchSas={onMismatchSas} onCancel={onCancel} onDismiss={onDismiss}/>)}
+    </div>
+  )
 
   return <div className="modal-scrim verification-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy && !activePrompt) onClose() }}>
     <section className="account-modal verification-modal" role="dialog" aria-modal="true" aria-labelledby="verification-title">
@@ -441,6 +486,20 @@ export function DeviceVerificationDialog(props: Props) {
         <div><span>SESSIONS, DEVICES & IDENTITY</span><h2 id="verification-title">Sessions & devices</h2></div>
         <button className="icon-btn" type="button" aria-label="Close device verification" disabled={busy || Boolean(activePrompt)} onClick={onClose}><X size={17}/></button>
       </div>
+
+      <div className="verification-tabs verification-section-tabs" role="tablist" aria-label="Verification sections">
+        <button type="button" role="tab" aria-selected={activeTab === 'requests'} className={`verification-tab ${activeTab === 'requests' ? 'is-active' : ''}`} onClick={() => setActiveTab('requests')}>
+          Requests{activeFlowCount > 0 ? ` (${activeFlowCount})` : ''}
+        </button>
+        <button type="button" role="tab" aria-selected={activeTab === 'contact'} className={`verification-tab ${activeTab === 'contact' ? 'is-active' : ''}`} onClick={() => setActiveTab('contact')}>
+          Contact
+        </button>
+        <button type="button" role="tab" aria-selected={activeTab === 'devices'} className={`verification-tab ${activeTab === 'devices' ? 'is-active' : ''}`} onClick={() => setActiveTab('devices')}>
+          My devices
+        </button>
+      </div>
+
+      {activeTab === 'requests' && flowsSection}
 
       {sessionSummary && (
         <div className="security-setup-status session-summary-card" aria-label="Current device session">
@@ -516,14 +575,15 @@ export function DeviceVerificationDialog(props: Props) {
         <div className="verification-flow-actions"><button className="auth-submit" type="submit" disabled={!promptInput.trim()}>Unlock & confirm match</button><button type="button" className="chat-header-action" onClick={() => settlePrompt(null)}>Cancel</button></div>
       </form>}
 
-      <div className="verification-device-section">
-        <div className="verification-section-heading"><div><h3>Your devices</h3><small>{own?.trust?.needsUserApproval ? 'Your signing identity changed and needs review.' : own?.trust?.crossSigningVerified ? 'Your cross-signing identity is verified.' : 'Devices on this account and their trust state.'}</small></div><button type="button" className="chat-header-action" onClick={onRefresh} disabled={busy || !connected}>Refresh</button></div>
-        {!own?.devices.length && <p className="verification-muted">Device information is loading or unavailable.</p>}
+      {activeTab === 'devices' && <div className="verification-device-section">
+        <div className="verification-section-heading"><div><h3>Your devices</h3><small>{own?.trust?.needsUserApproval ? 'Your signing identity changed and needs review.' : own?.trust?.crossSigningVerified ? 'Your cross-signing identity is verified.' : 'Devices on this account and their trust state.'}</small></div><button type="button" className="chat-header-action" onClick={onRefresh} disabled={busy || !connected}>{own?.loadState === 'loading' ? 'Refreshing…' : 'Refresh'}</button></div>
+        {own?.loadState === 'error' && <div className="verification-device-error" role="alert"><span>{own.error || 'Could not load device information.'}</span><button type="button" className="chat-header-action" disabled={busy || !connected} onClick={onRefresh}>Retry</button></div>}
+        {own?.loadState !== 'error' && !own?.devices.length && <p className="verification-muted">{own?.loadState === 'empty' ? 'No active devices reported by the homeserver.' : 'Loading device information…'}</p>}
         {!!own?.devices.length && <div className="verification-device-list">{own.devices.map((device) => {
           const ownCardKey = `own:${device.userId}:${device.deviceId}`
           return <div className="verification-device-item" key={`${device.userId}:${device.deviceId}`}>
           <DeviceRow device={device} showMetadata action={<div className="verification-device-actions">
-            {!device.isCurrent && snapshot.crossSigningReady && <button type="button" className="chat-header-action" disabled={!actionsEnabled} onClick={() => onRequestDevice(device.userId, device.deviceId)}>Verify device</button>}
+            {!device.isCurrent && snapshot.crossSigningReady && <button type="button" className="chat-header-action" disabled={!actionsEnabled} onClick={() => { setActiveTab('requests'); onRequestDevice(device.userId, device.deviceId) }}>Verify device</button>}
             <button type="button" className="chat-header-action" aria-label={`Rename ${device.displayName || device.deviceId}`} disabled={isDialogBusy || !connected || Boolean(activePrompt)} onClick={() => { setDeviceActionError(''); setConfirmRevokeId(null); setConfirmSelfRevokeAck(false); setEditingDeviceId(ownCardKey); setDeviceNameInput(device.displayName ?? '') }}><Pencil size={13}/> Rename</button>
             <button type="button" className="chat-header-action verification-revoke-btn" aria-label={`Revoke ${device.displayName || device.deviceId}`} disabled={isDialogBusy || !connected || Boolean(activePrompt)} onClick={() => { setDeviceActionError(''); setEditingDeviceId(null); setConfirmSelfRevokeAck(false); setConfirmRevokeId(ownCardKey) }}><Trash2 size={13}/> Revoke</button>
           </div>}/>
@@ -546,7 +606,7 @@ export function DeviceVerificationDialog(props: Props) {
             </div>
           </div>}
         </div>})}</div>}
-        {otherOwnDevices.length > 0 && <button type="button" className="chat-header-action verification-own-request" disabled={!actionsEnabled || !identityExists} onClick={onRequestOwn}>{identityExists ? 'Verify with another of my devices' : 'Set up cross-signing first'}</button>}
+        {otherOwnDevices.length > 0 && <button type="button" className="chat-header-action verification-own-request" disabled={!actionsEnabled || !identityExists} onClick={() => { setActiveTab('requests'); onRequestOwn() }}>{identityExists ? 'Verify with another of my devices' : 'Set up cross-signing first'}</button>}
         {otherOwnDevices.length > 0 && onRevokeOtherDevices && !confirmRevokeOthers && (
           <button
             type="button"
@@ -568,13 +628,13 @@ export function DeviceVerificationDialog(props: Props) {
         )}
         <button type="button" className="chat-header-action verification-own-request" disabled={!connected || busy || Boolean(activePrompt)} onClick={onOpenSecuritySetup}>{crossSigningAndRecoveryReady ? 'Cross-signing & recovery ready' : 'Set up or restore cross-signing'}</button>
         {snapshot.crossSigningReady === false && <p className="verification-muted">This device does not have ready cross-signing keys. Specific-device verification is hidden until your Matrix cross-signing setup is ready.</p>}
-      </div>
+      </div>}
 
-      {peerUserId && <div className="verification-device-section">
+      {activeTab === 'contact' && <div className="verification-device-section">
         <div className="verification-section-heading">
           <div>
             <h3>Conversation contact</h3>
-            <small>{peer?.trust?.needsUserApproval ? 'This identity changed and requires a fresh verification.' : peer?.trust?.crossSigningVerified ? 'Current cross-signing identity is verified.' : peer?.trust?.verified ? 'Verified on this device.' : 'Unverified devices are shown below.'}</small>
+            <small>{selectedContact ? (peer?.trust?.needsUserApproval ? 'This identity changed and requires a fresh verification.' : peer?.trust?.crossSigningVerified ? 'Current cross-signing identity is verified.' : peer?.trust?.verified ? 'Verified on this device.' : 'Unverified devices are shown below.') : 'Select an encrypted conversation to inspect contact devices.'}</small>
           </div>
           {hiddenDevices.length > 0 && (
             <div className="verification-section-actions">
@@ -589,9 +649,43 @@ export function DeviceVerificationDialog(props: Props) {
             </div>
           )}
         </div>
-        {peer?.error && <p className="verification-muted">{peer.error}</p>}
-        {!peer?.devices.length && <p className="verification-muted">Contact device information is loading or unavailable.</p>}
-        {!!peer?.devices.length && visiblePeerDevices.length === 0 && (
+        {!peerUserId && availableContacts.length > 1 && (
+          <label className="verification-contact-picker">
+            <span>Conversation</span>
+            <select
+              value={effectivePeerRoomId ?? ''}
+              onChange={(event) => setSelectedContactRoomId(event.target.value)}
+            >
+              {availableContacts.map((contact) => (
+                <option key={contact.roomId} value={contact.roomId}>{contact.displayName} ({contact.userId})</option>
+              ))}
+            </select>
+          </label>
+        )}
+        {!selectedContact && <p className="verification-muted">No joined encrypted conversations yet. Start an encrypted chat first to verify a contact.</p>}
+        {selectedContact && peer?.loadState === 'error' && (
+          <div className="verification-device-error" role="alert">
+            <span>{peer.error || 'Could not load contact device information.'}</span>
+            <button type="button" className="chat-header-action" disabled={busy || !connected} onClick={onRefresh}>Retry</button>
+          </div>
+        )}
+        {selectedContact && peer?.loadState !== 'error' && peer?.error && <p className="verification-muted">{peer.error}</p>}
+        {selectedContact && peer?.loadState === 'loading' && !peer.devices.length && (
+          <p className="verification-muted" role="status">Loading contact device information…</p>
+        )}
+        {selectedContact && peer?.loadState === 'empty' && !peer.devices.length && (
+          <p className="verification-muted">No active devices were reported for this contact.</p>
+        )}
+        {selectedContact && (!peer || peer.loadState === 'idle' || (!peer.loadState && !peer.devices.length)) && (
+          <div className="verification-device-error" role="status">
+            <span>Contact device list has not loaded yet.</span>
+            <button type="button" className="chat-header-action" disabled={busy || !connected} onClick={onRefresh}>Retry</button>
+          </div>
+        )}
+        {selectedContact && peer?.loadState === 'loading' && !!peer.devices.length && (
+          <p className="verification-muted" role="status">Refreshing contact devices…</p>
+        )}
+        {selectedContact && !!peer?.devices.length && visiblePeerDevices.length === 0 && (
           <p className="verification-muted">
             All {peer.devices.length} device(s) for this contact are currently hidden from your Conversation Contact list.
           </p>
@@ -740,7 +834,7 @@ export function DeviceVerificationDialog(props: Props) {
           </div>
         )}
 
-        {peerRoomId && <button type="button" className="chat-header-action verification-own-request" disabled={!actionsEnabled || !canVerifyPeer || Boolean(peer?.trust?.crossSigningVerified && !peer.trust.needsUserApproval)} onClick={() => peerUserId && onRequestPeer(peerUserId, peerRoomId)}>
+        {effectivePeerRoomId && <button type="button" className="chat-header-action verification-own-request" disabled={!actionsEnabled || !canVerifyPeer || Boolean(peer?.trust?.crossSigningVerified && !peer.trust.needsUserApproval)} onClick={() => { if (effectivePeerUserId) { setActiveTab('requests'); onRequestPeer(effectivePeerUserId, effectivePeerRoomId) } }}>
           {peer?.trust?.needsUserApproval ? 'Re-verify changed identity' : peer?.trust?.crossSigningVerified ? 'Identity verified' : 'Verify this person in this encrypted chat'}
         </button>}
       </div>}
@@ -845,12 +939,6 @@ export function DeviceVerificationDialog(props: Props) {
         document.body,
       )}
 
-      <div className="verification-flow-section">
-        <div className="verification-section-heading"><div><h3>Verification requests</h3><small>Incoming requests are never accepted automatically.</small></div></div>
-        {!snapshot.flows.length && <p className="verification-muted">No active verification requests.</p>}
-        {snapshot.flows.map((flow) => <VerificationFlow key={flow.id} flow={flow} busy={busy || !secure || !connected || Boolean(activePrompt)} onAccept={onAccept} onReject={onReject} onStartSas={onStartSas} onConfirmSas={(id) => void handleConfirmSas(id)} onMismatchSas={onMismatchSas} onCancel={onCancel} onDismiss={onDismiss}/>) }
-      </div>
-
       <div className="verification-footer"><LockKeyhole size={14}/><span>SA Chat does not store or display private cryptographic keys. The existing room-key recovery feature remains separate.</span></div>
     </section>
   </div>
@@ -914,23 +1002,24 @@ function VerificationFlow({
 }) {
   const terminal = flow.completed || flow.phase === VerificationPhase.Done || flow.phase === VerificationPhase.Cancelled
   const requested = flow.phase === VerificationPhase.Requested
-  const timedOut = flow.timeoutMs === 0 && flow.phase !== VerificationPhase.Cancelled && !flow.completed
+  const timedOut = flow.timeoutMs === 0 && flow.phase !== VerificationPhase.Cancelled && !flow.completed && flow.phase !== VerificationPhase.Done
   const expires = flow.timeoutMs === null ? '' : ` · ${Math.max(0, Math.ceil(flow.timeoutMs / 1000))}s remaining`
-  return <article className="verification-flow-card" aria-live="polite">
+  return <article className={`verification-flow-card ${flow.sas ? 'has-sas' : ''} ${requested && flow.direction === 'incoming' ? 'is-incoming' : ''}`} aria-live="polite">
     <div className="verification-flow-heading"><span className="verification-flow-icon">{flow.completed ? <Check size={15}/> : timedOut ? <Clock3 size={15}/> : <Shield size={15}/>}</span><div><strong>{phaseLabel(flow)}</strong><small>{flow.otherUserId}{flow.otherDeviceId ? ` · ${flow.otherDeviceId}` : ''}{expires}</small></div></div>
     {flow.sas && !flow.sasConfirmed && <div className="verification-sas-panel">
       <p>Compare these values on both devices through a trusted channel. Only choose Match if every value is identical.</p>
       {flow.sas.emoji?.length ? <div className="verification-sas-emojis" role="group" aria-label="Seven emoji safety number">{flow.sas.emoji.map(({ emoji, name }, index) => <span key={`${emoji}-${index}`} aria-label={`${name}, ${emoji}`} title={name}><span aria-hidden="true">{emoji}</span><small>{name}</small></span>)}</div> : flow.sas.decimal ? <div className="verification-sas-decimal" aria-label={`Safety numbers ${flow.sas.decimal.join(', ')}`}>{flow.sas.decimal.map((value, index) => <strong key={index}>{value}</strong>)}</div> : <p role="alert">The SDK did not provide a supported SAS display. Cancel and restart verification.</p>}
-      <div className="verification-flow-actions"><button type="button" className="auth-submit verification-match" disabled={busy || (!flow.sas.emoji?.length && !flow.sas.decimal)} onClick={() => onConfirmSas(flow.id)}><Check size={15}/> Match</button><button type="button" className="chat-header-action verification-mismatch" disabled={busy} onClick={() => onMismatchSas(flow.id)}>Does not match</button></div>
+      <div className="verification-flow-actions"><button type="button" className="auth-submit verification-match" disabled={busy || timedOut || (!flow.sas.emoji?.length && !flow.sas.decimal)} onClick={() => onConfirmSas(flow.id)}><Check size={15}/> Match</button><button type="button" className="chat-header-action verification-mismatch" disabled={busy || timedOut} onClick={() => onMismatchSas(flow.id)}>Does not match</button></div>
     </div>}
-    {flow.sas && flow.sasConfirmed && <p className="verification-muted">You confirmed a match. Waiting for the other device to confirm.</p>}
-    {!flow.sas && requested && flow.direction === 'incoming' && <p className="verification-muted">Another Matrix device is asking to verify identity. Accept only if you expected this request and can compare the SAS values.</p>}
-    {!flow.sas && flow.phase === VerificationPhase.Ready && <p className="verification-muted">Both sides accepted the request. Start the SAS comparison when both people are ready.</p>}
+    {flow.sasConfirmed && !flow.completed && !timedOut && flow.phase !== VerificationPhase.Done && flow.phase !== VerificationPhase.Cancelled && <p className="verification-muted">You confirmed a match. Waiting for the other device to confirm.</p>}
+    {!flow.sas && flow.phase === VerificationPhase.Started && !terminal && !timedOut && <p className="verification-muted">Waiting for the other device to respond and exchange SAS comparison values…</p>}
+    {!flow.sas && requested && flow.direction === 'incoming' && !timedOut && <p className="verification-muted">Another Matrix device is asking to verify identity. Accept only if you expected this request and can compare the SAS values.</p>}
+    {!flow.sas && flow.phase === VerificationPhase.Ready && !timedOut && <p className="verification-muted">Both sides accepted the request. Start the SAS comparison when both people are ready.</p>}
     {flow.error && <p className="verification-flow-error" role="alert">{flow.error}</p>}
     <div className="verification-flow-actions">
-      {!terminal && requested && flow.direction === 'incoming' && <><button type="button" className="auth-submit" disabled={busy} onClick={() => onAccept(flow.id)}>Accept request</button><button type="button" className="chat-header-action" disabled={busy} onClick={() => onReject(flow.id)}>Decline</button></>}
-      {!terminal && requested && flow.direction === 'outgoing' && <span className="verification-muted">Waiting for the other device to accept.</span>}
-      {!terminal && flow.phase === VerificationPhase.Ready && <button type="button" className="auth-submit" disabled={busy} onClick={() => onStartSas(flow.id)}>Start SAS comparison</button>}
+      {!terminal && !timedOut && requested && flow.direction === 'incoming' && <><button type="button" className="auth-submit" disabled={busy} onClick={() => onAccept(flow.id)}>Accept request</button><button type="button" className="chat-header-action" disabled={busy} onClick={() => onReject(flow.id)}>Decline</button></>}
+      {!terminal && !timedOut && requested && flow.direction === 'outgoing' && <span className="verification-muted">Waiting for the other device to accept.</span>}
+      {!terminal && !timedOut && flow.phase === VerificationPhase.Ready && <button type="button" className="auth-submit" disabled={busy} onClick={() => onStartSas(flow.id)}>Start SAS comparison</button>}
       {!terminal && <button type="button" className="chat-header-action verification-cancel" disabled={busy} onClick={() => onCancel(flow.id)}>Cancel verification</button>}
       {terminal && <button type="button" className="chat-header-action" onClick={() => onDismiss(flow.id)}>Dismiss</button>}
     </div>

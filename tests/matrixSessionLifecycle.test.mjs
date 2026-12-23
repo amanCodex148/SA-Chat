@@ -14,6 +14,7 @@ import {
   getCryptoDatabasePrefix,
   getSavedSession,
   isSessionExpiredError,
+  isSoftLogoutError,
   MatrixEvents,
   recoverSessionAfterLoggedOutEvent,
   refreshMatrixSession,
@@ -21,6 +22,8 @@ import {
   SessionExpiredError,
   shouldRefreshOnReconnect,
   signOutMatrix,
+  toSessionExpiredError,
+  validateMatrixBaseUrl,
 } from '../src/matrixChat.ts'
 import { revokeOtherMatrixDevices } from '../src/matrixDevices.ts'
 import {
@@ -627,8 +630,13 @@ test('Synapse entrypoint config-update logic adds session policy defaults safely
   )
 
   const adapted = policyScript.replace("path = '/data/homeserver.yaml'", `path = ${JSON.stringify(yamlPath)}`)
-  const pythonExe = path.resolve('backend/.venv/Scripts/python.exe')
-  if (fs.existsSync(pythonExe)) {
+  const pythonExe =
+    process.env.PYTHON ||
+    (process.platform === 'win32'
+      ? path.resolve('backend/.venv/Scripts/python.exe')
+      : 'python3')
+
+  if (process.platform !== 'win32' || fs.existsSync(pythonExe)) {
     execFileSync(pythonExe, ['-c', adapted], {
       env: {
         ...process.env,
@@ -1076,4 +1084,487 @@ test('App.tsx guards post-logout sendTyping cleanup with loggedOutClientsRef and
   assert.match(appSource, /!loggedOutClientsRef\.current\.has\(client\)/)
   assert.match(appSource, /setShowAccount\(false\)/)
   assert.match(appSource, /setFilter\(''\)/)
+})
+
+test('P0-1: cross-tab ordinary logout propagates preserveCryptoStore: true while forced termination omits it', async () => {
+  const sessionMap = createMemoryStorage()
+  const localMap = createMemoryStorage()
+  globalThis.sessionStorage = sessionMap
+  globalThis.localStorage = localMap
+
+  const session = {
+    homeserver: 'https://chat.example.test',
+    userId: '@alice:example.test',
+    deviceId: 'SAWEB_TABTEST',
+    accessToken: 'tok-tab-1',
+    refreshToken: 'ref-tab-1',
+    rememberMe: true,
+    sessionExpiresAt: Date.now() + 86_400_000,
+  }
+  saveSession(session)
+  rememberDeviceIdForUser(session.homeserver, session.userId, session.deviceId, localMap)
+
+  const hub = createFakeBroadcastHub()
+  const received = []
+  const tabBCoordinator = new MatrixTabCoordinator(
+    session,
+    {
+      onSessionTerminated: (reason, details) => {
+        received.push({ reason, preserveCryptoStore: Boolean(details?.preserveCryptoStore) })
+      },
+    },
+    { createChannel: hub, locks: null, localStorage: null, tabId: 'tab-b' },
+  )
+  const tabACoordinator = new MatrixTabCoordinator(
+    session,
+    {},
+    { createChannel: hub, locks: null, localStorage: null, tabId: 'tab-a' },
+  )
+
+  let clearStoresCalls = 0
+  const fakeClient = {
+    getUserId: () => session.userId,
+    getDeviceId: () => session.deviceId,
+    getHomeserverUrl: () => session.homeserver,
+    logout: async () => undefined,
+    stopClient: () => undefined,
+    removeAllListeners: () => undefined,
+    clearStores: async () => { clearStoresCalls += 1 },
+  }
+
+  await signOutMatrix(fakeClient, session, { coordinator: tabACoordinator, reason: 'Signed out cleanly.' })
+  assert.equal(clearStoresCalls, 0)
+  assert.equal(getRememberedDeviceIdForUser(session.homeserver, session.userId, localMap), 'SAWEB_TABTEST')
+  assert.equal(received.length, 1)
+  assert.equal(received[0].reason, 'Signed out cleanly.')
+  assert.equal(received[0].preserveCryptoStore, true)
+
+  // Forced termination broadcast without preserveCryptoStore must NOT set preserveCryptoStore: true
+  const tabC = new MatrixTabCoordinator(session, {}, { createChannel: hub, locks: null, localStorage: null, tabId: 'tab-c' })
+  tabC.broadcastSessionTerminated('Revoked by server.')
+  assert.equal(received.length, 2)
+  assert.equal(received[1].reason, 'Revoked by server.')
+  assert.equal(received[1].preserveCryptoStore, false)
+
+  tabBCoordinator.dispose()
+  tabC.dispose()
+
+  const appSource = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8')
+  assert.match(appSource, /onSessionTerminated:\s*\(reason,\s*details\)\s*=>\s*\{[\s\S]*?preserveCryptoStore:\s*Boolean\(details\?\.preserveCryptoStore\)/)
+})
+
+test('P0-2: soft_logout metadata survives SessionExpiredError wrapping and handles malformed inputs safely', async () => {
+  const softErr = Object.assign(new Error('Unknown token'), {
+    errcode: 'M_UNKNOWN_TOKEN',
+    httpStatus: 401,
+    data: { errcode: 'M_UNKNOWN_TOKEN', soft_logout: true },
+  })
+  const wrappedSoft = toSessionExpiredError(softErr)
+  assert.ok(wrappedSoft instanceof SessionExpiredError)
+  assert.equal(wrappedSoft.softLogout, true)
+  assert.equal(wrappedSoft.data?.soft_logout, true)
+  assert.equal(wrappedSoft.errcode, 'M_UNKNOWN_TOKEN')
+  assert.equal(wrappedSoft.httpStatus, 401)
+  assert.equal(isSoftLogoutError(wrappedSoft), true)
+
+  const hardErr = Object.assign(new Error('Hard revoked'), {
+    errcode: 'M_UNKNOWN_TOKEN',
+    httpStatus: 401,
+    data: { errcode: 'M_UNKNOWN_TOKEN', soft_logout: false },
+  })
+  const wrappedHard = toSessionExpiredError(hardErr)
+  assert.equal(wrappedHard.softLogout, false)
+  assert.equal(wrappedHard.data?.soft_logout, false)
+  assert.equal(isSoftLogoutError(wrappedHard), false)
+
+  // Malformed / missing metadata safely evaluates false
+  assert.equal(isSoftLogoutError(null), false)
+  assert.equal(isSoftLogoutError({ data: { soft_logout: 'true' } }), false)
+  assert.equal(isSoftLogoutError(toSessionExpiredError({ httpStatus: 401, data: { soft_logout: 1 } })), false)
+
+  // refreshMatrixSession propagates soft_logout: true on invalid refresh token
+  const sessionMap = createMemoryStorage()
+  const localMap = createMemoryStorage()
+  globalThis.sessionStorage = sessionMap
+  globalThis.localStorage = localMap
+  const session = {
+    homeserver: 'https://chat.example.test',
+    userId: '@alice:example.test',
+    deviceId: 'SAWEB_SOFT',
+    accessToken: 'tok-expired',
+    refreshToken: 'ref-soft',
+    rememberMe: true,
+    sessionExpiresAt: Date.now() + 86_400_000,
+  }
+  saveSession(session)
+  const fakeClient = {
+    http: { opts: { refreshToken: 'ref-soft' } },
+    getUserId: () => session.userId,
+    getDeviceId: () => session.deviceId,
+    getRefreshToken: () => 'ref-soft',
+    setAccessToken: () => undefined,
+    refreshToken: async () => { throw softErr },
+  }
+  await assert.rejects(
+    () => refreshMatrixSession(fakeClient, session, { force: true }),
+    (err) => err instanceof SessionExpiredError && isSoftLogoutError(err) === true,
+  )
+})
+
+test('P0-3: refreshMatrixSession preserves unrotated refreshToken, propagates network errors, and ignores result after logout', async () => {
+  const sessionMap = createMemoryStorage()
+  const localMap = createMemoryStorage()
+  globalThis.sessionStorage = sessionMap
+  globalThis.localStorage = localMap
+
+  const session = {
+    homeserver: 'https://chat.example.test',
+    userId: '@alice:example.test',
+    deviceId: 'SAWEB_REF1',
+    accessToken: 'tok-old',
+    refreshToken: 'ref-keep',
+    rememberMe: true,
+    sessionExpiresAt: Date.now() + 86_400_000,
+  }
+  saveSession(session)
+
+  // 1) Unrotated refresh_token (omitted from response) preserves existing refreshToken & broadcasts
+  const broadcasted = []
+  const hub = createFakeBroadcastHub()
+  const observer = new MatrixTabCoordinator(
+    session,
+    { onTokensSynced: (s) => broadcasted.push(s) },
+    { createChannel: hub, locks: null, localStorage: null, tabId: 'obs' },
+  )
+  const coordinator = new MatrixTabCoordinator(
+    session,
+    {},
+    { createChannel: hub, locks: null, localStorage: null, tabId: 'lead' },
+  )
+  let refreshCalls = 0
+  const client = {
+    http: { opts: { refreshToken: 'ref-keep' } },
+    getUserId: () => session.userId,
+    getDeviceId: () => session.deviceId,
+    getHomeserverUrl: () => session.homeserver,
+    getRefreshToken: () => 'ref-keep',
+    setAccessToken: (t) => { client.lastAccess = t },
+    stopClient: () => undefined,
+    removeAllListeners: () => undefined,
+    refreshToken: async () => {
+      refreshCalls += 1
+      return { access_token: 'tok-new-1', expires_in_ms: 300_000 }
+    },
+  }
+  const [r1, r2] = await Promise.all([
+    refreshMatrixSession(client, session, { coordinator, force: true }),
+    refreshMatrixSession(client, session, { coordinator, force: true }),
+  ])
+  assert.equal(refreshCalls, 1)
+  assert.equal(r1.accessToken, 'tok-new-1')
+  assert.equal(r2.accessToken, 'tok-new-1')
+  assert.equal(r1.refreshToken, 'ref-keep')
+  assert.equal(client.http.opts.refreshToken, 'ref-keep')
+  assert.equal(broadcasted.length, 1)
+  assert.equal(broadcasted[0].refreshToken, 'ref-keep')
+
+  // 2) Transient network error propagates unchanged (NOT wrapped as SessionExpiredError)
+  client.refreshToken = async () => { throw new TypeError('Failed to fetch') }
+  await assert.rejects(
+    () => refreshMatrixSession(client, r1, { force: true }),
+    (err) => err instanceof TypeError && !(err instanceof SessionExpiredError),
+  )
+
+  // 3) Logout during in-flight refresh prevents re-persisting rotated tokens
+  let resolveSlowRefresh
+  client.refreshToken = () => new Promise((resolve) => { resolveSlowRefresh = resolve })
+  const pendingRefresh = refreshMatrixSession(client, r1, { coordinator, force: true })
+  await Promise.resolve()
+  await clearLocalSessionState(client, r1, {
+    clearScheduledMessages: false,
+    clearDeviceId: false,
+    clearCryptoStore: false,
+    clearRememberedDevice: false,
+  })
+  resolveSlowRefresh({ access_token: 'tok-after-logout', refresh_token: 'ref-after-logout', expires_in_ms: 300_000 })
+  await assert.rejects(
+    () => pendingRefresh,
+    (err) => err instanceof SessionExpiredError,
+  )
+  assert.equal(getSavedSession(), null)
+  assert.equal(broadcasted.length, 1)
+
+  coordinator.dispose()
+  observer.dispose()
+})
+
+test('P0-3: connectMatrix SDK onTokenRefresh uses latest session, broadcasts tokens, and ignores post-logout callbacks', async () => {
+  const sessionMap = createMemoryStorage()
+  const localMap = createMemoryStorage()
+  globalThis.sessionStorage = sessionMap
+  globalThis.localStorage = localMap
+  globalThis.window = { isSecureContext: true, location: { origin: 'https://chat.example.test', hostname: 'chat.example.test' } }
+
+  const session = {
+    homeserver: 'https://chat.example.test',
+    userId: '@alice:example.test',
+    deviceId: 'SAWEB_SDKREF',
+    accessToken: 'tok-init',
+    refreshToken: 'ref-init',
+    accessTokenExpiresAt: Date.now() + 600_000,
+    rememberMe: true,
+    sessionExpiresAt: Date.now() + 86_400_000,
+  }
+  saveSession(session)
+
+  const hub = createFakeBroadcastHub()
+  const broadcasted = []
+  const observer = new MatrixTabCoordinator(
+    session,
+    { onTokensSynced: (s) => broadcasted.push(s) },
+    { createChannel: hub, locks: null, localStorage: null, tabId: 'obs2' },
+  )
+  const coordinator = new MatrixTabCoordinator(
+    session,
+    {},
+    { createChannel: hub, locks: null, localStorage: null, tabId: 'lead2' },
+  )
+
+  let capturedOnTokenRefresh = null
+  const fakeClient = {
+    http: { opts: { refreshToken: 'ref-init' } },
+    getUserId: () => session.userId,
+    getDeviceId: () => session.deviceId,
+    getHomeserverUrl: () => session.homeserver,
+    getRefreshToken: () => 'ref-init',
+    setAccessToken: () => undefined,
+    whoami: async () => ({ user_id: session.userId, device_id: session.deviceId }),
+    initRustCrypto: async () => undefined,
+    stopClient: () => undefined,
+    removeAllListeners: () => undefined,
+  }
+
+  const client = await connectMatrix(session, {
+    coordinator,
+    createClientFn: (opts) => {
+      capturedOnTokenRefresh = opts.onTokenRefresh
+      return fakeClient
+    },
+  })
+  assert.equal(typeof capturedOnTokenRefresh, 'function')
+
+  // First SDK callback preserves unrotated refreshToken and broadcasts
+  capturedOnTokenRefresh({ accessToken: 'tok-sdk-1' })
+  assert.equal(getSavedSession()?.accessToken, 'tok-sdk-1')
+  assert.equal(getSavedSession()?.refreshToken, 'ref-init')
+  assert.equal(broadcasted.length, 1)
+
+  // Second SDK callback merges against latest session (tok-sdk-1 -> tok-sdk-2) and rotates refreshToken
+  capturedOnTokenRefresh({ accessToken: 'tok-sdk-2', refreshToken: 'ref-sdk-2' })
+  assert.equal(getSavedSession()?.accessToken, 'tok-sdk-2')
+  assert.equal(getSavedSession()?.refreshToken, 'ref-sdk-2')
+  assert.equal(broadcasted.length, 2)
+
+  // After logout, stale SDK callback must NOT re-persist tokens
+  await clearLocalSessionState(client, getSavedSession(), {
+    clearScheduledMessages: false,
+    clearDeviceId: false,
+    clearCryptoStore: false,
+    clearRememberedDevice: false,
+  })
+  capturedOnTokenRefresh({ accessToken: 'tok-ghost', refreshToken: 'ref-ghost' })
+  assert.equal(getSavedSession(), null)
+  assert.equal(broadcasted.length, 2)
+
+  coordinator.dispose()
+  observer.dispose()
+})
+
+test('P1-2: recoverSessionAfterLoggedOutEvent distinguishes transient 500/503/network errors from genuine revocation', async () => {
+  const { sessionMap, localMap } = setupBrowserEnv()
+  const session = {
+    homeserver: 'https://chat.example.test',
+    userId: '@alice:example.test',
+    deviceId: 'SAWEB_TRANS',
+    accessToken: 'tok-1',
+    refreshToken: 'ref-1',
+    rememberMe: true,
+    sessionExpiresAt: Date.now() + 86_400_000,
+  }
+  saveSession(session)
+
+  const makeClient = (refreshFn) => ({
+    http: { opts: { refreshToken: 'ref-1' } },
+    getUserId: () => session.userId,
+    getDeviceId: () => session.deviceId,
+    getRefreshToken: () => 'ref-1',
+    setAccessToken: () => undefined,
+    refreshToken: refreshFn,
+  })
+
+  // Network disconnect -> NOT a SessionExpiredError
+  const netRes = await recoverSessionAfterLoggedOutEvent(makeClient(async () => { throw new TypeError('Failed to fetch') }), session)
+  assert.equal(netRes.recovered, false)
+  assert.equal(isSessionExpiredError(netRes.error), false)
+
+  // HTTP 500 -> NOT a SessionExpiredError
+  const err500 = Object.assign(new Error('Internal Server Error'), { httpStatus: 500 })
+  const res500 = await recoverSessionAfterLoggedOutEvent(makeClient(async () => { throw err500 }), session)
+  assert.equal(res500.recovered, false)
+  assert.equal(isSessionExpiredError(res500.error), false)
+
+  // HTTP 503 -> NOT a SessionExpiredError
+  const err503 = Object.assign(new Error('Service Unavailable'), { httpStatus: 503 })
+  const res503 = await recoverSessionAfterLoggedOutEvent(makeClient(async () => { throw err503 }), session)
+  assert.equal(res503.recovered, false)
+  assert.equal(isSessionExpiredError(res503.error), false)
+
+  // Genuine M_UNKNOWN_TOKEN -> IS a SessionExpiredError
+  const err401 = Object.assign(new Error('Unknown token'), { errcode: 'M_UNKNOWN_TOKEN', httpStatus: 401, data: { errcode: 'M_UNKNOWN_TOKEN', soft_logout: false } })
+  const res401 = await recoverSessionAfterLoggedOutEvent(makeClient(async () => { throw err401 }), session)
+  assert.equal(res401.recovered, false)
+  assert.equal(isSessionExpiredError(res401.error), true)
+
+  // Subsequent successful recovery after transient failure
+  const okRes = await recoverSessionAfterLoggedOutEvent(makeClient(async () => ({
+    access_token: 'tok-recovered',
+    refresh_token: 'ref-recovered',
+    expires_in_ms: 300_000,
+  })), session)
+  assert.equal(okRes.recovered, true)
+  assert.equal(okRes.session.accessToken, 'tok-recovered')
+  assert.equal(sessionMap.getItem(SESSION_STORAGE_KEY)?.includes('tok-recovered'), true)
+  assert.equal(localMap.getItem(REMEMBERED_SESSION_STORAGE_KEY)?.includes('tok-recovered'), true)
+})
+
+test('P1-3: App.tsx wires transient SessionLoggedOut retry, forced-end/no-client push cleanup, and pre-revoke push unregistration', () => {
+  const appSource = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8')
+  assert.match(appSource, /if \(recovery && !matrixApi\.isSessionExpiredError\(recoveryErr\)\)/)
+  assert.match(appSource, /loggedOutRecoveryAttempts < 3/)
+  assert.match(appSource, /loggedOutRecoveryTimer/)
+  const revokeIdx = appSource.indexOf('const outcome = await service.revokeDevice(deviceId, requestPassword, options)')
+  const preUnregIdx = appSource.lastIndexOf('await unregisterDeviceWebPush(', revokeIdx)
+  assert.ok(revokeIdx > 0 && preUnregIdx > 0 && preUnregIdx < revokeIdx, 'unregisterDeviceWebPush must run before service.revokeDevice()')
+})
+
+test('P2-1: MatrixTabCoordinator storage-lease refresh lock serializes tabs without navigator.locks and never steals active lease', async () => {
+  const sharedStorage = createMemoryStorage()
+  const session = {
+    homeserver: 'https://chat.example.test',
+    userId: '@alice:example.test',
+    deviceId: 'SAWEB_LEASE',
+    accessToken: 'tok',
+    refreshToken: 'ref',
+  }
+  const tabA = new MatrixTabCoordinator(session, {}, { locks: null, localStorage: sharedStorage, createChannel: null, tabId: 'tab-a', leaseTtlMs: 2_000 })
+  const tabB = new MatrixTabCoordinator(session, {}, { locks: null, localStorage: sharedStorage, createChannel: null, tabId: 'tab-b', leaseTtlMs: 2_000 })
+
+  const events = []
+  let releaseA
+  const pA = tabA.withRefreshLock(async () => {
+    events.push('A:start')
+    await new Promise((resolve) => { releaseA = resolve })
+    events.push('A:end')
+    return 'A'
+  })
+  await new Promise((r) => setTimeout(r, 20))
+  const pB = tabB.withRefreshLock(async () => {
+    events.push('B:start')
+    events.push('B:end')
+    return 'B'
+  })
+  await new Promise((r) => setTimeout(r, 80))
+  assert.deepEqual(events, ['A:start'], 'tab B must wait for tab A to release storage refresh lease')
+  releaseA()
+  assert.equal(await pA, 'A')
+  assert.equal(await pB, 'B')
+  assert.deepEqual(events, ['A:start', 'A:end', 'B:start', 'B:end'])
+  tabA.dispose()
+  tabB.dispose()
+})
+
+test('P2-6: validateMatrixBaseUrl rejects insecure public HTTP URLs and permits HTTPS/localhost/bracketed IPv6', () => {
+  assert.equal(validateMatrixBaseUrl('https://chat.example.com/', { requireHttps: true }), 'https://chat.example.com')
+  assert.equal(validateMatrixBaseUrl('http://localhost:8008/', { requireHttps: true }), 'http://localhost:8008')
+  assert.equal(validateMatrixBaseUrl('http://[::1]:8008/', { requireHttps: true }), 'http://[::1]:8008')
+  assert.throws(
+    () => validateMatrixBaseUrl('http://chat.example.com', { requireHttps: true }),
+    /Insecure HTTP Matrix homeserver URLs are blocked/i,
+  )
+  assert.throws(
+    () => validateMatrixBaseUrl('ftp://chat.example.com', { requireHttps: true }),
+    /must use HTTPS/i,
+  )
+})
+
+test('P3.1-1: stale former leader demotes to standby on lease conflict, stops heartbeat, and recovers when active leader disappears', async (t) => {
+  const sharedStorage = createMemoryStorage()
+  const session = {
+    homeserver: 'https://chat.example.test',
+    userId: '@alice:example.test',
+    deviceId: 'SAWEB_DEMOTE',
+    accessToken: 'tok',
+    refreshToken: 'ref',
+  }
+  const roles = []
+  const tabA = new MatrixTabCoordinator(
+    session,
+    { onRoleChange: (r) => roles.push(r) },
+    { locks: null, localStorage: sharedStorage, createChannel: null, tabId: 'tab-a', leaseTtlMs: 300, heartbeatMs: 40 },
+  )
+  t.after(() => tabA.dispose())
+  assert.equal(await tabA.start(), 'leader')
+
+  // Simulate Tab B holding a valid active lease (as if Tab A woke from suspension)
+  const leaseKey = `sa-chat.tab-lease.${sessionCoordinationKey(session)}`
+  sharedStorage.setItem(leaseKey, JSON.stringify({ tabId: 'tab-b', expiresAt: Date.now() + 2_000 }))
+
+  await new Promise((r) => setTimeout(r, 90))
+  assert.equal(roles.at(-1), 'standby', 'stale leader must demote to standby when another tab holds an active lease')
+  assert.equal(JSON.parse(sharedStorage.getItem(leaseKey)).tabId, 'tab-b', 'stale leader must NOT overwrite tab B lease')
+
+  // Simulate Tab B disappearing; Tab A's lease poll must re-elect it as leader
+  sharedStorage.removeItem(leaseKey)
+  await new Promise((r) => setTimeout(r, 320))
+  assert.equal(roles.at(-1), 'leader', 'demoted tab must recover leadership once active leader disappears')
+  assert.deepEqual(roles.slice(0, 3), ['leader', 'standby', 'leader'])
+})
+
+test('P3.1-2: storage-lease refresh lock renews during slow operations longer than TTL and never overwrites another tab lease', async () => {
+  const sharedStorage = createMemoryStorage()
+  const session = {
+    homeserver: 'https://chat.example.test',
+    userId: '@alice:example.test',
+    deviceId: 'SAWEB_RENEW',
+    accessToken: 'tok',
+    refreshToken: 'ref',
+  }
+  const lockKey = `sa-chat:refresh:${sessionCoordinationKey(session)}`
+  const tabA = new MatrixTabCoordinator(session, {}, { locks: null, localStorage: sharedStorage, createChannel: null, tabId: 'tab-a', leaseTtlMs: 180 })
+  const tabB = new MatrixTabCoordinator(session, {}, { locks: null, localStorage: sharedStorage, createChannel: null, tabId: 'tab-b', leaseTtlMs: 180 })
+
+  const events = []
+  const pA = tabA.withRefreshLock(async () => {
+    events.push('A:start')
+    // Wait longer than leaseTtlMs (180ms) — renewal must keep Tab A's lease alive
+    await new Promise((r) => setTimeout(r, 320))
+    events.push('A:end')
+  })
+  await new Promise((r) => setTimeout(r, 20))
+  const pB = tabB.withRefreshLock(async () => {
+    events.push('B:start')
+    events.push('B:end')
+  })
+  await Promise.all([pA, pB])
+  assert.deepEqual(events, ['A:start', 'A:end', 'B:start', 'B:end'])
+  assert.equal(sharedStorage.getItem(lockKey), null)
+
+  // Ownership change during slow operation: stale owner must NOT overwrite or delete Tab B's lease
+  await tabA.withRefreshLock(async () => {
+    sharedStorage.setItem(lockKey, JSON.stringify({ tabId: 'tab-b', expiresAt: Date.now() + 5_000 }))
+    await new Promise((r) => setTimeout(r, 120))
+  })
+  assert.equal(JSON.parse(sharedStorage.getItem(lockKey)).tabId, 'tab-b')
+  tabA.dispose()
+  tabB.dispose()
 })

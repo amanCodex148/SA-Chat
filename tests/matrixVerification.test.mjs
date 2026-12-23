@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
+import path from 'node:path'
 import test from 'node:test'
 import { CryptoEvent } from 'matrix-js-sdk/lib/crypto-api/CryptoEvent.js'
 import { VerificationPhase, VerificationRequestEvent, VerifierEvent } from 'matrix-js-sdk/lib/crypto-api/verification.js'
@@ -640,4 +642,353 @@ test('KeysChanged cannot trigger refresh after dispose and DevicesUpdated clears
   await nextFrame()
   assert.equal(deviceInfoCalls, baseline)
   assert.equal(client.listenerCount(CryptoEvent.KeysChanged), 0)
+})
+
+test('recovers SAS callbacks via getShowSasCallbacks() if ShowSas event was missed', async (t) => {
+  const { service, client } = createHarness()
+  t.after(() => service.dispose())
+  const showSas = { sas: { decimal: [123, 456, 789] }, confirm: async () => {}, mismatch: () => {}, cancel: () => {} }
+  // Request has a verifier whose ShowSas event never fires, only getShowSasCallbacks() returns it later
+  const req = new FakeRequest({ otherUserId: ownUserId, otherDeviceId: 'DEVICE_C', roomId: undefined, transactionId: 'missed-sas-evt' })
+  client.emit(CryptoEvent.VerificationRequestReceived, req)
+  const id = service.getSnapshot().flows[0].id
+  let lateCallbacks = null
+  const verifier = new FakeVerifier(null)
+  verifier.getShowSasCallbacks = () => lateCallbacks
+  req.phase = VerificationPhase.Started
+  req.chosenMethod = 'm.sas.v1'
+  req.verifier = verifier
+  service.syncActiveFlows()
+  assert.equal(service.getSnapshot().flows[0].sas, undefined)
+  assert.equal(verifier.verifyCalls, 1)
+
+  // SDK populates callbacks without emitting ShowSas
+  lateCallbacks = showSas
+  service.syncActiveFlows()
+  const flow = service.getSnapshot().flows.find((f) => f.id === id)
+  assert.deepEqual(flow.sas.decimal, [123, 456, 789])
+  assert.equal(verifier.verifyCalls, 1)
+})
+
+test('tracks multiple simultaneous verification requests independently', async (t) => {
+  const { service, client } = createHarness({ room: makeRoom() })
+  t.after(() => service.dispose())
+  const ownReq = new FakeRequest({ otherUserId: ownUserId, otherDeviceId: 'DEVICE_C', roomId: undefined, transactionId: 'multi-own' })
+  const dmReq = new FakeRequest({ otherUserId: peerUserId, otherDeviceId: 'DEVICE_B', roomId: '!dm:example.test', transactionId: 'multi-dm' })
+  client.emit(CryptoEvent.VerificationRequestReceived, ownReq)
+  client.emit(CryptoEvent.VerificationRequestReceived, dmReq)
+  const flows = service.getSnapshot().flows
+  assert.equal(flows.length, 2)
+  assert.notEqual(flows[0].requestKey, flows[1].requestKey)
+  await service.acceptRequest(flows[0].id)
+  assert.equal(ownReq.phase, VerificationPhase.Ready)
+  assert.equal(dmReq.phase, VerificationPhase.Requested)
+})
+
+test('confirmSas deduplicates concurrent confirmations and restores callbacks on error', async (t) => {
+  const { service, client } = createHarness()
+  t.after(() => service.dispose())
+  let confirmCalls = 0
+  let releaseConfirm
+  let shouldFail = true
+  const showSas = {
+    sas: { emoji: [['🐶', 'Dog']] },
+    confirm: async () => {
+      confirmCalls += 1
+      await new Promise((resolve) => { releaseConfirm = resolve })
+      if (shouldFail) throw new Error('network error sending mac')
+    },
+    mismatch: () => {},
+    cancel: () => {},
+  }
+  const req = new FakeRequest({ otherUserId: ownUserId, otherDeviceId: 'DEVICE_C', roomId: undefined, showSas, transactionId: 'confirm-guard-txn' })
+  client.emit(CryptoEvent.VerificationRequestReceived, req)
+  const id = service.getSnapshot().flows[0].id
+  await service.acceptRequest(id)
+  await service.startSas(id)
+  await nextFrame()
+
+  const first = service.confirmSas(id)
+  const second = service.confirmSas(id)
+  await nextFrame()
+  releaseConfirm()
+  await Promise.all([first, second])
+  assert.equal(confirmCalls, 1)
+  const afterFail = service.getSnapshot().flows[0]
+  assert.equal(afterFail.sasConfirmed, false)
+  assert.ok(afterFail.sas)
+  assert.match(afterFail.error, /network error/i)
+
+  // Retry succeeds cleanly
+  shouldFail = false
+  const retry = service.confirmSas(id)
+  await nextFrame()
+  releaseConfirm()
+  await retry
+  assert.equal(confirmCalls, 2)
+  assert.equal(service.getSnapshot().flows[0].sasConfirmed, true)
+  assert.equal(service.getSnapshot().flows[0].error, undefined)
+})
+
+test('completes flow when request.phase transitions to Done even before verifier promise resolves', async (t) => {
+  const { service, client } = createHarness()
+  t.after(() => service.dispose())
+  const showSas = { sas: { emoji: [['🐱', 'Cat']] }, confirm: async () => {}, mismatch: () => {}, cancel: () => {} }
+  const req = new FakeRequest({ otherUserId: ownUserId, otherDeviceId: 'DEVICE_C', roomId: undefined, showSas, transactionId: 'phase-done-txn' })
+  client.emit(CryptoEvent.VerificationRequestReceived, req)
+  const id = service.getSnapshot().flows[0].id
+  await service.acceptRequest(id)
+  await service.startSas(id)
+  await nextFrame()
+  await service.confirmSas(id)
+  assert.equal(service.getSnapshot().flows[0].completed, false)
+
+  // Simulate SDK transitioning request phase to Done before verifier.verify() resolves
+  req.phase = VerificationPhase.Done
+  req.emit(VerificationRequestEvent.Change)
+  assert.equal(service.getSnapshot().flows[0].completed, true)
+  assert.equal(service.getSnapshot().flows[0].sas, undefined)
+})
+
+test('refreshDevices emits loading -> loaded/empty/error states and falls back to downloadKeysForUsers', async (t) => {
+  const { service, client, crypto, snapshots } = createHarness()
+  t.after(() => service.dispose())
+  service.setObservedUsers([ownUserId, peerUserId])
+  await nextFrame()
+
+  // Simulate tracked contact returning empty from getUserDeviceInfo while server /keys/query has a device
+  crypto.getUserDeviceInfo = async () => new Map([
+    [ownUserId, new Map([[ownDeviceId, { deviceId: ownDeviceId, displayName: 'Laptop' }]])],
+    [peerUserId, new Map()],
+  ])
+  crypto.getUserVerificationStatus = async () => ({
+    known: true,
+    isVerified: () => true,
+    isCrossSigningVerified: () => true,
+    wasCrossSigningVerified: () => true,
+    needsUserApproval: false,
+  })
+  crypto.getDeviceVerificationStatus = async (userId, deviceId) => ({
+    blocked: false,
+    localVerified: false,
+    crossSigningVerified: userId === ownUserId && deviceId === ownDeviceId,
+    signedByOwner: false,
+    isVerified: () => userId === ownUserId && deviceId === ownDeviceId,
+  })
+  let downloadCalls = 0
+  client.downloadKeysForUsers = async (ids) => {
+    downloadCalls += 1
+    return {
+      device_keys: {
+        [ids[0]]: {
+          PEER_DEV_1: { unsigned: { device_display_name: 'Android Chrome' } },
+        },
+      },
+    }
+  }
+
+  snapshots.length = 0
+  await service.refreshDevices()
+  assert.equal(downloadCalls, 1)
+  const loadingPeer = snapshots[0].users.find((u) => u.userId === peerUserId)
+  assert.equal(loadingPeer.loadState, 'loading')
+
+  const loadedPeer = service.getSnapshot().users.find((u) => u.userId === peerUserId)
+  assert.equal(loadedPeer.loadState, 'loaded')
+  assert.equal(loadedPeer.devices.length, 1)
+  assert.equal(loadedPeer.devices[0].deviceId, 'PEER_DEV_1')
+  assert.equal(loadedPeer.devices[0].displayName, 'Android Chrome')
+  // Cross-signing identity is verified, but individual device MUST stay unverified
+  assert.equal(loadedPeer.trust.crossSigningVerified, true)
+  assert.equal(loadedPeer.devices[0].trust, 'unverified')
+
+  // Empty state when server reports zero devices for contact
+  client.downloadKeysForUsers = async () => ({ device_keys: { [peerUserId]: {} } })
+  await service.refreshDevices()
+  const emptyPeer = service.getSnapshot().users.find((u) => u.userId === peerUserId)
+  assert.equal(emptyPeer.loadState, 'empty')
+  assert.equal(emptyPeer.devices.length, 0)
+
+  // Error state when download fails, then retry succeeds
+  client.downloadKeysForUsers = async () => { throw new Error('offline') }
+  await service.refreshDevices()
+  const errorPeer = service.getSnapshot().users.find((u) => u.userId === peerUserId)
+  assert.equal(errorPeer.loadState, 'error')
+  assert.match(errorPeer.error, /could not load device information/i)
+
+  client.downloadKeysForUsers = async () => ({
+    device_keys: { [peerUserId]: { PEER_DEV_RETRY: { unsigned: { device_display_name: 'Phone' } } } },
+  })
+  await service.refreshDevices()
+  const retriedPeer = service.getSnapshot().users.find((u) => u.userId === peerUserId)
+  assert.equal(retriedPeer.loadState, 'loaded')
+  assert.equal(retriedPeer.devices[0].deviceId, 'PEER_DEV_RETRY')
+})
+
+test('stale refreshDevices response cannot overwrite newer device list state', async (t) => {
+  const { service, crypto } = createHarness()
+  t.after(() => service.dispose())
+  let resolveFirst
+  let call = 0
+  crypto.getUserDeviceInfo = async () => {
+    call += 1
+    if (call === 1) {
+      await new Promise((resolve) => { resolveFirst = resolve })
+      return new Map([[ownUserId, new Map([['STALE_DEV', { deviceId: 'STALE_DEV', displayName: 'Old' }]])]])
+    }
+    return new Map([[ownUserId, new Map([['NEW_DEV', { deviceId: 'NEW_DEV', displayName: 'New' }]])]])
+  }
+
+  const first = service.refreshDevices()
+  const second = service.refreshDevices()
+  await second
+  resolveFirst()
+  await first
+
+  const own = service.getSnapshot().users.find((u) => u.userId === ownUserId)
+  assert.equal(own.loadState, 'loaded')
+  assert.equal(own.devices[0].deviceId, 'NEW_DEV')
+})
+
+test('P1-4: revokeOtherDevices blocks concurrent calls and surfaces refreshDevices failure', async (t) => {
+  const { service, crypto, client } = createHarness()
+  t.after(() => service.dispose())
+
+  // 1) refreshDevices failure must throw instead of silently returning []
+  crypto.getUserDeviceInfo = async () => { throw new Error('homeserver unreachable') }
+  client.downloadKeysForUsers = async () => { throw new Error('homeserver unreachable') }
+  await assert.rejects(
+    () => service.revokeOtherDevices(async () => 'password'),
+    /Could not load device information/i,
+  )
+
+  // 2) Concurrent revokeOtherDevices calls are blocked by single-flight lock
+  let releaseRefresh
+  let refreshCallCount = 0
+  crypto.getUserDeviceInfo = () => {
+    refreshCallCount += 1
+    if (refreshCallCount === 1) {
+      return new Promise((resolve) => {
+        releaseRefresh = () => resolve(new Map([[ownUserId, new Map([[ownDeviceId, { deviceId: ownDeviceId }]])]]))
+      })
+    }
+    return Promise.resolve(new Map([[ownUserId, new Map([[ownDeviceId, { deviceId: ownDeviceId }]])]]))
+  }
+  const first = service.revokeOtherDevices(async () => 'password')
+  await assert.rejects(
+    () => service.revokeOtherDevices(async () => 'password'),
+    /already in progress/i,
+  )
+  releaseRefresh()
+  assert.deepEqual(await first, [])
+})
+
+test('P2-5: requestDeviceVerification blocks concurrent duplicate requests and dialog suppresses waiting text when timed out', async (t) => {
+  const { service, crypto } = createHarness()
+  t.after(() => service.dispose())
+  let releaseCheck
+  let firstReadyCheck = true
+  crypto.isCrossSigningReady = () => {
+    if (firstReadyCheck) {
+      firstReadyCheck = false
+      return new Promise((resolve) => { releaseCheck = () => resolve(true) })
+    }
+    return Promise.resolve(true)
+  }
+  crypto.getUserDeviceInfo = async () => new Map([[ownUserId, new Map([['OTHER_DEV', { deviceId: 'OTHER_DEV' }]])]])
+  crypto.requestDeviceVerification = async () => new FakeRequest({ transactionId: 'txn-dup', otherUserId: ownUserId, otherDeviceId: 'OTHER_DEV' })
+
+  const first = service.requestDeviceVerification(ownUserId, 'OTHER_DEV')
+  await assert.rejects(
+    () => service.requestDeviceVerification(ownUserId, ' OTHER_DEV '),
+    /already in progress/i,
+  )
+  releaseCheck?.()
+  assert.ok(await first)
+
+  const dialogSource = fs.readFileSync(path.resolve('src/components/DeviceVerificationDialog.tsx'), 'utf8')
+  assert.match(dialogSource, /flow\.sasConfirmed && !flow\.completed && !timedOut/)
+  assert.match(dialogSource, /setConfirmRevokeId\(null\)/)
+  assert.match(dialogSource, /setConfirmRevokeOthers\(false\)/)
+})
+
+function makeTransitionedWrapper() {
+  const err = new Error('VerificationRequest: inner phase == Transitioned but no verifier!')
+  return {
+    initiatedByMe: true,
+    get phase() { throw err },
+    get pending() { throw err },
+    get timeout() { throw err },
+    get transactionId() { return 'transitioned-no-verifier-txn' },
+    get otherUserId() { return ownUserId },
+    get otherDeviceId() { return 'DEVICE_TRANS' },
+  }
+}
+
+test('P3.2-E5: reconcileInProgressRequests safely skips transitioned wrapper without throwing', async (t) => {
+  const { service, crypto } = createHarness()
+  t.after(() => service.dispose())
+  const diagnostics = []
+  const origInfo = console.info
+  console.info = (...args) => {
+    if (args[0] === '[SA Chat verification]') diagnostics.push({ event: args[1], details: args[2] })
+  }
+  t.after(() => { console.info = origInfo })
+
+  crypto.getVerificationRequestsToDeviceInProgress = () => [makeTransitionedWrapper()]
+
+  let count = -1
+  assert.doesNotThrow(() => {
+    count = service.reconcileInProgressRequests()
+  })
+  assert.equal(count, 0)
+  const errDiag = diagnostics.find((d) => d.event === 'pending-requests-reconcile-error')
+  assert.ok(errDiag, 'Expected pending-requests-reconcile-error diagnostic')
+  assert.equal(errDiag.details?.candidateIndex, 0)
+  assert.equal(service.getSnapshot().flows.length, 0)
+
+  // Service remains usable for subsequent valid requests
+  const valid = new FakeRequest({ otherUserId: ownUserId, otherDeviceId: 'DEVICE_OK', transactionId: 'after-error-txn', initiatedByMe: false })
+  crypto.getVerificationRequestsToDeviceInProgress = () => [valid]
+  assert.equal(service.reconcileInProgressRequests(), 1)
+  assert.equal(service.getSnapshot().flows.length, 1)
+})
+
+test('P3.2-E5: reconcileInProgressRequests continues past throwing candidate in mixed collection', (t) => {
+  const { service, crypto } = createHarness()
+  t.after(() => service.dispose())
+
+  const valid1 = new FakeRequest({ otherUserId: ownUserId, otherDeviceId: 'DEVICE_1', transactionId: 'mixed-txn-1', initiatedByMe: false })
+  const broken = makeTransitionedWrapper()
+  const valid2 = new FakeRequest({ otherUserId: ownUserId, otherDeviceId: 'DEVICE_2', transactionId: 'mixed-txn-2', initiatedByMe: true })
+  crypto.getVerificationRequestsToDeviceInProgress = () => [valid1, broken, valid2]
+
+  const count = service.reconcileInProgressRequests()
+  assert.equal(count, 2)
+  assert.equal(service.getSnapshot().flows.length, 2)
+})
+
+test('P3.2-E5: transitioned wrapper during reconciliation does not disturb active SAS flow', async (t) => {
+  const { service, client, crypto } = createHarness()
+  t.after(() => service.dispose())
+  const showSas = { sas: { emoji: [['🐶', 'Dog']] }, confirm: async () => {}, mismatch: () => {}, cancel: () => {} }
+  const activeReq = new FakeRequest({ otherUserId: ownUserId, otherDeviceId: 'DEVICE_C', roomId: undefined, showSas, transactionId: 'active-sas-txn' })
+  client.emit(CryptoEvent.VerificationRequestReceived, activeReq)
+  const id = service.getSnapshot().flows[0].id
+  await service.acceptRequest(id)
+  await service.startSas(id)
+  await nextFrame()
+  assert.ok(service.getSnapshot().flows[0].sas)
+
+  crypto.getVerificationRequestsToDeviceInProgress = () => [makeTransitionedWrapper()]
+  assert.doesNotThrow(() => service.reconcileInProgressRequests())
+  const stillActive = service.getSnapshot().flows[0]
+  assert.equal(stillActive.id, id)
+  assert.ok(stillActive.sas)
+  assert.equal(stillActive.completed, false)
+})
+
+test('P3.2-E5: App.tsx syncListener isolates verification reconciliation failures from SyncApi loop', () => {
+  const appSource = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8')
+  assert.match(appSource, /try\s*\{\s*verificationService\?\.reconcileInProgressRequests\(\)\s*\}\s*catch\s*\(error\)\s*\{\s*console\.warn\('\[SA Chat verification\] sync-reconcile-error'/)
 })

@@ -6,6 +6,7 @@ import {
   normalizeDeviceDisplayName,
   renameMatrixDevice,
   revokeMatrixDevice,
+  revokeOtherMatrixDevices,
 } from '../src/matrixDevices.ts'
 import { getCryptoDatabasePrefix } from '../src/matrixChat.ts'
 
@@ -200,3 +201,40 @@ if (stagingUrl) {
     }
   })
 }
+
+test('P1-4: revokeMatrixDevice fails closed on omitted allowCurrentDevice and revokeOtherMatrixDevices rejects empty currentDeviceId', async () => {
+  let deleteCalls = 0
+  const fakeClient = {
+    deleteDevice: async () => { deleteCalls += 1 },
+    deleteMultipleDevices: async () => { deleteCalls += 1 },
+    getCrypto: () => undefined,
+  }
+  await assert.rejects(
+    () => revokeMatrixDevice(
+      fakeClient,
+      '@alice:example.test',
+      'DEV_CURRENT',
+      async () => 'password',
+      { targetUserId: '@alice:example.test', currentDeviceId: 'DEV_CURRENT' },
+    ),
+    /protected from accidental self-revocation/i,
+  )
+  assert.equal(deleteCalls, 0)
+
+  // Explicit allowCurrentDevice: true proceeds normally
+  await revokeMatrixDevice(
+    fakeClient,
+    '@alice:example.test',
+    'DEV_CURRENT',
+    async () => 'password',
+    { targetUserId: '@alice:example.test', currentDeviceId: 'DEV_CURRENT', allowCurrentDevice: true },
+  )
+  assert.equal(deleteCalls, 1)
+
+  // Empty currentDeviceId rejected by revokeOtherMatrixDevices
+  await assert.rejects(
+    () => revokeOtherMatrixDevices(fakeClient, '@alice:example.test', '   ', ['DEV_OTHER'], async () => 'password'),
+    /Current device ID is required/i,
+  )
+  assert.equal(deleteCalls, 1)
+})

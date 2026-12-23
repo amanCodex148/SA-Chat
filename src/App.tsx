@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type FormEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import type * as sdk from 'matrix-js-sdk'
-import { ArrowLeft, Bell, BellOff, CalendarClock, Clock, Copy, Eye, EyeOff, File, FileText, ImagePlus, Info, LockKeyhole, LogOut, Inbox, MessageCircle, MessageSquareReply, MoreVertical, Pencil, Plus, RotateCcw, Search, Send, ShieldCheck, Smile, Trash2, UserRound, X } from 'lucide-react'
+import { ArrowLeft, Bell, BellOff, CalendarClock, CheckSquare, Clock, Copy, Eye, EyeOff, File, FileText, ImagePlus, Info, LockKeyhole, LogOut, Inbox, MessageCircle, MessageSquareReply, MoreVertical, Palette, Pencil, Plus, RotateCcw, Search, Send, ShieldCheck, Smartphone, Smile, Trash2, UserRound, X } from 'lucide-react'
 import { createPortal } from 'react-dom'
 import type { ChatMessage, MatrixSession, PersistedPendingMessage } from './matrixChat'
 import {
@@ -17,6 +17,12 @@ import { GlassButton } from './components/liquid-glass/glass-button'
 import { GlassLayer, type GlassOptics } from './components/liquid-glass/glass-layer'
 import { GlassPopover, GlassPopoverClose, GlassPopoverContent, GlassPopoverDescription, GlassPopoverTitle, GlassPopoverTrigger } from './components/liquid-glass/glass-popover'
 import { DeviceVerificationDialog } from './components/DeviceVerificationDialog'
+import { OverflowMenu } from './components/OverflowMenu'
+import { DynamicLoadingScreen } from './components/DynamicLoadingScreen'
+import { LoadingScreenStudio } from './components/LoadingScreenStudio'
+import { useLoadingScreenTheme } from './components/LoadingScreenThemeContext'
+import { AppThemeStudio } from './components/AppThemeStudio'
+import { advanceStartupStage, type StartupStage } from './loadingScreenThemes'
 import { EncryptionRecoveryModal } from './components/EncryptionRecoveryModal'
 import { VerificationPhase } from 'matrix-js-sdk/lib/crypto-api/verification.js'
 import { MatrixVerificationService, type MatrixVerificationSnapshot } from './matrixVerification'
@@ -54,7 +60,6 @@ import { ImageViewerModal, type ViewerImageItem } from './components/ImageViewer
 import { NotificationSettingsSection } from './components/NotificationSettingsSection'
 import { extractClipboardImageFiles, readImageDimensions, revokePendingPastedImages, type PendingPastedImage } from './clipboardImagePaste'
 import {
-  clearStoredWebPushMeta,
   DEFAULT_PUSH_APP_ID,
   isLocalOnlyOrigin,
   loadPushGatewayConfig,
@@ -159,8 +164,14 @@ export default function App() {
   const [pushStatus, setPushStatus] = useState<PushSubscriptionStatus>('not_subscribed')
   const [pushDetail, setPushDetail] = useState('')
   const [pushBusy, setPushBusy] = useState(false)
+  const { themeId: loadingThemeId } = useLoadingScreenTheme()
   const [cryptoReady, setCryptoReady] = useState(false)
   const [authReady, setAuthReady] = useState(false)
+  const [startupStage, setStartupStage] = useState<StartupStage>('initializing')
+  const [startupError, setStartupError] = useState('')
+  const [startupRetryToken, setStartupRetryToken] = useState(0)
+  const [showLoadingScreenStudio, setShowLoadingScreenStudio] = useState(false)
+  const [showAppThemeStudio, setShowAppThemeStudio] = useState(false)
   const [showNewChat, setShowNewChat] = useState(false)
   const [showAccount, setShowAccount] = useState(false)
   const [showVerificationDialog, setShowVerificationDialog] = useState(false)
@@ -173,6 +184,8 @@ export default function App() {
     flows: [], users: [], crossSigningReady: null, secretStorageReady: null, identityExists: null,
     secureTransport: typeof window !== 'undefined' && window.isSecureContext,
   }))
+  const [verificationInitialTab, setVerificationInitialTab] = useState<'requests' | 'contact' | 'devices' | undefined>(undefined)
+  const [selectedVerificationContactId, setSelectedVerificationContactId] = useState<string | null>(null)
   const [showKeyRecovery, setShowKeyRecovery] = useState(false)
   const [recoveryModalTab, setRecoveryModalTab] = useState<'recovery_key' | 'passphrase' | 'file'>('recovery_key')
   const [backupSnapshot, setBackupSnapshot] = useState<KeyBackupSnapshot | null>(null)
@@ -216,6 +229,15 @@ export default function App() {
   const [uploadingTxnId, setUploadingTxnId] = useState<string | null>(null)
   const [loadingEarlier, setLoadingEarlier] = useState(false)
   const [draft, setDraft] = useState('')
+  const [compactComposer, setCompactComposer] = useState(() => (typeof window !== 'undefined' && typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 350px)').matches : false))
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const query = window.matchMedia('(max-width: 350px)')
+    const onChange = (event: MediaQueryListEvent) => setCompactComposer(event.matches)
+    setCompactComposer(query.matches)
+    query.addEventListener('change', onChange)
+    return () => query.removeEventListener('change', onChange)
+  }, [])
   const [filter, setFilter] = useState('')
   const [outboxItems, setOutboxItems] = useState<PersistedPendingMessage[]>([])
   const [downloads, setDownloads] = useState<Record<string, string>>({})
@@ -289,6 +311,12 @@ export default function App() {
     && flow.phase !== VerificationPhase.Cancelled
     && flow.timeoutMs !== 0
   )).length
+  const activeVerificationCount = verificationSnapshot.flows.filter((flow) => (
+    !flow.completed
+    && flow.phase !== VerificationPhase.Done
+    && flow.phase !== VerificationPhase.Cancelled
+    && flow.timeoutMs !== 0
+  )).length
 
   function resetWorkspace() {
     if (socketClient.current) clearSecretStorageKeyStore(socketClient.current)
@@ -330,6 +358,8 @@ export default function App() {
     setCryptoReady(false); setSyncError(''); setMobileView('chats'); setEditingMessage(null); setDraft(''); setSelectedMessages([]); setSelectingMessages(false)
     setVerificationSnapshot({ flows: [], users: [], crossSigningReady: null, secretStorageReady: null, identityExists: null, secureTransport: typeof window !== 'undefined' && window.isSecureContext })
     setShowVerificationDialog(false)
+    setVerificationInitialTab(undefined)
+    setSelectedVerificationContactId(null)
     setShowSecuritySetup(false); setSecuritySetupStatus(null)
     setShowAccount(false); setShowKeyRecovery(false); setShowNewChat(false)
     setReplyingTo(null); setConfirmDeleteChat(false); setFilter(''); setToast('')
@@ -863,11 +893,16 @@ export default function App() {
 
     setAuthReady(false)
     setCryptoReady(false)
+    setStartupStage('initializing')
+    setStartupError('')
     setSyncStatus('starting')
     setSyncError('')
 
+    let loggedOutRecoveryAttempts = 0
+    let loggedOutRecoveryTimer: number | undefined
     function stopTimers() {
       if (refreshTimer !== undefined) { window.clearTimeout(refreshTimer); refreshTimer = undefined }
+      if (loggedOutRecoveryTimer !== undefined) { window.clearTimeout(loggedOutRecoveryTimer); loggedOutRecoveryTimer = undefined }
       if (accountDataTimer !== undefined) { window.clearTimeout(accountDataTimer); accountDataTimer = undefined }
       if (takeoverRetryTimer !== undefined) { window.clearTimeout(takeoverRetryTimer); takeoverRetryTimer = undefined }
     }
@@ -896,11 +931,13 @@ export default function App() {
     }
 
     void (async () => {
+      setStartupStage((prev) => advanceStartupStage(prev, 'loading_modules'))
       const [matrixApi, { MatrixTabCoordinator }] = await Promise.all([
         import('./matrixChat'),
         import('./tabCoordinator'),
       ])
       if (!mounted) return
+      setStartupStage((prev) => advanceStartupStage(prev, 'restoring_session'))
 
       const updateActiveSession = (next: MatrixSession) => {
         if (!mounted || sessionEnded) return
@@ -936,9 +973,15 @@ export default function App() {
             clearDeviceId: true,
           })
         }
-        clearStoredWebPushMeta(targetSession)
+        const reg = await getActiveSwRegistration()
+        await unregisterDeviceWebPush({
+          client: null,
+          session: targetSession,
+          appId: pushGatewayConfig.appId,
+          registration: reg,
+        }).catch(() => undefined)
         void postToServiceWorker({ type: 'SA_CHAT_CLEAR_PREFS' })
-        if (broadcast) coordinator?.broadcastSessionTerminated(message)
+        if (broadcast) coordinator?.broadcastSessionTerminated(message, { preserveCryptoStore })
         coordinator?.dispose()
         if (coordinatorRef.current === coordinator) coordinatorRef.current = null
         clearInsecureLanTestMode()
@@ -956,6 +999,7 @@ export default function App() {
         setSyncStatus('starting')
         setSyncError('')
         try {
+          setStartupStage((prev) => advanceStartupStage(prev, 'connecting'))
           const connectedMatrix = await matrixApi.connectMatrix(latestSession, {
             coordinator: coordinator ?? undefined,
             onTokenRefresh: updateActiveSession,
@@ -1010,6 +1054,7 @@ export default function App() {
           })
           keyBackupServiceRef.current = keyBackupService
           keyBackupService.start()
+          setStartupStage((prev) => advanceStartupStage(prev, 'verifying_security'))
           socketClient.current = connectedMatrix
           setClient(connectedMatrix)
 
@@ -1038,7 +1083,7 @@ export default function App() {
               if (matrixApi.isSessionExpiredError(error)) {
                 const softExpired = Boolean(
                   (currentSession.sessionExpiresAt && Date.now() >= currentSession.sessionExpiresAt)
-                  || (error as { data?: { soft_logout?: boolean } })?.data?.soft_logout,
+                  || matrixApi.isSoftLogoutError(error),
                 )
                 await finishForcedSessionEnd(message, { broadcast: true, preserveCryptoStore: softExpired })
               } else {
@@ -1061,15 +1106,36 @@ export default function App() {
                 onTokenRefresh: updateActiveSession,
               })
               if (recovery.recovered) {
+                loggedOutRecoveryAttempts = 0
+                if (loggedOutRecoveryTimer !== undefined) {
+                  window.clearTimeout(loggedOutRecoveryTimer)
+                  loggedOutRecoveryTimer = undefined
+                }
                 updateActiveSession(recovery.session)
                 scheduleRefresh(recovery.session)
                 return
               }
             }
-            const recoveryErr = (recovery as { error?: { data?: { soft_logout?: boolean } } } | undefined)?.error
+            const recoveryErr = (recovery as { error?: unknown } | undefined)?.error
+            if (recovery && !matrixApi.isSessionExpiredError(recoveryErr)) {
+              const transientMsg = humanError(recoveryErr)
+              setSyncStatus('offline')
+              setSyncError(transientMsg)
+              notify(`Temporarily unable to verify your session: ${transientMsg}`)
+              if (loggedOutRecoveryAttempts < 3) {
+                loggedOutRecoveryAttempts += 1
+                const backoffMs = 5_000 * Math.pow(2, loggedOutRecoveryAttempts - 1)
+                if (loggedOutRecoveryTimer !== undefined) window.clearTimeout(loggedOutRecoveryTimer)
+                loggedOutRecoveryTimer = window.setTimeout(() => {
+                  loggedOutRecoveryTimer = undefined
+                  void onSessionLoggedOut()
+                }, backoffMs)
+              }
+              return
+            }
             const softExpired = Boolean(
               (currentSession?.sessionExpiresAt && Date.now() >= currentSession.sessionExpiresAt)
-              || recoveryErr?.data?.soft_logout,
+              || matrixApi.isSoftLogoutError(recoveryErr),
             )
             await finishForcedSessionEnd(
               'Your Matrix session expired or was signed out from another device. Please sign in again.',
@@ -1120,7 +1186,11 @@ export default function App() {
               setSyncStatus('connected')
               setSyncError('')
               if (transition.cryptoReady !== null) setCryptoReady(transition.cryptoReady)
-              if (transition.authReady) setAuthReady(true)
+              if (transition.authReady) {
+                setStartupStage('ready')
+                setStartupError('')
+                setAuthReady(true)
+              }
               if (transition.refreshSecurityStatus) {
                 void securitySetup.getStatus().then(setSecuritySetupStatus).catch(() => setSecuritySetupStatus(null))
                 void keyBackupService?.checkOnStartupOrReconnect().catch(() => undefined)
@@ -1136,7 +1206,11 @@ export default function App() {
                   .filter((r) => r.getMyMembership() === 'join' && r.hasEncryptionStateEvent())
                   .map((r) => r.roomId),
               )
-              verificationService?.reconcileInProgressRequests()
+              try {
+                verificationService?.reconcileInProgressRequests()
+              } catch (error) {
+                console.warn('[SA Chat verification] sync-reconcile-error', error instanceof Error ? error.name : typeof error)
+              }
               recomputeUnreadCounts(matrix)
               initialSyncDoneRef.current = true
               const selected = matrix.getRoom(activeRoomRef.current)
@@ -1326,21 +1400,24 @@ export default function App() {
           connectedMatrix.on(matrixApi.MatrixEvents.Room, newRoomListener)
           connectedMatrix.on(matrixApi.MatrixEvents.AccountData, accountDataListener)
           connectedMatrix.on(matrixApi.MatrixEvents.SessionLoggedOut, () => void onSessionLoggedOut())
+          setStartupStage((prev) => advanceStartupStage(prev, 'syncing'))
           await matrixApi.startMatrixSync(connectedMatrix)
         } catch (error) {
           if (!mounted || sessionEnded) return
           const message = humanError(error)
-          setAuthReady(true)
           setSyncStatus('offline')
           setSyncError(message)
           if (matrixApi.isSessionExpiredError(error)) {
+            setAuthReady(true)
             const currentSession = sessionRef.current
             const softExpired = Boolean(
               (currentSession?.sessionExpiresAt && Date.now() >= currentSession.sessionExpiresAt)
-              || (error as { data?: { soft_logout?: boolean } })?.data?.soft_logout,
+              || matrixApi.isSoftLogoutError(error),
             )
             await finishForcedSessionEnd(message, { broadcast: true, preserveCryptoStore: softExpired })
           } else {
+            setStartupStage('error')
+            setStartupError(message)
             notify(message)
           }
         } finally {
@@ -1413,8 +1490,8 @@ export default function App() {
               }
             }
           },
-          onSessionTerminated: (reason) => {
-            void finishForcedSessionEnd(reason || 'Your Matrix session ended in another tab. Please sign in again.')
+          onSessionTerminated: (reason, details) => {
+            void finishForcedSessionEnd(reason || 'Your Matrix session ended in another tab. Please sign in again.', { preserveCryptoStore: Boolean(details?.preserveCryptoStore) })
           },
           onUnreadSynced: (syncedUnread) => {
             if (!mounted || sessionEnded) return
@@ -1474,10 +1551,10 @@ export default function App() {
       coordinator?.dispose()
       if (coordinatorRef.current === coordinator) coordinatorRef.current = null
     }
-  }, [sessionIdentityKey, refreshRooms])
+  }, [sessionIdentityKey, refreshRooms, startupRetryToken])
 
   useEffect(() => {
-    verificationServiceRef.current?.setObservedUsers([session?.userId, peerUserId])
+    verificationServiceRef.current?.setObservedUsers([session?.userId, peerUserId, selectedVerificationContactId ?? undefined])
     if (client) {
       verificationServiceRef.current?.setObservedRooms(
         rooms
@@ -1485,7 +1562,7 @@ export default function App() {
           .map((room) => room.roomId),
       )
     }
-  }, [client, session?.userId, peerUserId, rooms])
+  }, [client, session?.userId, peerUserId, selectedVerificationContactId, rooms])
 
   useEffect(() => {
     if (!client || !active || active.getMyMembership() !== 'join') { setMessages([]); setTypingParticipants([]); return }
@@ -2566,13 +2643,23 @@ export default function App() {
         })
         if (result.warnings.length) notify(result.warnings[0])
       } else {
+        if (currentSession) {
+          const reg = await getActiveSwRegistration()
+          await unregisterDeviceWebPush({
+            client: null,
+            session: currentSession,
+            appId: pushGatewayConfig.appId,
+            registration: reg,
+          }).catch(() => undefined)
+          void postToServiceWorker({ type: 'SA_CHAT_CLEAR_PREFS' })
+        }
         await matrixApi.clearLocalSessionState(null, currentSession, {
           clearScheduledMessages: true,
           clearDeviceId: false,
           clearCryptoStore: false,
           clearRememberedDevice: false,
         })
-        currentCoordinator?.broadcastSessionTerminated('Signed out in another tab.')
+        currentCoordinator?.broadcastSessionTerminated('Signed out in another tab.', { preserveCryptoStore: true })
         currentCoordinator?.dispose()
       }
     } finally {
@@ -2588,6 +2675,21 @@ export default function App() {
   }
 
   const joinedRooms = useMemo(() => rooms.filter((room) => room.getMyMembership() === 'join' && roomTitle(room, session?.userId ?? '').toLowerCase().includes(filter.toLowerCase())), [rooms, session?.userId, filter])
+  const availableVerificationContacts = useMemo(() => {
+    if (!session?.userId) return []
+    const contacts: Array<{ userId: string; roomId: string; displayName: string }> = []
+    for (const room of rooms) {
+      if (room.getMyMembership() !== 'join' || !room.hasEncryptionStateEvent()) continue
+      const peer = room.getJoinedMembers().find((member) => member.userId !== session.userId)
+      if (!peer) continue
+      contacts.push({
+        userId: peer.userId,
+        roomId: room.roomId,
+        displayName: roomTitle(room, session.userId),
+      })
+    }
+    return contacts
+  }, [rooms, session?.userId])
   const pendingInvitations = useMemo(() => session?.userId ? derivePendingInvitations(rooms, session.userId) : [], [rooms, session?.userId])
   const invitationItems = useMemo<InvitationListItem[]>(() => [
     ...pendingInvitations,
@@ -2599,11 +2701,44 @@ export default function App() {
   const visibleMessages = chatSearch.trim() ? messages.filter((message) => `${message.body} ${message.replyTo?.body ?? ''}`.toLowerCase().includes(chatSearch.trim().toLowerCase())) : messages
 
   if (!session) return <AuthScreen busy={busy} error={dialogError} testModeEnabled={insecureTestMode} canEnableTestMode={!window.isSecureContext && isInsecureLanTestModeSupported() && isPrivateLanHost()} onEnableTestMode={() => { if (isInsecureLanTestModeEnabled()) { clearInsecureLanTestMode(); setInsecureTestMode(false); setDialogError(''); return }; const enabled = enableInsecureLanTestMode(); setInsecureTestMode(enabled); setDialogError(enabled ? '' : 'Testing mode could not be enabled for this address.') }} onSubmit={authenticate}/>
-  if (!authReady) return <main className="auth-loading"><div className="brand-mark">S</div><span>Opening your encrypted device…</span></main>
+  if (!authReady) {
+    return (
+      <DynamicLoadingScreen
+        themeId={loadingThemeId}
+        stage={startupStage}
+        errorMessage={startupError}
+        onRetry={() => {
+          setStartupError('')
+          setStartupStage('initializing')
+          setStartupRetryToken((count) => count + 1)
+        }}
+        onSignOut={() => void logout()}
+      />
+    )
+  }
 
   return <main className="app-shell">
     <aside className={`sidebar ${mobileView === 'chat' ? 'mobile-hidden' : ''}`}>
-      <div className="brand-row"><div className="brand-mark">S</div><div><div className="brand-name">SA Chat</div><div className="brand-caption">Private conversations</div></div><GlassButton material="clear" size="sm" className="icon-btn brand-menu header-glass-button" title="Start a chat" aria-label="Start a chat" onClick={() => { setShowNewChat(true); setDialogError('') }}><Plus size={18}/></GlassButton></div>
+      <div className="brand-row"><div className="brand-mark">S</div><div><div className="brand-name">SA Chat</div><div className="brand-caption">Private conversations</div></div><button type="button" className={`verification-header-button sidebar-verification-button ${activeVerificationCount > 0 ? 'has-incoming' : ''}`} aria-label={pendingIncomingVerificationCount > 0 ? `Device verification (${pendingIncomingVerificationCount} incoming request${pendingIncomingVerificationCount === 1 ? '' : 's'})` : activeVerificationCount > 0 ? `Device verification (${activeVerificationCount} active)` : 'Device verification and trust'} title="Device verification and trust" onClick={() => { setVerificationInitialTab(activeVerificationCount > 0 ? 'requests' : 'devices'); setShowVerificationDialog(true); verificationServiceRef.current?.reconcileInProgressRequests(); void verificationServiceRef.current?.refreshDevices(); void refreshSecuritySetupStatus() }}><ShieldCheck size={16} color={activeVerificationCount > 0 ? '#96bb8b' : '#a1a1aa'}/>{pendingIncomingVerificationCount > 0 && <span className="verification-header-badge" aria-hidden="true">{pendingIncomingVerificationCount}</span>}</button><GlassButton material="clear" size="sm" className="icon-btn brand-menu header-glass-button" title="Start a chat" aria-label="Start a chat" onClick={() => { setShowNewChat(true); setDialogError('') }}><Plus size={18}/></GlassButton></div>
+      {activeVerificationCount > 0 && !showVerificationDialog && (
+        <button
+          type="button"
+          className="verification-active-banner"
+          onClick={() => {
+            setVerificationInitialTab('requests')
+            setShowVerificationDialog(true)
+            verificationServiceRef.current?.reconcileInProgressRequests()
+            void verificationServiceRef.current?.refreshDevices()
+            void refreshSecuritySetupStatus()
+          }}
+        >
+          <ShieldCheck size={16}/>
+          <span>
+            <strong>{pendingIncomingVerificationCount > 0 ? `${pendingIncomingVerificationCount} incoming verification request${pendingIncomingVerificationCount === 1 ? '' : 's'}` : 'Verification in progress'}</strong>
+            <small>Tap to open and continue verifying</small>
+          </span>
+        </button>
+      )}
       <label className="search-box"><Search size={15}/><input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Search conversations"/><kbd>⌘ K</kbd></label>
       <div className="sidebar-section-nav" role="tablist" aria-label="Workspace sections">
         <button type="button" role="tab" aria-selected={activeSection === 'chats'} className={`sidebar-nav-tab ${activeSection === 'chats' ? 'is-active' : ''}`} onClick={() => setActiveSection('chats')}><MessageCircle size={14}/><span>Chats</span></button>
@@ -2635,7 +2770,76 @@ export default function App() {
 
     <section className={`chat-panel ${mobileView === 'chats' ? 'mobile-hidden' : ''}`}>
       {active && messages.some((message) => message.body.includes('Unable to decrypt: DecryptionError')) && <div className="key-recovery-alert" role="status"><div className="key-recovery-alert-copy"><strong>{backupSnapshot?.state === 'not_configured' ? 'No encrypted message-key backup is available for this account.' : backupSnapshot?.state === 'uploading_keys' || backupSnapshot?.state === 'setting_up' ? 'Encrypted room keys are uploading from backup…' : backupSnapshot?.state === 'untrusted' ? 'Your server key backup requires verification.' : 'Some messages need encrypted room keys to decrypt on this device.'}</strong><small>{backupSnapshot?.state === 'not_configured' ? 'Restore keys from a device that already has them, or set up backup on that device first.' : 'Restore your encrypted chat history using your recovery key, recovery passphrase, or another trusted device.'}</small></div><div className="key-recovery-alert-actions"><button type="button" onClick={() => { setKeyRecoveryStatus(''); setRecoveryModalTab('recovery_key'); setShowKeyRecovery(true) }}>Recover with recovery key</button><button type="button" onClick={() => { setKeyRecoveryStatus(''); setRecoveryModalTab('passphrase'); setShowKeyRecovery(true) }}>Recover with passphrase</button><button type="button" onClick={() => { setShowVerificationDialog(true); void verificationServiceRef.current?.refreshDevices(); void refreshSecuritySetupStatus() }}>Verify another device</button></div></div>}
-      <header className="chat-header"><button className="mobile-back-btn" aria-label="Back to chats" onClick={() => { activeRoomRef.current = ''; setActiveId(''); setMessages([]); setActiveSection('chats'); setMobileView('chats') }}><ArrowLeft size={20}/></button>{activeSection === 'invitations' ? <div><h1>Invitations</h1><div className="presence">{pendingInvitations.length} pending</div></div> : active ? <div className="contact-heading"><Avatar name={roomTitle(active, session.userId)}/><div><h1>{roomTitle(active, session.userId)}</h1><div className="presence"><i className={syncStatus === 'connected' ? 'is-online' : ''}/>{syncStatus === 'connected' ? 'Connected' : syncStatus === 'starting' ? 'Connecting…' : 'Reconnecting…'}</div></div></div> : <div><h1>SA Chat</h1><div className="presence">Start a direct conversation</div></div>}<div className="header-actions"><button type="button" className={`verification-header-button ${pendingIncomingVerificationCount > 0 ? 'has-incoming' : ''}`} aria-label={pendingIncomingVerificationCount > 0 ? `Device verification and trust (${pendingIncomingVerificationCount} incoming request${pendingIncomingVerificationCount === 1 ? '' : 's'})` : 'Device verification and trust'} title={pendingIncomingVerificationCount > 0 ? `${pendingIncomingVerificationCount} incoming verification request${pendingIncomingVerificationCount === 1 ? '' : 's'}` : 'Device verification and trust'} onClick={() => { setShowVerificationDialog(true); verificationServiceRef.current?.reconcileInProgressRequests(); void verificationServiceRef.current?.refreshDevices(); void refreshSecuritySetupStatus() }}><ShieldCheck size={16} color={pendingIncomingVerificationCount > 0 ? '#96bb8b' : active?.hasEncryptionStateEvent() ? '#748c68' : '#bc8854'}/>{pendingIncomingVerificationCount > 0 && <span className="verification-header-badge" aria-hidden="true">{pendingIncomingVerificationCount}</span>}</button>{activeSection === 'chats' && active && <><button type="button" className="chat-header-action" aria-label={isRoomMuted(notificationPrefs, active.roomId) ? 'Unmute conversation' : 'Mute conversation'} title={isRoomMuted(notificationPrefs, active.roomId) ? 'Unmute notifications for this conversation' : 'Mute notifications for this conversation'} onClick={() => { const willMute = !isRoomMuted(notificationPrefs, active.roomId); updateNotificationPrefs((prev) => toggleRoomMuted(prev, active.roomId)); notify(willMute ? 'Conversation muted.' : 'Conversation unmuted.') }}>{isRoomMuted(notificationPrefs, active.roomId) ? <BellOff size={15}/> : <Bell size={15}/>}</button><GlassButton material="clear" size="sm" className="chat-header-action chat-search-header glass-header-action" aria-label="Search this conversation" title="Search this conversation" onClick={() => setShowChatSearch((value) => !value)}><Search size={15}/></GlassButton><button className="chat-header-action" disabled={!isSecureOrTestContext() || sending} onClick={() => { setSelectingMessages((value) => !value); setSelectedMessages([]) }}>{selectingMessages ? 'Cancel' : 'Select'}</button>{selectingMessages && <button className="chat-header-action chat-delete-action" disabled={!selectedMessages.length || sending} onClick={() => { if (window.confirm(`Redact ${selectedMessages.length} selected message(s)? Uploaded encrypted files may remain on the server.`)) void deleteMessages(selectedMessages) }}><Trash2 size={14}/>{selectedMessages.length || ''}</button>}<button className="chat-header-action chat-delete-action" disabled={!isSecureOrTestContext() || busy} aria-label="Delete chat" title="Remove chat from my account" onClick={() => setConfirmDeleteChat(true)}><Trash2 size={15}/></button></>}</div></header>
+      <header className="chat-header"><button className="mobile-back-btn" aria-label="Back to chats" onClick={() => { activeRoomRef.current = ''; setActiveId(''); setMessages([]); setActiveSection('chats'); setMobileView('chats') }}><ArrowLeft size={20}/></button>{activeSection === 'invitations' ? <div><h1>Invitations</h1><div className="presence">{pendingInvitations.length} pending</div></div> : active ? <div className="contact-heading"><Avatar name={roomTitle(active, session.userId)}/><div><h1>{roomTitle(active, session.userId)}</h1><div className="presence"><i className={syncStatus === 'connected' ? 'is-online' : ''}/>{syncStatus === 'connected' ? 'Connected' : syncStatus === 'starting' ? 'Connecting…' : 'Reconnecting…'}</div></div></div> : <div><h1>SA Chat</h1><div className="presence">Start a direct conversation</div></div>}<div className="header-actions"><button type="button" className={`verification-header-button ${activeVerificationCount > 0 ? 'has-incoming' : ''}`} aria-label={pendingIncomingVerificationCount > 0 ? `Security and verification (${pendingIncomingVerificationCount} incoming request${pendingIncomingVerificationCount === 1 ? '' : 's'})` : activeVerificationCount > 0 ? `Security and verification (${activeVerificationCount} active)` : 'Security and verification'} title={pendingIncomingVerificationCount > 0 ? `${pendingIncomingVerificationCount} incoming verification request${pendingIncomingVerificationCount === 1 ? '' : 's'}` : 'Security and verification'} onClick={() => { setVerificationInitialTab(activeVerificationCount > 0 ? 'requests' : active && peerJoined ? 'contact' : 'devices'); setShowVerificationDialog(true); verificationServiceRef.current?.reconcileInProgressRequests(); void verificationServiceRef.current?.refreshDevices(); void refreshSecuritySetupStatus() }}><ShieldCheck size={16} color={activeVerificationCount > 0 ? '#96bb8b' : active?.hasEncryptionStateEvent() ? '#748c68' : '#bc8854'}/>{pendingIncomingVerificationCount > 0 && <span className="verification-header-badge" aria-hidden="true">{pendingIncomingVerificationCount}</span>}</button>{activeSection === 'chats' && active && <>
+  <OverflowMenu
+    triggerLabel="Conversation options"
+    menuLabel="Conversation actions"
+    triggerClassName="chat-header-overflow-menu"
+    items={[
+      {
+        id: 'mute',
+        label: isRoomMuted(notificationPrefs, active.roomId) ? 'Unmute notifications' : 'Notifications / Mute',
+        icon: isRoomMuted(notificationPrefs, active.roomId) ? <Bell size={16}/> : <BellOff size={16}/>,
+        onSelect: () => {
+          const willMute = !isRoomMuted(notificationPrefs, active.roomId)
+          updateNotificationPrefs((prev) => toggleRoomMuted(prev, active.roomId))
+          notify(willMute ? 'Conversation muted.' : 'Conversation unmuted.')
+        },
+      },
+      {
+        id: 'search',
+        label: showChatSearch ? 'Close search' : 'Search messages',
+        icon: <Search size={16}/>,
+        onSelect: () => setShowChatSearch((value) => !value),
+      },
+      {
+        id: 'select',
+        label: selectingMessages ? 'Cancel selection' : 'Select messages',
+        icon: <CheckSquare size={16}/>,
+        disabled: !isSecureOrTestContext() || sending,
+        onSelect: () => {
+          setSelectingMessages((value) => !value)
+          setSelectedMessages([])
+        },
+      },
+      ...(selectingMessages && selectedMessages.length > 0 ? [{
+        id: 'delete-selected',
+        label: `Delete selected messages (${selectedMessages.length})`,
+        icon: <Trash2 size={16}/>,
+        danger: true,
+        dividerBefore: true,
+        disabled: !isSecureOrTestContext() || sending,
+        onSelect: () => {
+          if (window.confirm(`Redact ${selectedMessages.length} selected message(s)? Uploaded encrypted files may remain on the server.`)) {
+            void deleteMessages(selectedMessages)
+          }
+        },
+      }] : []),
+      {
+        id: 'delete',
+        label: 'Delete conversation',
+        icon: <Trash2 size={16}/>,
+        danger: true,
+        dividerBefore: !(selectingMessages && selectedMessages.length > 0),
+        disabled: !isSecureOrTestContext() || busy,
+        onSelect: () => setConfirmDeleteChat(true),
+      },
+      {
+        id: 'contact-verification',
+        label: 'Contact & verification',
+        icon: <ShieldCheck size={16}/>,
+        dividerBefore: true,
+        onSelect: () => {
+          setVerificationInitialTab('contact')
+          setShowVerificationDialog(true)
+          verificationServiceRef.current?.reconcileInProgressRequests()
+          void verificationServiceRef.current?.refreshDevices()
+          void refreshSecuritySetupStatus()
+        },
+      },
+    ]}
+  />
+</>}</div></header>
       <div className="security-banner"><LockKeyhole size={15}/><span><strong>{insecureTestMode ? 'Insecure HTTP test mode' : !window.isSecureContext ? 'Secure HTTPS connection required' : active?.hasEncryptionStateEvent() ? 'End-to-end encryption is on' : 'Encrypted direct chats only'}</strong><span className="banner-separator">·</span> {insecureTestMode ? 'Your password/session are exposed on this LAN, and the page could be modified. Use only a throwaway account on trusted Wi-Fi; never send sensitive chats.' : !window.isSecureContext ? 'This HTTP address cannot safely protect account credentials or chat sessions. Sending is disabled.' : active && !peerJoined ? 'Waiting for the other person to accept the invitation before you can send.' : !cryptoReady ? 'Preparing this device’s encryption keys…' : 'SAS device verification is available, but two-device security testing is incomplete. Do not use this build for sensitive messages.'}</span></div>
       {tabRole === 'standby' && <div className="standby-banner" role="status"><span>This Matrix device session is active in another open browser tab. To protect your encrypted store and refresh tokens, syncing is paused here.</span><button type="button" className="auth-submit" onClick={() => coordinatorRef.current?.requestTakeover()}>Use in this tab</button></div>}
       {activeSection === 'invitations' ? (
@@ -2711,7 +2915,7 @@ export default function App() {
           onSelectEmoji={insertChatEmoji}
           onClose={() => setShowEmojiPicker(false)}
         />
-        <textarea ref={draftInput} value={draft} onChange={(event) => updateDraft(event.target.value)} onPaste={(event) => void handleComposerPaste(event)} placeholder={editingMessage ? 'Edit your message…' : !cryptoAvailable ? 'Preparing encrypted device…' : active && !peerJoined ? 'Waiting for the other person to join…' : syncStatus === 'offline' && canSend ? 'Offline — type to queue an encrypted message…' : canSend ? 'Write an encrypted message…' : 'Select an encrypted conversation'} disabled={!canSend || (Boolean(editingMessage) && sending)} rows={1} onKeyDown={(event) => { handleComposerKeyDown(event, sendOnEnter) }}/>
+        <textarea ref={draftInput} value={draft} onChange={(event) => updateDraft(event.target.value)} onPaste={(event) => void handleComposerPaste(event)} placeholder={editingMessage ? 'Edit your message…' : !cryptoAvailable ? 'Preparing encrypted device…' : active && !peerJoined ? 'Waiting for the other person to join…' : syncStatus === 'offline' && canSend ? 'Offline — type to queue an encrypted message…' : canSend ? (compactComposer ? 'Message...' : 'Write an encrypted message…') : 'Select an encrypted conversation'} disabled={!canSend || (Boolean(editingMessage) && sending)} rows={1} onKeyDown={(event) => { handleComposerKeyDown(event, sendOnEnter) }}/>
         <span className={`composer-hint ${uploadStatus ? 'uploading' : ''}`} aria-live="polite">{uploadStatus ? <span className="upload-status-row">{uploadStatus}{uploadingTxnId && <button type="button" className="upload-cancel-btn" onClick={() => void cancelActiveUpload()}>Cancel upload</button>}</span> : 'Enter to send · Shift + Enter for a new line'}</span>
         <GlassButton type="button" material="clear" size="sm" className="schedule-send-btn glass-schedule-button" disabled={!canSend || !draft.trim() || sending || Boolean(editingMessage) || !window.crypto?.subtle || !window.indexedDB} aria-label="Schedule message" title={!window.crypto?.subtle ? 'Secure browser storage is required to schedule messages' : 'Schedule message'} onClick={() => { setScheduleAt(localDateTimeValue(new Date(Date.now() + 5 * 60_000))); setShowScheduleDialog(true) }}><CalendarClock size={17}/></GlassButton>
         <GlassButton type="submit" material="tinted" size="sm" className="send-btn send-icon-only glass-send-button" disabled={!canSend || (!draft.trim() && pendingImages.length === 0) || Boolean(uploadingTxnId) || (Boolean(editingMessage) && sending)} aria-label={editingMessage ? 'Save edited message' : syncStatus === 'offline' ? 'Queue encrypted message' : 'Send encrypted message'} title={editingMessage ? 'Save message' : syncStatus === 'offline' ? 'Queue to send when reconnected' : 'Send message'}>{editingMessage && sending ? <LockKeyhole size={17}/> : <Send size={18}/>}</GlassButton>
@@ -2722,13 +2926,14 @@ export default function App() {
     <nav className={`mobile-nav ${mobileView === 'chat' ? 'mobile-nav-hidden' : ''}`} aria-label="Main navigation">
       <button className={`mobile-nav-item ${activeSection === 'chats' ? 'mobile-nav-active' : ''}`} aria-current={activeSection === 'chats' ? 'page' : undefined} onClick={() => { setActiveSection('chats'); setMobileView('chats') }}><MessageCircle size={20}/><span>Chats</span></button>
       <button className={`mobile-nav-item ${activeSection === 'invitations' ? 'mobile-nav-active' : ''}`} aria-current={activeSection === 'invitations' ? 'page' : undefined} onClick={() => { setActiveSection('invitations'); setMobileView('chat') }}><span className="mobile-nav-icon-wrap"><Inbox size={20}/>{pendingInvitations.length > 0 && <span className="nav-badge mobile-nav-badge">{pendingInvitations.length}</span>}</span><span>Invitations</span></button>
+      <button className="mobile-nav-item" onClick={() => { setVerificationInitialTab(activeVerificationCount > 0 ? 'requests' : 'contact'); setShowVerificationDialog(true); verificationServiceRef.current?.reconcileInProgressRequests(); void verificationServiceRef.current?.refreshDevices(); void refreshSecuritySetupStatus() }}><span className="mobile-nav-icon-wrap"><ShieldCheck size={20}/>{pendingIncomingVerificationCount > 0 && <span className="nav-badge mobile-nav-badge">{pendingIncomingVerificationCount}</span>}</span><span>Verify</span></button>
       <button className="mobile-nav-item mobile-nav-new" onClick={() => { setShowNewChat(true); setDialogError('') }}><span className="mobile-nav-plus"><Plus size={20}/></span><span>New chat</span></button>
       <button className="mobile-nav-item" onClick={() => setShowAccount(true)}><UserRound size={20}/><span>Account</span></button>
     </nav>
 
     {showNewChat && <div className="modal-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowNewChat(false) }}><section className="new-chat-modal" role="dialog" aria-modal="true" aria-labelledby="new-chat-title"><div className="modal-heading"><div><span>NEW ENCRYPTED CONVERSATION</span><h2 id="new-chat-title">Find a person</h2></div><button className="icon-btn" aria-label="Close" onClick={() => setShowNewChat(false)}><X size={17}/></button></div><p>Search with the exact Matrix ID. SA Chat will invite them to a private encrypted room.</p><form className="contact-search-form" onSubmit={findUser}><input required value={query} onChange={(event) => { setQuery(event.target.value); setFoundUsers([]); setDialogError('') }} placeholder="@person:chat.example.com"/><button className="auth-submit" disabled={busy}><Search size={14}/> Search</button></form>{dialogError && <div className="auth-error" role="alert">{dialogError}</div>}{foundUsers.map((contact) => <div className="found-contact" key={contact.user_id}><Avatar name={contact.display_name || contact.user_id}/><div><strong>{contact.display_name || contact.user_id}</strong><small>{contact.user_id}</small></div><button className="auth-submit" disabled={busy} onClick={() => void startChat(contact)}>{busy ? 'Opening…' : 'Start chat'}</button></div>)}<div className="modal-security"><LockKeyhole size={14}/><span>The room is created with Matrix Megolm encryption. The other person must accept the invitation.</span></div></section></div>}
     {emptyRoomToRemove && <div className="modal-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !emptyRoomRemoveBusy) setEmptyRoomToRemove(null) }}><section className="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="remove-empty-room-title"><div className="modal-heading"><div><span>EMPTY ROOM</span><h2 id="remove-empty-room-title">Remove from chats?</h2></div><button type="button" className="icon-btn" aria-label="Cancel" disabled={emptyRoomRemoveBusy} onClick={() => setEmptyRoomToRemove(null)}><X size={17}/></button></div><p><strong>{roomTitle(emptyRoomToRemove, session.userId)}</strong> has no messages. Removing it will leave and forget this room for your account (<code>{session.userId}</code>) only; it will not globally delete the room for anyone else.</p>{emptyRoomRemoveError && <div className="auth-error" role="alert">{emptyRoomRemoveError}</div>}<div className="confirm-actions"><button type="button" className="chat-header-action" disabled={emptyRoomRemoveBusy} onClick={() => setEmptyRoomToRemove(null)}>Cancel</button><button type="button" className="auth-submit danger-submit" disabled={emptyRoomRemoveBusy} onClick={() => void removeEmptyRoom()}>{emptyRoomRemoveBusy ? 'Removing…' : 'Remove from chats'}</button></div></section></div>}
-    {confirmDeleteChat && <div className="modal-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setConfirmDeleteChat(false) }}><section className="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="delete-chat-title"><div className="modal-heading"><div><span>REMOVE CONVERSATION</span><h2 id="delete-chat-title">Delete this chat?</h2></div><button className="icon-btn" aria-label="Cancel" onClick={() => setConfirmDeleteChat(false)}><X size={17}/></button></div><p>This leaves the Matrix room and removes it from your account. It does not delete the other person’s copy or erase the room from the homeserver.</p><div className="confirm-actions"><button type="button" className="chat-header-action" disabled={busy} onClick={() => setConfirmDeleteChat(false)}>Cancel</button><button type="button" className="auth-submit danger-submit" disabled={busy} onClick={() => void removeChat()}>{busy ? 'Removing…' : 'Leave and remove chat'}</button></div></section></div>}    {showAccount && <div className="modal-scrim account-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowAccount(false) }}><section className="account-modal" role="dialog" aria-modal="true" aria-labelledby="account-title"><div className="modal-heading"><div><span>YOUR SA CHAT PROFILE</span><h2 id="account-title">Account</h2></div><button className="icon-btn" aria-label="Close account" onClick={() => setShowAccount(false)}><X size={17}/></button></div><div className="account-profile"><Avatar name={session.userId}/><strong>{session.userId}</strong><small>Matrix account</small></div><div className="account-session-meta"><div><span>Device ID</span><strong><code>{session.deviceId}</code></strong></div><div><span>Platform</span><strong>{inferDevicePlatformLabel()}</strong></div><div><span>Session mode</span><strong>{session.rememberMe ? 'Remembered on this device' : 'Session-only'}</strong></div>{session.sessionExpiresAt && <div><span>Remembered until</span><strong>{new Date(session.sessionExpiresAt).toLocaleString()}</strong></div>}<div><span>Key backup</span><strong>{backupSnapshot ? labelForKeyBackupState(backupSnapshot.state) : 'Checking…'}</strong></div></div><div className="account-security"><LockKeyhole size={16}/><span><strong>Encrypted chats</strong><small>Device verification requires an explicit SAS comparison. Encrypted chat backup protects history across devices.</small></span></div><div className="verification-account-actions"><button type="button" className="chat-header-action" onClick={() => { setShowAccount(false); setShowVerificationDialog(true); void verificationServiceRef.current?.refreshDevices(); void refreshSecuritySetupStatus() }}>Sessions & devices</button><button type="button" className="chat-header-action" onClick={() => { setShowAccount(false); setKeyRecoveryStatus(''); setRecoveryModalTab('recovery_key'); setShowKeyRecovery(true) }}>Encryption & chat recovery</button><button type="button" className="chat-header-action" onClick={() => { setShowAccount(false); setShowNotificationSettings(true) }}>Notifications</button></div><button className="auth-submit account-signout" onClick={() => { setShowAccount(false); void logout() }}><LogOut size={15}/> Sign out</button></section></div>}
+    {confirmDeleteChat && <div className="modal-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setConfirmDeleteChat(false) }}><section className="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="delete-chat-title"><div className="modal-heading"><div><span>REMOVE CONVERSATION</span><h2 id="delete-chat-title">Delete this chat?</h2></div><button className="icon-btn" aria-label="Cancel" onClick={() => setConfirmDeleteChat(false)}><X size={17}/></button></div><p>This leaves the Matrix room and removes it from your account. It does not delete the other person’s copy or erase the room from the homeserver.</p><div className="confirm-actions"><button type="button" className="chat-header-action" disabled={busy} onClick={() => setConfirmDeleteChat(false)}>Cancel</button><button type="button" className="auth-submit danger-submit" disabled={busy} onClick={() => void removeChat()}>{busy ? 'Removing…' : 'Leave and remove chat'}</button></div></section></div>}    {showAccount && <div className="modal-scrim account-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowAccount(false) }}><section className="account-modal" role="dialog" aria-modal="true" aria-labelledby="account-title"><div className="modal-heading"><div><span>YOUR SA CHAT PROFILE</span><h2 id="account-title">Account</h2></div><div className="account-heading-actions"><OverflowMenu triggerLabel="Account options" menuLabel="Account actions" triggerClassName="account-header-mobile-menu" items={[{ id: 'sessions', label: 'Sessions & devices', icon: <Smartphone size={16}/>, onSelect: () => { setShowAccount(false); setVerificationInitialTab('devices'); setShowVerificationDialog(true); void verificationServiceRef.current?.refreshDevices(); void refreshSecuritySetupStatus() } }, { id: 'recovery', label: 'Encryption & chat recovery', icon: <LockKeyhole size={16}/>, onSelect: () => { setShowAccount(false); setKeyRecoveryStatus(''); setRecoveryModalTab('recovery_key'); setShowKeyRecovery(true) } }, { id: 'notifications', label: 'Notifications', icon: <Bell size={16}/>, onSelect: () => { setShowAccount(false); setShowNotificationSettings(true) } }, { id: 'theme-loading', label: 'Change Loading Screen UI', icon: <Palette size={16}/>, dividerBefore: true, onSelect: () => { setShowAccount(false); setShowLoadingScreenStudio(true) } }, { id: 'theme-app', label: 'Change Theme UI', icon: <Palette size={16}/>, onSelect: () => { setShowAccount(false); setShowAppThemeStudio(true) } }]} /><button className="icon-btn" aria-label="Close account" onClick={() => setShowAccount(false)}><X size={17}/></button></div></div><div className="account-profile"><Avatar name={session.userId}/><strong>{session.userId}</strong><small>Matrix account</small></div><div className="account-session-meta"><div><span>Device ID</span><strong><code>{session.deviceId}</code></strong></div><div><span>Platform</span><strong>{inferDevicePlatformLabel()}</strong></div><div><span>Session mode</span><strong>{session.rememberMe ? 'Remembered on this device' : 'Session-only'}</strong></div>{session.sessionExpiresAt && <div><span>Remembered until</span><strong>{new Date(session.sessionExpiresAt).toLocaleString()}</strong></div>}<div><span>Key backup</span><strong>{backupSnapshot ? labelForKeyBackupState(backupSnapshot.state) : 'Checking…'}</strong></div></div><div className="account-security"><LockKeyhole size={16}/><span><strong>Encrypted chats</strong><small>Device verification requires an explicit SAS comparison. Encrypted chat backup protects history across devices.</small></span></div><button className="auth-submit account-signout" onClick={() => { setShowAccount(false); void logout() }}><LogOut size={15}/> Sign out</button></section></div>}
     {showNotificationSettings && <div className="modal-scrim account-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowNotificationSettings(false) }}><section className="account-modal" role="dialog" aria-modal="true" aria-labelledby="notification-settings-title"><div className="modal-heading"><div><span>NATIVE ALERTS &amp; WEB PUSH</span><h2 id="notification-settings-title">Notifications</h2></div><button type="button" className="icon-btn" aria-label="Close notification settings" onClick={() => setShowNotificationSettings(false)}><X size={17}/></button></div><NotificationSettingsSection prefs={notificationPrefs} permission={browserNotificationPermission} pushStatus={pushStatus} pushDetail={pushDetail} gatewayConfig={pushGatewayConfig} localOnlyOrigin={isLocalOnlyOrigin()} busy={pushBusy} onEnableNotifications={() => void handleEnableNotifications()} onToggleOsNotifications={(enabled) => void handleToggleOsNotifications(enabled)} onToggleBackgroundPush={(enabled) => void handleToggleBackgroundPush(enabled)} onToggleSound={(enabled) => updateNotificationPrefs((prev) => ({ ...prev, soundEnabled: enabled }))} onToggleShowPreview={(enabled) => updateNotificationPrefs((prev) => ({ ...prev, showMessagePreview: enabled }))} onTestNotification={() => void handleTestOsNotification()} onUnmuteAll={() => updateNotificationPrefs((prev) => ({ ...prev, mutedRoomIds: [] }))} /></section></div>}
     {showKeyRecovery && <EncryptionRecoveryModal
       open={showKeyRecovery}
@@ -2804,6 +3009,7 @@ export default function App() {
       onImportKeyFile={importRoomKeyFile}
       onSignOut={() => { setShowKeyRecovery(false); void logout() }}
       settingsSlot={<>
+        <div className="chat-settings-section"><h3>Theme</h3><div className="theme-settings-card"><div className="theme-settings-info"><span className="theme-settings-icon" aria-hidden="true"><Palette size={17}/></span><div className="theme-settings-copy"><strong>Change Loading Screen UI</strong><small>Personalize your startup experience.</small></div></div><button type="button" className="chat-header-action" onClick={() => { setShowKeyRecovery(false); setShowLoadingScreenStudio(true) }}>Open Studio</button></div><div className="theme-settings-card"><div className="theme-settings-info"><span className="theme-settings-icon" aria-hidden="true"><Palette size={17}/></span><div className="theme-settings-copy"><strong>Application Theme</strong><small>Personalize the appearance of your entire SA Chat experience.</small></div></div><button type="button" className="chat-header-action" onClick={() => { setShowKeyRecovery(false); setShowAppThemeStudio(true) }}>Change Theme UI</button></div></div>
         <div className="chat-settings-section"><h3>Chat settings</h3><label className="setting-toggle"><span>Typing indicators</span><input type="checkbox" checked={typingEnabled} onChange={(event) => setTypingEnabled(event.target.checked)}/></label><label className="setting-toggle"><span>Press Enter to send</span><input type="checkbox" checked={sendOnEnter} onChange={(event) => setSendOnEnter(event.target.checked)}/></label><label className="setting-toggle"><span>Send read receipts</span><input type="checkbox" checked={readReceiptsEnabled} onChange={(event) => setReadReceiptsEnabled(event.target.checked)}/></label></div>
         <NotificationSettingsSection
           prefs={notificationPrefs}
@@ -2824,6 +3030,14 @@ export default function App() {
         <div className="chat-settings-section"><h3>Quick reactions</h3><p className="reaction-settings-help">Choose up to 8 emoji to show in the reaction menu. Your choices and recent reactions stay in this browser.</p><div className="reaction-settings-list">{quickReactionEmojis.map((emoji,index)=><span className="reaction-setting-item" key={`${emoji}-${index}`}><button type="button" title="Replace emoji" onClick={()=>{setReactionSearch('');setReactionEditSlot(index)}}>{emoji}</button><button type="button" aria-label={`Remove ${emoji}`} onClick={()=>setQuickReactionEmojis((items)=>items.filter((_,itemIndex)=>itemIndex!==index))}><X size={12}/></button></span>)}</div><div className="reaction-settings-actions"><button type="button" className="chat-header-action" disabled={quickReactionEmojis.length>=8} onClick={()=>{setReactionSearch('');setReactionEditSlot(-1)}}><Plus size={13}/> Add emoji</button><button type="button" className="chat-header-action" onClick={()=>setQuickReactionEmojis(defaultQuickReactionEmojis)}>Reset defaults</button></div>{reactionEditSlot!==null&&<ReactionEmojiChooser recent={recentReactionEmojis} query={reactionSearch} onQueryChange={setReactionSearch} onChoose={chooseQuickReactionEmoji} onClose={()=>setReactionEditSlot(null)} label="Choose a quick reaction"/>}</div>
       </>}
     />}
+    <LoadingScreenStudio
+      open={showLoadingScreenStudio}
+      onClose={() => setShowLoadingScreenStudio(false)}
+    />
+    <AppThemeStudio
+      open={showAppThemeStudio}
+      onClose={() => setShowAppThemeStudio(false)}
+    />
     {showVerificationDialog && <DeviceVerificationDialog
       open={showVerificationDialog}
       snapshot={verificationSnapshot}
@@ -2846,9 +3060,15 @@ export default function App() {
       ownUserId={session.userId}
       peerUserId={peerJoined ? peerUserId : undefined}
       peerRoomId={active && peerUserId && active.getMyMembership() === 'join' && active.hasEncryptionStateEvent() && peerJoined ? active.roomId : undefined}
+      availableContacts={availableVerificationContacts}
+      initialTab={verificationInitialTab}
+      onSelectContact={(userId) => {
+        setSelectedVerificationContactId((current) => current === userId ? current : userId)
+        verificationServiceRef.current?.setObservedUsers([session.userId, peerUserId, userId])
+      }}
       connected={syncStatus === 'connected'}
       busy={verificationBusy}
-      onClose={() => setShowVerificationDialog(false)}
+      onClose={() => { setShowVerificationDialog(false); setVerificationInitialTab(undefined); setSelectedVerificationContactId(null) }}
       onRefresh={() => { const service = verificationServiceRef.current; if (service) void service.refreshDevices(); void refreshSecuritySetupStatus() }}
       onOpenSecuritySetup={() => { setShowVerificationDialog(false); setShowSecuritySetup(true); void refreshSecuritySetupStatus() }}
       onRequestOwn={() => void runVerificationAction((service) => service.requestOwnUserVerification())}
@@ -2875,19 +3095,29 @@ export default function App() {
         }
         setVerificationBusy(true)
         try {
-          const outcome = await service.revokeDevice(deviceId, requestPassword, options)
-          if (outcome.revokedCurrentDevice) {
-            const current = client ?? socketClient.current
-    if (current) loggedOutClientsRef.current.add(current)
-            const currentSession = sessionRef.current
-            const matrixApi = await import('./matrixChat')
+          const activeClient = client ?? socketClient.current
+          const activeSession = sessionRef.current
+          const isTargetingCurrent = Boolean(
+            activeSession?.deviceId
+            && deviceId.trim() === activeSession.deviceId.trim()
+            && (!options?.targetUserId || options.targetUserId === activeSession.userId),
+          )
+          if (isTargetingCurrent && activeClient && activeSession) {
             const reg = await getActiveSwRegistration()
             await unregisterDeviceWebPush({
-              client: current,
-              session: currentSession,
+              client: activeClient,
+              session: activeSession,
               appId: pushGatewayConfig.appId,
               registration: reg,
             }).catch(() => undefined)
+          }
+          const outcome = await service.revokeDevice(deviceId, requestPassword, options)
+          if (outcome.revokedCurrentDevice) {
+            const current = activeClient
+    if (current) loggedOutClientsRef.current.add(current)
+            const currentSession = sessionRef.current
+            const matrixApi = await import('./matrixChat')
+            // Web Push already unregistered before revokeDevice() while token was valid
             void postToServiceWorker({ type: 'SA_CHAT_CLEAR_PREFS' })
             await matrixApi.clearLocalSessionState(current, currentSession, {
               clearScheduledMessages: true,

@@ -16,6 +16,7 @@ import {
   describeKeyBackupState,
   labelForKeyBackupState,
   MatrixKeyBackupService,
+  redactRecoveryDiagnostic,
 } from '../src/matrixKeyBackup.ts'
 import { MatrixSecuritySetup } from '../src/matrixSecuritySetup.ts'
 
@@ -649,4 +650,115 @@ test('setupAndUploadHistoricalBackup never remains stuck in setting_up when back
   assert.notEqual(snap.state, 'setting_up')
   assert.equal(snap.state, 'key_unavailable')
   assert.ok(snap.error && !snap.error.includes('loadSessionBackupPrivateKeyFromSecretStorage'))
+})
+
+test('P1-1: restoreWithRecoveryKey rejects wrong key and storage failure even when a valid backup key is already cached locally', async () => {
+  const userId = '@alice:example.org'
+  const ssKey = createRandomKeyMaterial()
+  const wrongKey = createRandomKeyMaterial()
+  const keyInfo = { algorithm: 'm.secret_storage.v1.aes-hmac-sha2', iv: 'AAAAAAAAAAAAAAAAAAAAAA==', mac: 'test-mac' }
+
+  const harness = createFakeSecretStorageClient({
+    initialKeys: new Map([['key-ss', { raw: ssKey.raw, info: keyInfo }]]),
+    secrets: new Map(),
+    secretKeyMap: new Map(),
+    backupInfo: { version: '1', count: 5 },
+    backupTrusted: true,
+    backupMatchesKey: true, // Already cached valid key in Rust Crypto!
+  })
+
+  // Simulate Rust Crypto rejecting an invalid/mismatched backup decryption key
+  const crypto = harness.client.getCrypto()
+  crypto.storeSessionBackupPrivateKey = async () => {
+    throw new Error('Backup decryption key does not match the server backup')
+  }
+
+  const svc = new MatrixKeyBackupService(harness.client, userId, { keyStore: harness.keyStore })
+  await assert.rejects(
+    () => svc.restoreWithRecoveryKey(wrongKey.encoded),
+    /does not match/i,
+  )
+  assert.notEqual(svc.getRecoveryProgress().stage, 'done')
+  assert.equal(svc.getRecoveryProgress().stage, 'error')
+})
+
+test('P2-2: redactRecoveryDiagnostic strips URLs, tokens, Matrix IDs, recovery keys, base64 secrets, and control chars', () => {
+  const sample = 'Error:\n\tGET https://secret.example.org/api?k=1 Bearer syt_secret_token_value for @alice:example.org key EsTD 42x9 abCD 1234 efGH 5678 raw ABCDEFGHIJKLMNOPQRSTUVWXYZ012345+/'
+  const out = redactRecoveryDiagnostic(sample)
+  assert.equal(out.includes('secret.example.org'), false)
+  assert.equal(out.includes('syt_secret_token_value'), false)
+  assert.equal(out.includes('@alice:example.org'), false)
+  assert.equal(out.includes('EsTD 42x9'), false)
+  assert.equal(out.includes('ABCDEFGHIJKLMNOPQRSTUVWXYZ012345'), false)
+  assert.equal(/[\r\n\t]/.test(out), false)
+})
+
+test('P2-4: MatrixSecretStorageKeyStore.withRecoveryKeyPrompt serializes concurrent prompts without overwriting', async () => {
+  const store = new MatrixSecretStorageKeyStore()
+  const order = []
+  let releaseFirst
+  const firstPrompt = async () => { order.push('prompt1'); return null }
+  const secondPrompt = async () => { order.push('prompt2'); return null }
+
+  const p1 = store.withRecoveryKeyPrompt(firstPrompt, async () => {
+    order.push('op1:start')
+    await store.callbacks.getSecretStorageKey({ keys: { k1: {} } }, 's1')
+    await new Promise((resolve) => { releaseFirst = resolve })
+    await store.callbacks.getSecretStorageKey({ keys: { k1: {} } }, 's1')
+    order.push('op1:end')
+  })
+  const p2 = store.withRecoveryKeyPrompt(secondPrompt, async () => {
+    order.push('op2:start')
+    await store.callbacks.getSecretStorageKey({ keys: { k2: {} } }, 's2')
+    order.push('op2:end')
+  })
+  await new Promise((r) => setTimeout(r, 15))
+  releaseFirst()
+  await Promise.all([p1, p2])
+  assert.deepEqual(order, ['op1:start', 'prompt1', 'prompt1', 'op1:end', 'op2:start', 'prompt2', 'op2:end'])
+})
+
+test('P3.1-3: addPassphraseToExistingSecretStorage redacts secret-bearing details on partial migration failure', async () => {
+  const existingKey = createRandomKeyMaterial()
+  const keyInfo = { algorithm: 'm.secret_storage.v1.aes-hmac-sha2', iv: 'iv-1', mac: 'mac-1' }
+  const secrets = new Map([
+    ['m.cross_signing.master', 'master-secret-val'],
+    ['m.cross_signing.self_signing', 'self-secret-val'],
+    ['m.cross_signing.user_signing', 'user-secret-val'],
+  ])
+  const harness = createFakeSecretStorageClient({
+    initialKeys: new Map([['key-default', { raw: existingKey.raw, info: keyInfo }]]),
+    secrets,
+    secretKeyMap: new Map([
+      ['m.cross_signing.master', ['key-default']],
+      ['m.cross_signing.self_signing', ['key-default']],
+      ['m.cross_signing.user_signing', ['key-default']],
+    ]),
+    backupInfo: null,
+  })
+  let storeCalls = 0
+  const origStore = harness.client.secretStorage.store
+  harness.client.secretStorage.store = async (name, value, keyIds) => {
+    storeCalls += 1
+    if (storeCalls === 2) {
+      throw new Error('POST https://hs.example.org/_matrix?token=abc Bearer syt_live_secret_token for @alice:example.org key EsTD 42x9 abCD 1234 efGH 5678\n\tABCDEFGHIJKLMNOPQRSTUVWXYZ012345+/')
+    }
+    return await origStore(name, value, keyIds)
+  }
+
+  await assert.rejects(
+    () => addPassphraseToExistingSecretStorage(harness.client, harness.keyStore, existingKey.encoded, 'a-very-strong-passphrase-123'),
+    (err) => {
+      const msg = err.message
+      assert.match(msg, /stopped after updating 1 of 3 secrets/i)
+      assert.match(msg, /existing recovery key remains valid/i)
+      assert.equal(msg.includes('hs.example.org'), false)
+      assert.equal(msg.includes('syt_live_secret_token'), false)
+      assert.equal(msg.includes('@alice:example.org'), false)
+      assert.equal(msg.includes('EsTD 42x9'), false)
+      assert.equal(msg.includes('ABCDEFGHIJKLMNOPQRSTUVWXYZ012345'), false)
+      assert.equal(/[\r\n\t]/.test(msg), false)
+      return true
+    },
+  )
 })

@@ -105,7 +105,10 @@ export function EncryptionRecoveryModal({
     setActiveTab(initialTab)
     setActionError('')
     setActionNotice('')
-  }, [open, initialTab])
+    if (connected) {
+      void onRefreshBackup()
+    }
+  }, [open, initialTab, connected])
 
   if (!open) return null
 
@@ -299,7 +302,7 @@ export function EncryptionRecoveryModal({
               <RefreshCw size={13} /> Refresh
             </button>
           </div>
-          <p className="backup-status-desc">{describeKeyBackupState(state)}</p>
+          <p className="backup-status-desc">{describeKeyBackupState(state, backupSnapshot)}</p>
           {backupSnapshot && (
             <div className="backup-metrics-grid">
               <div>
@@ -319,13 +322,39 @@ export function EncryptionRecoveryModal({
                 <strong>{backupSnapshot.remainingToUpload ?? 0}</strong>
               </div>
               <div>
+                <span>Secret Storage</span>
+                <strong>
+                  {!backupSnapshot.secretStorageReady
+                    ? 'Not configured'
+                    : backupSnapshot.secretStorageUnlocked
+                      ? 'Unlocked'
+                      : 'Locked'}
+                </strong>
+              </div>
+              <div>
+                <span>Backup key stored</span>
+                <strong>{backupSnapshot.backupSecretStored ? 'In Secret Storage' : 'Missing'}</strong>
+              </div>
+              <div>
                 <span>Recovery passphrase</span>
-                <strong>{backupSnapshot.passphraseConfigured ? 'Configured' : 'Recovery key only'}</strong>
+                <strong>
+                  {backupSnapshot.passphraseConfigured
+                    ? (backupSnapshot.backupSecretStored || !backupSnapshot.version
+                      ? 'Configured'
+                      : 'Metadata only (backup key missing)')
+                    : 'Recovery key only'}
+                </strong>
               </div>
               <div>
                 <span>Last synced</span>
                 <strong>{backupSnapshot.lastSyncedAt ? new Date(backupSnapshot.lastSyncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Pending'}</strong>
               </div>
+              {backupSnapshot.lastRecoveredAt && (
+                <div>
+                  <span>Last recovered</span>
+                  <strong>{new Date(backupSnapshot.lastRecoveredAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</strong>
+                </div>
+              )}
             </div>
           )}
 
@@ -358,7 +387,15 @@ export function EncryptionRecoveryModal({
                   ? 'Set up & upload key backup'
                   : state === 'enabled_verified'
                     ? 'Verify & upload room keys'
-                    : 'Resume backup upload'}
+                    : 'Verify backup access'}
+              </button>
+              <button
+                type="button"
+                className="chat-header-action"
+                disabled={isWorking}
+                onClick={() => { handleClose(); onOpenVerification() }}
+              >
+                <ShieldCheck size={14} /> Verify another device
               </button>
               <button
                 type="button"
@@ -370,6 +407,10 @@ export function EncryptionRecoveryModal({
               </button>
             </div>
           )}
+        </div>
+
+        <div className="recovery-credentials-heading">
+          <strong>Add or restore recovery credentials</strong>
         </div>
 
         <div className="verification-tabs" role="tablist" aria-label="Chat recovery method">
@@ -462,6 +503,11 @@ export function EncryptionRecoveryModal({
             {backupSnapshot && !backupSnapshot.passphraseConfigured && (
               <p className="recovery-hint-note" role="note">
                 This account currently does not have a PBKDF2 passphrase key stored in Secret Storage. You can restore with your Recovery Key or add a dual-recovery passphrase below.
+              </p>
+            )}
+            {backupSnapshot && backupSnapshot.passphraseConfigured && backupSnapshot.version && !backupSnapshot.backupSecretStored && (
+              <p className="recovery-hint-note" role="note">
+                A recovery passphrase is configured, but server backup v{backupSnapshot.version} does not have its decryption key stored in Secret Storage. Import your backup recovery key on the Recovery Key tab or verify from another trusted device.
               </p>
             )}
             <form onSubmit={(event) => void submitPassphrase(event)}>
@@ -639,7 +685,7 @@ export function EncryptionRecoveryModal({
                   {recoveryProgress.stage === 'done'
                     ? 'Recovery completed'
                     : recoveryProgress.stage === 'error'
-                      ? 'Recovery stopped'
+                      ? 'Recovery needs attention'
                       : 'Restoring encrypted history'}
                 </span>
               </strong>
@@ -672,6 +718,12 @@ export function EncryptionRecoveryModal({
         )}
 
         {actionError && <p className="auth-error" role="alert">{actionError}</p>}
+        {(recoveryProgress.diagnostic || backupSnapshot?.diagnostic) && (
+          <details className="recovery-diagnostic">
+            <summary>Developer diagnostics</summary>
+            <code>{recoveryProgress.diagnostic || backupSnapshot?.diagnostic}</code>
+          </details>
+        )}
         {actionNotice && <div className="key-recovery-status" role="status">{actionNotice}</div>}
 
         <div className="account-security">

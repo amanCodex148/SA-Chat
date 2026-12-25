@@ -10,7 +10,15 @@
 
 https://localhost, https://{$SA_CHAT_LAN_IP} {
 	tls internal
-	reverse_proxy web:8080
+
+	handle /_matrix/push/v1/notify {
+		reverse_proxy sygnal:5000
+	}
+
+	handle {
+		reverse_proxy web:8080
+	}
+
 	header {
 		?X-Content-Type-Options "nosniff"
 		?Referrer-Policy "no-referrer"

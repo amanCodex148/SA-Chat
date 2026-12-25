@@ -67,6 +67,34 @@ with open(path, encoding='utf-8') as source:
     config = yaml.safe_load(source)
 
 config['report_stats'] = False
+config['url_preview_enabled'] = False
+
+push_cfg = config.setdefault('push', {})
+if not isinstance(push_cfg, dict):
+    push_cfg = {}
+    config['push'] = push_cfg
+push_cfg['enabled'] = True
+push_cfg['include_content'] = False
+push_cfg.setdefault('group_unread_count_by_room', True)
+
+# Keep strict federation private-IP blocking while allowing only internal Sygnal HTTP push callbacks.
+config['federation_ip_range_blacklist'] = [
+    '127.0.0.0/8',
+    '10.0.0.0/8',
+    '172.16.0.0/12',
+    '192.168.0.0/16',
+    '100.64.0.0/10',
+    '169.254.0.0/16',
+    '::1/128',
+    'fe80::/10',
+    'fc00::/7',
+]
+try:
+    import socket
+    sygnal_ip = socket.gethostbyname('sygnal')
+    config['ip_range_whitelist'] = [f'{sygnal_ip}/32']
+except OSError:
+    pass
 
 defaults = {
     'refreshable_access_token_lifetime': '5m',

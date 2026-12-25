@@ -318,3 +318,21 @@ test('removeEmptyMatrixRoom preserves state on leave/forget failure, allows retr
     /message history/,
   )
 })
+
+test('composer emoji trigger is hidden on phone/tablet and search shortcut keycap is removed everywhere', () => {
+  const appSrc = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8')
+  const css = fs.readFileSync(path.resolve('src/responsive.css'), 'utf8')
+
+  // Search box shortcut button (<kbd>⌘ K</kbd>) removed on all devices, search input intact
+  assert.ok(appSrc.includes('<label className="search-box"><Search size={15}/><input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Search conversations"/></label>'))
+  assert.doesNotMatch(appSrc, /<kbd>⌘ K<\/kbd>/)
+
+  // Desktop emoji picker button still rendered and wired in JSX
+  assert.match(appSrc, /className="tool-btn emoji-compose-toggle"/)
+
+  // Phone/tablet media query hides emoji button and collapses grid to 4 columns with no gap
+  assert.match(css, /@media \(max-width: 1024px\), \(hover: none\) and \(pointer: coarse\) \{[\s\S]*?grid-template-columns: 34px minmax\(0, 1fr\) 34px 40px;[\s\S]*?"attach input schedule send"[\s\S]*?\.matrix-composer > \.emoji-compose-toggle \{\s*display: none;/)
+
+  // Narrow mobile rule (<= 760px) stays aligned on 4 columns and does not re-enable emoji slot
+  assert.match(css, /@media \(max-width: 760px\) \{[\s\S]*?\.matrix-composer \{ min-height: 54px; grid-template-columns: 34px minmax\(0, 1fr\) 34px 40px; grid-template-areas: "attach input schedule send" "hint hint hint hint";/)
+})

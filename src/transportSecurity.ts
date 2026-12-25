@@ -8,7 +8,7 @@ export function isInsecureLanTestModeSupported(devBuild = DEV_BUILD) {
 }
 
 export function isPrivateLanHost(hostname = window.location.hostname) {
-  const host = hostname.toLowerCase()
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '')
   if (host === 'localhost' || host === '::1' || host.endsWith('.localhost') || host.endsWith('.local')) return true
   if (host.includes(':')) return host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:')
   const octets = host.split('.').map(Number)

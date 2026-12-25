@@ -274,3 +274,15 @@ test('the existing own-device SAS flow succeeds after the account setup creates 
   assert.equal(verification.getSnapshot().flows[0].direction, 'outgoing')
   assert.equal(h.calls.trustedAssignments, 0)
 })
+
+test('P2-3: MatrixSecuritySetup fails closed when getKeyBackupInfo throws instead of creating a new backup', async () => {
+  const h = createHarness({ crossSigningReady: true, secretStorageReady: false })
+  let bootstrapCalls = 0
+  h.crypto.getKeyBackupInfo = async () => { throw new Error('HTTP 500 Internal Server Error') }
+  h.crypto.bootstrapSecretStorage = async () => { bootstrapCalls += 1 }
+  await assert.rejects(
+    () => h.setup.setup(h.prompts),
+    /Could not verify whether an encrypted key backup already exists/i,
+  )
+  assert.equal(bootstrapCalls, 0)
+})

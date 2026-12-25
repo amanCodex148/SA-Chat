@@ -16,6 +16,7 @@ import {
   describeKeyBackupState,
   labelForKeyBackupState,
   MatrixKeyBackupService,
+  redactRecoveryDiagnostic,
 } from '../src/matrixKeyBackup.ts'
 import { MatrixSecuritySetup } from '../src/matrixSecuritySetup.ts'
 
@@ -38,6 +39,7 @@ function createFakeSecretStorageClient({
   localRoomKeys = [],
   crossSigningInSecretStorage = true,
   crossSigningCached = { masterKey: false, selfSigningKey: false, userSigningKey: false },
+  expectedBackupKeyRaw = null,
 } = {}) {
   const emitter = new EventEmitter()
   const keyStore = new MatrixSecretStorageKeyStore()
@@ -152,8 +154,22 @@ function createFakeSecretStorageClient({
     },
     getActiveSessionBackupVersion: async () => state.autoBackupEnabled && state.backupInfo ? state.backupInfo.version : null,
     getSessionBackupPrivateKey: async () => state.backupMatchesKey ? new Uint8Array(32) : null,
+    storeSessionBackupPrivateKey: async (privateKey, _version) => {
+      if (!state.backupInfo) throw new Error('No backup exists')
+      if (!expectedBackupKeyRaw) {
+        state.backupMatchesKey = false
+        return
+      }
+      const matches = Buffer.from(privateKey).equals(Buffer.from(expectedBackupKeyRaw))
+      state.backupMatchesKey = matches
+      if (!matches) return
+      state.autoBackupEnabled = state.backupTrusted
+    },
     loadSessionBackupPrivateKeyFromSecretStorage: async () => {
       if (!state.backupInfo) throw new Error('No backup exists')
+      if (!storedSecrets.has('m.megolm_backup.v1')) {
+        throw new Error('loadSessionBackupPrivateKeyFromSecretStorage: missing decryption key in secret storage')
+      }
       await secretStorage.get('m.megolm_backup.v1')
       state.backupMatchesKey = true
       state.autoBackupEnabled = state.backupTrusted
@@ -264,7 +280,7 @@ test('MatrixKeyBackupService startup auto-check handles missing, unavailable, un
   const svcUntrusted = new MatrixKeyBackupService(untrustedHarness.client, userId, { keyStore: untrustedHarness.keyStore })
   const untrustedSnap = await svcUntrusted.checkOnStartupOrReconnect()
   assert.equal(untrustedSnap.state, 'untrusted')
-  await assert.rejects(() => svcUntrusted.setupAndUploadHistoricalBackup(), /not trusted/i)
+  await assert.rejects(() => svcUntrusted.setupAndUploadHistoricalBackup(), /not signed by a trusted|Backup verification failed/i)
   assert.equal(untrustedHarness.state.resetBackupCalls, 0)
 
   // 3. Trusted backup without local cached key -> key_unavailable (never pops prompt)
@@ -385,7 +401,7 @@ test('restoreWithRecoveryKey validates key, restores cross-signing and room keys
   const emptySvc = new MatrixKeyBackupService(emptySvcHarness.client, userId, { keyStore: emptySvcHarness.keyStore })
   await assert.rejects(
     () => emptySvc.restoreWithRecoveryKey(good.encoded),
-    /No encrypted message-key backup is available for this account/i,
+    /Existing server backup is unavailable on the homeserver/i,
   )
 })
 
@@ -514,4 +530,235 @@ test('MatrixKeyBackupService deduplicates concurrent restores via single-flight 
   assert.equal(harness.state.restoreCalls, 1)
   svc.dispose()
   void CryptoEvent
+})
+
+test('restoreWithRecoveryKey recovers via direct room-key backup decryption key when m.megolm_backup.v1 is missing from Secret Storage', async () => {
+  const secretStorageKey = createRandomKeyMaterial()
+  const directBackupKey = createRandomKeyMaterial()
+  const wrongBackupKey = createRandomKeyMaterial()
+  const keyInfo = { algorithm: 'm.secret_storage.v1.aes-hmac-sha2', iv: 'iv-d', mac: 'mac-d' }
+  const harness = createFakeSecretStorageClient({
+    initialKeys: new Map([['key-default', { raw: secretStorageKey.raw, info: keyInfo }]]),
+    // m.megolm_backup.v1 intentionally omitted!
+    secrets: new Map([
+      ['m.cross_signing.master', 'master'],
+      ['m.cross_signing.self_signing', 'self'],
+      ['m.cross_signing.user_signing', 'user'],
+    ]),
+    secretKeyMap: new Map([
+      ['m.cross_signing.master', ['key-default']],
+      ['m.cross_signing.self_signing', ['key-default']],
+      ['m.cross_signing.user_signing', ['key-default']],
+    ]),
+    backupInfo: { version: '1', count: 9 },
+    backupTrusted: true,
+    backupMatchesKey: false,
+    expectedBackupKeyRaw: directBackupKey.raw,
+  })
+
+  const svc = new MatrixKeyBackupService(harness.client, userId, { keyStore: harness.keyStore })
+
+  // Snapshot must report backup exists (not unavailable) and backupSecretStored: false
+  const initialSnap = await svc.refreshStatus()
+  assert.equal(initialSnap.state, 'key_unavailable')
+  assert.equal(initialSnap.version, '1')
+  assert.equal(initialSnap.serverSessionCount, 9)
+  assert.equal(initialSnap.backupSecretStored, false)
+
+  // Wrong key must be rejected with actionable guidance and must NEVER reset the backup
+  await assert.rejects(
+    () => svc.restoreWithRecoveryKey(wrongBackupKey.encoded),
+    /does not match|missing the backup decryption key/i,
+  )
+  assert.equal(harness.state.resetBackupCalls, 0)
+  assert.equal(harness.state.restoreCalls, 0)
+
+  // Secret Storage key unlocks Secret Storage, discovers m.megolm_backup.v1 is missing, and gives clear error
+  await assert.rejects(
+    () => svc.restoreWithRecoveryKey(secretStorageKey.encoded),
+    /decryption key \(m\.megolm_backup\.v1\) is missing from Secret Storage/i,
+  )
+  assert.equal(harness.state.resetBackupCalls, 0)
+
+  // Direct room-key backup decryption key succeeds, heals m.megolm_backup.v1 in Secret Storage, and restores keys!
+  const result = await svc.restoreWithRecoveryKey(directBackupKey.encoded)
+  assert.equal(result.stage, 'done')
+  assert.equal(result.importedKeys, 3)
+  assert.equal(harness.state.resetBackupCalls, 0)
+  assert.equal(harness.state.restoreCalls, 1)
+  assert.equal(harness.storedSecrets.has('m.megolm_backup.v1'), true)
+  const finalSnap = svc.getBackupSnapshot()
+  assert.equal(finalSnap.state, 'enabled_verified')
+  assert.ok(finalSnap.lastRecoveredAt)
+})
+
+test('describeKeyBackupState distinguishes missing m.megolm_backup.v1 vs locked Secret Storage', () => {
+  const missingSecretMsg = describeKeyBackupState('key_unavailable', {
+    state: 'key_unavailable',
+    version: '1',
+    trusted: true,
+    matchesDecryptionKey: false,
+    autoBackupEnabled: false,
+    serverSessionCount: 9,
+    localSessionCount: 0,
+    remainingToUpload: null,
+    secretStorageReady: true,
+    secretStorageUnlocked: false,
+    backupSecretStored: false,
+    passphraseConfigured: true,
+    lastSyncedAt: null,
+    lastRecoveredAt: null,
+  })
+  assert.match(missingSecretMsg, /Server key backup v1 exists.*missing from Secret Storage/i)
+
+  const storedSecretMsg = describeKeyBackupState('key_unavailable', {
+    state: 'key_unavailable',
+    version: '1',
+    trusted: true,
+    matchesDecryptionKey: false,
+    autoBackupEnabled: false,
+    serverSessionCount: 9,
+    localSessionCount: 0,
+    remainingToUpload: null,
+    secretStorageReady: true,
+    secretStorageUnlocked: false,
+    backupSecretStored: true,
+    passphraseConfigured: true,
+    lastSyncedAt: null,
+    lastRecoveredAt: null,
+  })
+  assert.match(storedSecretMsg, /Secret Storage is locked/i)
+})
+
+test('setupAndUploadHistoricalBackup never remains stuck in setting_up when backup key is missing or Secret Storage is locked', async () => {
+  const secretStorageKey = createRandomKeyMaterial()
+  const keyInfo = { algorithm: 'm.secret_storage.v1.aes-hmac-sha2', iv: 'iv-s', mac: 'mac-s' }
+  const harness = createFakeSecretStorageClient({
+    initialKeys: new Map([['key-default', { raw: secretStorageKey.raw, info: keyInfo }]]),
+    secrets: new Map(),
+    secretKeyMap: new Map(),
+    backupInfo: { version: '1', count: 9 },
+    backupTrusted: true,
+    backupMatchesKey: false,
+  })
+  const svc = new MatrixKeyBackupService(harness.client, userId, { keyStore: harness.keyStore })
+  await assert.rejects(
+    () => svc.setupAndUploadHistoricalBackup(),
+    /Backup decryption key \(m\.megolm_backup\.v1\) is missing from Secret Storage/i,
+  )
+  const snap = svc.getBackupSnapshot()
+  assert.notEqual(snap.state, 'setting_up')
+  assert.equal(snap.state, 'key_unavailable')
+  assert.ok(snap.error && !snap.error.includes('loadSessionBackupPrivateKeyFromSecretStorage'))
+})
+
+test('P1-1: restoreWithRecoveryKey rejects wrong key and storage failure even when a valid backup key is already cached locally', async () => {
+  const userId = '@alice:example.org'
+  const ssKey = createRandomKeyMaterial()
+  const wrongKey = createRandomKeyMaterial()
+  const keyInfo = { algorithm: 'm.secret_storage.v1.aes-hmac-sha2', iv: 'AAAAAAAAAAAAAAAAAAAAAA==', mac: 'test-mac' }
+
+  const harness = createFakeSecretStorageClient({
+    initialKeys: new Map([['key-ss', { raw: ssKey.raw, info: keyInfo }]]),
+    secrets: new Map(),
+    secretKeyMap: new Map(),
+    backupInfo: { version: '1', count: 5 },
+    backupTrusted: true,
+    backupMatchesKey: true, // Already cached valid key in Rust Crypto!
+  })
+
+  // Simulate Rust Crypto rejecting an invalid/mismatched backup decryption key
+  const crypto = harness.client.getCrypto()
+  crypto.storeSessionBackupPrivateKey = async () => {
+    throw new Error('Backup decryption key does not match the server backup')
+  }
+
+  const svc = new MatrixKeyBackupService(harness.client, userId, { keyStore: harness.keyStore })
+  await assert.rejects(
+    () => svc.restoreWithRecoveryKey(wrongKey.encoded),
+    /does not match/i,
+  )
+  assert.notEqual(svc.getRecoveryProgress().stage, 'done')
+  assert.equal(svc.getRecoveryProgress().stage, 'error')
+})
+
+test('P2-2: redactRecoveryDiagnostic strips URLs, tokens, Matrix IDs, recovery keys, base64 secrets, and control chars', () => {
+  const sample = 'Error:\n\tGET https://secret.example.org/api?k=1 Bearer syt_secret_token_value for @alice:example.org key EsTD 42x9 abCD 1234 efGH 5678 raw ABCDEFGHIJKLMNOPQRSTUVWXYZ012345+/'
+  const out = redactRecoveryDiagnostic(sample)
+  assert.equal(out.includes('secret.example.org'), false)
+  assert.equal(out.includes('syt_secret_token_value'), false)
+  assert.equal(out.includes('@alice:example.org'), false)
+  assert.equal(out.includes('EsTD 42x9'), false)
+  assert.equal(out.includes('ABCDEFGHIJKLMNOPQRSTUVWXYZ012345'), false)
+  assert.equal(/[\r\n\t]/.test(out), false)
+})
+
+test('P2-4: MatrixSecretStorageKeyStore.withRecoveryKeyPrompt serializes concurrent prompts without overwriting', async () => {
+  const store = new MatrixSecretStorageKeyStore()
+  const order = []
+  let releaseFirst
+  const firstPrompt = async () => { order.push('prompt1'); return null }
+  const secondPrompt = async () => { order.push('prompt2'); return null }
+
+  const p1 = store.withRecoveryKeyPrompt(firstPrompt, async () => {
+    order.push('op1:start')
+    await store.callbacks.getSecretStorageKey({ keys: { k1: {} } }, 's1')
+    await new Promise((resolve) => { releaseFirst = resolve })
+    await store.callbacks.getSecretStorageKey({ keys: { k1: {} } }, 's1')
+    order.push('op1:end')
+  })
+  const p2 = store.withRecoveryKeyPrompt(secondPrompt, async () => {
+    order.push('op2:start')
+    await store.callbacks.getSecretStorageKey({ keys: { k2: {} } }, 's2')
+    order.push('op2:end')
+  })
+  await new Promise((r) => setTimeout(r, 15))
+  releaseFirst()
+  await Promise.all([p1, p2])
+  assert.deepEqual(order, ['op1:start', 'prompt1', 'prompt1', 'op1:end', 'op2:start', 'prompt2', 'op2:end'])
+})
+
+test('P3.1-3: addPassphraseToExistingSecretStorage redacts secret-bearing details on partial migration failure', async () => {
+  const existingKey = createRandomKeyMaterial()
+  const keyInfo = { algorithm: 'm.secret_storage.v1.aes-hmac-sha2', iv: 'iv-1', mac: 'mac-1' }
+  const secrets = new Map([
+    ['m.cross_signing.master', 'master-secret-val'],
+    ['m.cross_signing.self_signing', 'self-secret-val'],
+    ['m.cross_signing.user_signing', 'user-secret-val'],
+  ])
+  const harness = createFakeSecretStorageClient({
+    initialKeys: new Map([['key-default', { raw: existingKey.raw, info: keyInfo }]]),
+    secrets,
+    secretKeyMap: new Map([
+      ['m.cross_signing.master', ['key-default']],
+      ['m.cross_signing.self_signing', ['key-default']],
+      ['m.cross_signing.user_signing', ['key-default']],
+    ]),
+    backupInfo: null,
+  })
+  let storeCalls = 0
+  const origStore = harness.client.secretStorage.store
+  harness.client.secretStorage.store = async (name, value, keyIds) => {
+    storeCalls += 1
+    if (storeCalls === 2) {
+      throw new Error('POST https://hs.example.org/_matrix?token=abc Bearer syt_live_secret_token for @alice:example.org key EsTD 42x9 abCD 1234 efGH 5678\n\tABCDEFGHIJKLMNOPQRSTUVWXYZ012345+/')
+    }
+    return await origStore(name, value, keyIds)
+  }
+
+  await assert.rejects(
+    () => addPassphraseToExistingSecretStorage(harness.client, harness.keyStore, existingKey.encoded, 'a-very-strong-passphrase-123'),
+    (err) => {
+      const msg = err.message
+      assert.match(msg, /stopped after updating 1 of 3 secrets/i)
+      assert.match(msg, /existing recovery key remains valid/i)
+      assert.equal(msg.includes('hs.example.org'), false)
+      assert.equal(msg.includes('syt_live_secret_token'), false)
+      assert.equal(msg.includes('@alice:example.org'), false)
+      assert.equal(msg.includes('EsTD 42x9'), false)
+      assert.equal(msg.includes('ABCDEFGHIJKLMNOPQRSTUVWXYZ012345'), false)
+      assert.equal(/[\r\n\t]/.test(msg), false)
+      return true
+    },
+  )
 })

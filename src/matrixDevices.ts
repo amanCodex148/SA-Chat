@@ -144,9 +144,11 @@ export async function revokeMatrixDevice(
   }
   const targetDeviceId = deviceId.trim()
   if (!targetDeviceId) throw new Error('Choose a valid Matrix device to revoke.')
-  if (options.allowCurrentDevice === false && options.currentDeviceId) {
-    guardCurrentDeviceRevocation(targetDeviceId, options.currentDeviceId, false)
-  }
+  guardCurrentDeviceRevocation(
+    targetDeviceId,
+    options.currentDeviceId ?? '',
+    options.allowCurrentDevice === true,
+  )
   await executeWithPasswordUia(
     userId,
     (auth) => client.deleteDevice(targetDeviceId, auth ?? undefined),
@@ -169,10 +171,14 @@ export async function revokeOtherMatrixDevices(
   otherDeviceIds: string[],
   requestPassword: PasswordPrompt,
 ): Promise<string[]> {
+  const normalizedCurrentDeviceId = currentDeviceId.trim()
+  if (!normalizedCurrentDeviceId) {
+    throw new Error('Current device ID is required before revoking other devices.')
+  }
   const targetIds = [...new Set(
     otherDeviceIds
       .map((id) => id.trim())
-      .filter((id) => Boolean(id) && id !== currentDeviceId),
+      .filter((id) => Boolean(id) && id !== normalizedCurrentDeviceId),
   )]
   if (!targetIds.length) return []
   await executeWithPasswordUia(

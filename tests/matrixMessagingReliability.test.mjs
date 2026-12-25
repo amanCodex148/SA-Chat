@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { webcrypto } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
 import test from 'node:test'
 import * as sdk from 'matrix-js-sdk'
 import { EventStatus } from 'matrix-js-sdk/lib/models/event-status.js'
@@ -747,3 +749,109 @@ test('roomMessages synchronizes read receipts, deduplicates events, preserves ed
   assert.equal(messages[3].status, 'failed')
   assert.equal(Boolean(messages[3].read), false)
 })
+
+test('sanitizeSendErrorMessage strips URLs/MatrixError and sendEncryptedText enforces 1-10000 chars', async () => {
+  assert.equal(
+    sanitizeSendErrorMessage({ httpStatus: 502, message: 'MatrixError: [502] Bad Gateway (https://internal/_matrix/client/v3/send)' }),
+    'The homeserver is temporarily unavailable. SA Chat will retry automatically.',
+  )
+  assert.equal(
+    sanitizeSendErrorMessage(new Error('Failed to fetch https://internal/_matrix/client/v3/send')),
+    'Connection lost before delivery. SA Chat will retry when reconnected.',
+  )
+  assert.equal(
+    sanitizeSendErrorMessage(new Error('MatrixError: [400] Bad request (https://internal/x)')),
+    'Could not deliver encrypted message yet.',
+  )
+
+  const encryptedRoom = { hasEncryptionStateEvent: () => true, roomId: '!enc:example.test' }
+  const fakeClient = {}
+  await assert.rejects(() => sendEncryptedText(fakeClient, encryptedRoom, '   '), /1–10,000 characters/)
+  await assert.rejects(() => sendEncryptedText(fakeClient, encryptedRoom, 'a'.repeat(10_001)), /1–10,000 characters/)
+
+  const css = fs.readFileSync(path.resolve('src/responsive.css'), 'utf8')
+  assert.match(css, /\.bubble > span \{[^}]*white-space:\s*pre-wrap/)
+})
+
+const stagingUrl = process.env.SA_CHAT_STAGING_URL
+if (stagingUrl) {
+  test('integration: staging Synapse enforces txnId idempotency, typing, read receipts, and scrollback pagination', async () => {
+    const loginRes = await fetch(`${stagingUrl}/_matrix/client/v3/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        type: 'm.login.password',
+        identifier: { type: 'm.id.user', user: 'qa_f02_user2' },
+        password: 'QaRegPass2!2026',
+      }),
+    })
+    assert.equal(loginRes.status, 200)
+    const { access_token: token } = await loginRes.json()
+    const roomId = '!XInU7Qi-8Jx31alsXx_YzSoNqDJ4C04V09D3gOuEiZk'
+    const encodedRoom = encodeURIComponent(roomId)
+
+    try {
+      // 1. Transaction ID idempotency on Synapse (PUT same txnId twice -> same event_id)
+      const txnId = createTransactionId()
+      const payload = JSON.stringify({
+        algorithm: 'm.megolm.v1.aes-sha2',
+        ciphertext: 'AwgAEhAc_idempotency_test_payload',
+        device_id: 'TESTDEV',
+        sender_key: 'testkey',
+        session_id: 'testsess',
+      })
+      const send1 = await fetch(`${stagingUrl}/_matrix/client/v3/rooms/${encodedRoom}/send/m.room.encrypted/${txnId}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: payload,
+      })
+      assert.equal(send1.status, 200)
+      const body1 = await send1.json()
+
+      const send2 = await fetch(`${stagingUrl}/_matrix/client/v3/rooms/${encodedRoom}/send/m.room.encrypted/${txnId}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: payload,
+      })
+      assert.equal(send2.status, 200)
+      const body2 = await send2.json()
+      assert.equal(body1.event_id, body2.event_id)
+
+      // 2. Typing indicator & read receipt
+      const typingRes = await fetch(`${stagingUrl}/_matrix/client/v3/rooms/${encodedRoom}/typing/${encodeURIComponent('@qa_f02_user2:localhost')}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ typing: false }),
+      })
+      assert.equal(typingRes.status, 200)
+
+      const receiptRes = await fetch(`${stagingUrl}/_matrix/client/v3/rooms/${encodedRoom}/receipt/m.read/${encodeURIComponent(body1.event_id)}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: '{}',
+      })
+      assert.equal(receiptRes.status, 200)
+
+      // 3. Historical scrollback pagination
+      const msgRes = await fetch(`${stagingUrl}/_matrix/client/v3/rooms/${encodedRoom}/messages?dir=b&limit=5`, {
+        headers: { authorization: `Bearer ${token}` },
+      })
+      assert.equal(msgRes.status, 200)
+      const msgBody = await msgRes.json()
+      assert.ok(Array.isArray(msgBody.chunk))
+      assert.ok(msgBody.chunk.length > 0)
+
+      // Redact the synthetic idempotency test event so timeline stays clean
+      await fetch(`${stagingUrl}/_matrix/client/v3/rooms/${encodedRoom}/redact/${encodeURIComponent(body1.event_id)}/${createTransactionId()}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: '{}',
+      })
+    } finally {
+      await fetch(`${stagingUrl}/_matrix/client/v3/logout`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}` },
+      }).catch(() => undefined)
+    }
+  })
+}

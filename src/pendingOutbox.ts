@@ -108,21 +108,30 @@ export function isRetryableSendError(error: unknown): boolean {
 
 export function sanitizeSendErrorMessage(error: unknown): string {
   if (error && typeof error === 'object') {
-    const candidate = error as { errcode?: unknown; name?: unknown; httpStatus?: unknown; message?: unknown }
-    if (candidate.errcode === 'M_TOO_LARGE' || candidate.httpStatus === 413) {
+    const candidate = error as { errcode?: unknown; name?: unknown; httpStatus?: unknown; status?: unknown; message?: unknown }
+    const status = typeof candidate.httpStatus === 'number'
+      ? candidate.httpStatus
+      : typeof candidate.status === 'number'
+        ? candidate.status
+        : undefined
+    if (candidate.errcode === 'M_TOO_LARGE' || status === 413) {
       return 'This message or attachment exceeds the server size limit.'
     }
     if (candidate.errcode === 'M_FORBIDDEN') {
       return 'You do not have permission to send messages in this conversation.'
     }
-    if (candidate.errcode === 'M_LIMIT_EXCEEDED' || candidate.httpStatus === 429) {
+    if (candidate.errcode === 'M_LIMIT_EXCEEDED' || status === 429) {
       return 'Rate limit reached. SA Chat will retry shortly.'
     }
-    if (candidate.name === 'ConnectionError') {
+    if (typeof status === 'number' && status >= 500) {
+      return 'The homeserver is temporarily unavailable. SA Chat will retry automatically.'
+    }
+    const rawMsg = typeof candidate.message === 'string' ? candidate.message : ''
+    if (candidate.name === 'ConnectionError' || /failed to fetch|networkerror|load failed|fetch failed|network/i.test(rawMsg)) {
       return 'Connection lost before delivery. SA Chat will retry when reconnected.'
     }
   }
-  if (error instanceof Error && error.message.trim()) {
+  if (error instanceof Error && error.message.trim() && !/MatrixError:|https?:\/\//i.test(error.message)) {
     return error.message.trim().slice(0, 240)
   }
   return 'Could not deliver encrypted message yet.'

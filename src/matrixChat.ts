@@ -1,7 +1,7 @@
 import * as sdk from 'matrix-js-sdk'
 import { decryptAttachment, encryptAttachment } from 'matrix-encrypt-attachment'
 import type { IEncryptedFile } from 'matrix-encrypt-attachment'
-import { isSecureOrTestContext } from './transportSecurity.ts'
+import { isPrivateLanHost, isSecureOrTestContext } from './transportSecurity.ts'
 import { attachSecretStorageKeyStore, MatrixSecretStorageKeyStore, clearSecretStorageKeyStore } from './matrixSecretStorage.ts'
 import { clearScheduledMessages } from './scheduledMessages.ts'
 import {
@@ -48,13 +48,55 @@ export type MatrixSession = {
 export type SignInOptions = {
   rememberMe?: boolean
   initialDeviceName?: string
+  createClientFn?: typeof sdk.createClient
+}
+
+export type SessionExpiredErrorOptions = {
+  softLogout?: boolean
+  errcode?: string
+  httpStatus?: number
 }
 
 export class SessionExpiredError extends Error {
-  constructor(message = 'Your SA Chat session expired. Please sign in again. Your conversations remain on the homeserver.') {
+  readonly softLogout: boolean
+  readonly errcode?: string
+  readonly httpStatus?: number
+  readonly data?: { soft_logout?: boolean; errcode?: string }
+
+  constructor(
+    message = 'Your SA Chat session expired. Please sign in again. Your conversations remain on the homeserver.',
+    options: SessionExpiredErrorOptions = {},
+  ) {
     super(message)
     this.name = 'SessionExpiredError'
+    this.softLogout = options.softLogout === true
+    this.errcode = typeof options.errcode === 'string' ? options.errcode : undefined
+    this.httpStatus = typeof options.httpStatus === 'number' ? options.httpStatus : undefined
+    this.data = {
+      ...(typeof options.softLogout === 'boolean' ? { soft_logout: options.softLogout } : {}),
+      ...(typeof options.errcode === 'string' ? { errcode: options.errcode } : {}),
+    }
   }
+}
+
+export function isSoftLogoutError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  if (error instanceof SessionExpiredError) return error.softLogout === true
+  const candidate = error as { softLogout?: unknown; data?: { soft_logout?: unknown } }
+  return candidate.softLogout === true || candidate.data?.soft_logout === true
+}
+
+export function toSessionExpiredError(error: unknown, fallbackMessage?: string): SessionExpiredError {
+  if (error instanceof SessionExpiredError) return error
+  const candidate = (error && typeof error === 'object')
+    ? error as { errcode?: unknown; httpStatus?: unknown; data?: { errcode?: unknown; soft_logout?: unknown } }
+    : undefined
+  const errcode = typeof candidate?.errcode === 'string'
+    ? candidate.errcode
+    : (typeof candidate?.data?.errcode === 'string' ? candidate.data.errcode : undefined)
+  const httpStatus = typeof candidate?.httpStatus === 'number' ? candidate.httpStatus : undefined
+  const softLogout = typeof candidate?.data?.soft_logout === 'boolean' ? candidate.data.soft_logout : undefined
+  return new SessionExpiredError(fallbackMessage, { softLogout, errcode, httpStatus })
 }
 
 export function isSessionExpiredError(error: unknown): boolean {
@@ -64,6 +106,9 @@ export function isSessionExpiredError(error: unknown): boolean {
   const errcode = candidate.errcode ?? candidate.data?.errcode
   return errcode === 'M_UNKNOWN_TOKEN' || errcode === 'M_USER_DEACTIVATED' || candidate.httpStatus === 401
 }
+
+const terminatedClients = new WeakSet<sdk.MatrixClient>()
+const latestClientSessions = new WeakMap<sdk.MatrixClient, MatrixSession>()
 
 export type ConnectMatrixOptions = {
   coordinator?: MatrixTabCoordinator
@@ -196,8 +241,26 @@ function requireSecureContext() {
   }
 }
 
+export function validateMatrixBaseUrl(url: string, options: { requireHttps?: boolean } = {}): string {
+  const trimmed = url.trim().replace(/\/$/, '')
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new Error('Matrix homeserver URL is invalid.')
+  }
+  if (parsed.protocol === 'https:') return trimmed
+  const requireHttps = options.requireHttps ?? Boolean(typeof window !== 'undefined' && window.isSecureContext)
+  if (parsed.protocol === 'http:') {
+    if (!requireHttps || isPrivateLanHost(parsed.hostname)) return trimmed
+    throw new Error('Insecure HTTP Matrix homeserver URLs are blocked outside private LAN/localhost development.')
+  }
+  throw new Error('Matrix homeserver URL must use HTTPS.')
+}
+
 export function matrixBaseUrl() {
-  return (import.meta.env.VITE_MATRIX_BASE_URL || window.location.origin).replace(/\/$/, '')
+  const raw = (import.meta.env?.VITE_MATRIX_BASE_URL || window.location.origin).replace(/\/$/, '')
+  return validateMatrixBaseUrl(raw)
 }
 
 function sanitizeSessionForStorage(session: MatrixSession, now = Date.now()): MatrixSession {
@@ -230,15 +293,23 @@ export function getSavedSession(): MatrixSession | null {
   try {
     const value = sessionStorage.getItem(STORAGE_KEY)
     if (value) {
-      const parsed = JSON.parse(value) as MatrixSession
+      const parsed = JSON.parse(value) as Partial<MatrixSession>
       if (parsed.rememberMe && typeof parsed.sessionExpiresAt === 'number' && parsed.sessionExpiresAt <= now) {
         clearSavedSession({ clearPersistent: true })
         return null
       }
-      return parsed
+      if (
+        typeof parsed.userId === 'string' && parsed.userId
+        && typeof parsed.deviceId === 'string' && parsed.deviceId
+        && typeof parsed.accessToken === 'string' && parsed.accessToken
+        && typeof parsed.homeserver === 'string' && parsed.homeserver
+      ) {
+        return parsed as MatrixSession
+      }
+      sessionStorage.removeItem(STORAGE_KEY)
     }
   } catch {
-    // Fall through to persistent remembered session lookup.
+    try { sessionStorage.removeItem(STORAGE_KEY) } catch { /* ignore storage cleanup errors */ }
   }
 
   const remembered = loadPersistentRememberedSession(undefined, now)
@@ -310,20 +381,26 @@ export async function connectMatrix(session: MatrixSession, options: ConnectMatr
   const secretStorageKeyStore = new MatrixSecretStorageKeyStore()
   const makeClient = options.createClientFn ?? sdk.createClient
   const client = makeClient({
-    baseUrl: session.homeserver || matrixBaseUrl(),
+    baseUrl: validateMatrixBaseUrl(session.homeserver || matrixBaseUrl()),
     accessToken: session.accessToken,
     refreshToken: session.refreshToken,
     onTokenRefresh: (tokens) => {
+      if (terminatedClients.has(client)) return
+      const saved = getSavedSession()
+      const matchingSaved = saved && saved.userId === session.userId && saved.deviceId === session.deviceId ? saved : null
+      const base = latestClientSessions.get(client) ?? matchingSaved ?? activeSession
       const updated: MatrixSession = {
-        ...activeSession,
+        ...base,
         accessToken: tokens.accessToken,
-        refreshToken: tokens.refreshToken ?? activeSession.refreshToken,
+        refreshToken: tokens.refreshToken ?? base.refreshToken,
         ...(tokens.expiry ? { accessTokenExpiresAt: tokens.expiry.getTime() } : {}),
         lastActiveAt: Date.now(),
       }
       activeSession = updated
+      latestClientSessions.set(client, updated)
       saveSession(updated)
       options.onTokenRefresh?.(updated)
+      options.coordinator?.broadcastTokensUpdated(updated)
     },
     userId: session.userId,
     deviceId: session.deviceId,
@@ -332,6 +409,7 @@ export async function connectMatrix(session: MatrixSession, options: ConnectMatr
     scheduler: options.scheduler ?? new sdk.MatrixScheduler(),
     localTimeoutMs: 60_000,
   })
+  latestClientSessions.set(client, activeSession)
   attachSecretStorageKeyStore(client, secretStorageKeyStore)
   try {
     if (activeSession.refreshToken) {
@@ -362,7 +440,7 @@ export async function connectMatrix(session: MatrixSession, options: ConnectMatr
         await client.whoami()
       } catch (error) {
         if (isSessionExpiredError(error)) {
-          throw new SessionExpiredError()
+          throw toSessionExpiredError(error)
         }
         throw error
       }
@@ -385,8 +463,12 @@ export async function refreshMatrixSession(
   if (existing) return await existing
 
   const execute = async (): Promise<MatrixSession> => {
+    if (terminatedClients.has(client)) {
+      throw new SessionExpiredError('Your SA Chat session was signed out.')
+    }
     const saved = getSavedSession()
     const matchingSaved = saved && saved.userId === session.userId && saved.deviceId === session.deviceId ? saved : null
+    const baseSession = latestClientSessions.get(client) ?? matchingSaved ?? session
     if (
       !options.force
       && matchingSaved?.refreshToken
@@ -394,20 +476,24 @@ export async function refreshMatrixSession(
       && typeof matchingSaved.accessTokenExpiresAt === 'number'
       && matchingSaved.accessTokenExpiresAt - Date.now() > 60_000
     ) {
+      if (terminatedClients.has(client)) {
+        throw new SessionExpiredError('Your SA Chat session was signed out.')
+      }
       client.setAccessToken(matchingSaved.accessToken)
       if (client.http?.opts) client.http.opts.refreshToken = matchingSaved.refreshToken
+      latestClientSessions.set(client, matchingSaved)
       options.onTokenRefresh?.(matchingSaved)
       return matchingSaved
     }
 
-    const activeRefreshToken = matchingSaved?.refreshToken || client.getRefreshToken() || session.refreshToken
+    const activeRefreshToken = matchingSaved?.refreshToken || client.getRefreshToken() || baseSession.refreshToken
     if (!activeRefreshToken) {
       try {
         await client.whoami()
-        return matchingSaved ?? session
+        return matchingSaved ?? baseSession
       } catch (error) {
         if (isSessionExpiredError(error)) {
-          throw new SessionExpiredError()
+          throw toSessionExpiredError(error)
         }
         throw error
       }
@@ -415,24 +501,30 @@ export async function refreshMatrixSession(
 
     try {
       const refreshed = await client.refreshToken(activeRefreshToken)
+      if (terminatedClients.has(client)) {
+        throw new SessionExpiredError('Your SA Chat session was signed out.')
+      }
       const now = Date.now()
       const accessTokenExpiresAt = expiresAtFromLifetimeMs(refreshed.expires_in_ms, now)
+      const nextRefreshToken = refreshed.refresh_token ?? activeRefreshToken
+      const latestBase = latestClientSessions.get(client) ?? matchingSaved ?? baseSession
       const next: MatrixSession = {
-        ...session,
+        ...latestBase,
         accessToken: refreshed.access_token,
-        refreshToken: refreshed.refresh_token,
+        refreshToken: nextRefreshToken,
         lastActiveAt: now,
         ...(accessTokenExpiresAt !== undefined ? { accessTokenExpiresAt } : {}),
       }
       client.setAccessToken(refreshed.access_token)
-      if (client.http?.opts) client.http.opts.refreshToken = refreshed.refresh_token
+      if (client.http?.opts) client.http.opts.refreshToken = nextRefreshToken
+      latestClientSessions.set(client, next)
       saveSession(next)
       options.onTokenRefresh?.(next)
       options.coordinator?.broadcastTokensUpdated(next)
       return next
     } catch (error) {
       if (isSessionExpiredError(error)) {
-        throw new SessionExpiredError()
+        throw toSessionExpiredError(error)
       }
       throw error
     }
@@ -475,24 +567,104 @@ export async function recoverSessionAfterLoggedOutEvent(
   }
 }
 
+const MATRIX_USER_ID_PATTERN = /^@[^:\s]+:[^\s:]+(?::\d{1,5})?$/
+
+/**
+ * Validate username/Matrix ID and password before sending a Matrix password sign-in request.
+ */
+export function validateMatrixLoginInput(username: string, password: string): { username: string; password: string } {
+  const trimmedUsername = username.trim()
+  if (!trimmedUsername) {
+    throw new Error('Enter your username or Matrix ID.')
+  }
+  if (trimmedUsername.startsWith('@')) {
+    if (!MATRIX_USER_ID_PATTERN.test(trimmedUsername)) {
+      throw new Error('Enter a valid Matrix ID (for example @alex:chat.example.com) or your username.')
+    }
+  } else if (/[\s:@]/.test(trimmedUsername)) {
+    throw new Error('Enter a valid username or full Matrix ID (for example @alex:chat.example.com).')
+  }
+  if (password.length === 0) {
+    throw new Error('Enter your password.')
+  }
+  return { username: trimmedUsername, password }
+}
+
+/**
+ * Map Matrix login errors and transport failures to safe, user-facing messages
+ * without exposing homeserver URLs or internal protocol details.
+ */
+export function formatMatrixAuthError(error: unknown): string {
+  if (!error || typeof error !== 'object') {
+    return 'Unable to sign in right now. Please try again.'
+  }
+  const candidate = error as {
+    name?: string
+    message?: string
+    errcode?: string
+    httpStatus?: number
+    data?: { errcode?: string; error?: string }
+  }
+  const errcode = candidate.errcode ?? candidate.data?.errcode
+  const httpStatus = candidate.httpStatus
+  const rawMessage = typeof candidate.message === 'string' ? candidate.message : ''
+
+  if (errcode === 'M_USER_DEACTIVATED') {
+    return 'This account has been deactivated.'
+  }
+  if (errcode === 'M_FORBIDDEN' || httpStatus === 401 || httpStatus === 403) {
+    return 'Incorrect username or password.'
+  }
+  if (errcode === 'M_LIMIT_EXCEEDED' || httpStatus === 429) {
+    return 'Too many sign-in attempts. Please wait a moment and try again.'
+  }
+  if (errcode === 'M_UNKNOWN' || errcode === 'M_BAD_JSON' || errcode === 'M_NOT_JSON' || httpStatus === 400) {
+    return 'Please enter a valid username or Matrix ID and password.'
+  }
+  if (typeof httpStatus === 'number' && httpStatus >= 500) {
+    return 'The Matrix homeserver is currently unavailable. Please try again.'
+  }
+  if (
+    candidate.name === 'ConnectionError'
+    || candidate.name === 'AbortError'
+    || /failed to fetch|networkerror|load failed|fetch failed|econnrefused|enotfound|etimedout|network/i.test(rawMessage)
+  ) {
+    return 'Cannot reach the Matrix homeserver. Check your connection and try again.'
+  }
+  if (rawMessage && !/MatrixError:|https?:\/\//i.test(rawMessage)) {
+    return rawMessage
+  }
+  return 'Unable to sign in right now. Please try again.'
+}
+
 export async function signInMatrix(username: string, password: string, options: SignInOptions = {}): Promise<MatrixSession> {
   requireSecureContext()
+  const validated = validateMatrixLoginInput(username, password)
   const baseUrl = matrixBaseUrl()
   const rememberMe = Boolean(options.rememberMe)
   const deviceId = await resolveLoginDeviceId({
     homeserver: baseUrl,
-    usernameOrUserId: username,
+    usernameOrUserId: validated.username,
     reuseRememberedDevice: rememberMe,
   })
-  const client = sdk.createClient({ baseUrl })
-  const result = await client.loginRequest({
-    type: 'm.login.password',
-    identifier: { type: 'm.id.user', user: username.trim() },
-    password,
-    device_id: deviceId,
-    initial_device_display_name: options.initialDeviceName?.trim() || 'SA Chat Web',
-    refresh_token: true,
-  }) as sdk.LoginResponse & { refresh_token?: string; expires_in_ms?: number }
+  const makeClient = options.createClientFn ?? sdk.createClient
+  const client = makeClient({ baseUrl })
+  let result: sdk.LoginResponse & { refresh_token?: string; expires_in_ms?: number }
+  try {
+    result = await client.loginRequest({
+      type: 'm.login.password',
+      identifier: { type: 'm.id.user', user: validated.username },
+      password: validated.password,
+      device_id: deviceId,
+      initial_device_display_name: options.initialDeviceName?.trim() || 'SA Chat Web',
+      refresh_token: true,
+    }) as sdk.LoginResponse & { refresh_token?: string; expires_in_ms?: number }
+  } catch (error) {
+    throw new Error(formatMatrixAuthError(error))
+  }
+  if (!result?.user_id || !result?.access_token || !result?.device_id) {
+    throw new Error('The homeserver returned an incomplete sign-in response.')
+  }
   const now = Date.now()
   const accessTokenExpiresAt = expiresAtFromLifetimeMs(result.expires_in_ms, now)
   const session: MatrixSession = {
@@ -515,6 +687,103 @@ export async function signInMatrix(username: string, password: string, options: 
   return session
 }
 
+const MATRIX_REGISTER_USERNAME_PATTERN = /^[a-z0-9._=\-/+]+$/
+
+/**
+ * Validate display name, localpart username, password, and invitation token before
+ * sending a Matrix registration request.
+ */
+export function validateMatrixRegistrationInput(
+  username: string,
+  password: string,
+  displayName: string,
+  registrationToken: string,
+): { username: string; password: string; displayName: string; registrationToken: string } {
+  const trimmedDisplayName = displayName.trim()
+  if (!trimmedDisplayName || trimmedDisplayName.length > 80) {
+    throw new Error('Enter a display name (1 to 80 characters).')
+  }
+  const trimmedUsername = username.trim()
+  if (!trimmedUsername) {
+    throw new Error('Enter a username.')
+  }
+  if (!MATRIX_REGISTER_USERNAME_PATTERN.test(trimmedUsername)) {
+    throw new Error("Username can only use lowercase letters, numbers, and '._=-/+' characters (without @ or :domain).")
+  }
+  if (password.length < 12) {
+    throw new Error('Password must be at least 12 characters.')
+  }
+  if (password.length > 128) {
+    throw new Error('Password must be 128 characters or fewer.')
+  }
+  const trimmedToken = registrationToken.trim()
+  if (!trimmedToken) {
+    throw new Error('Enter the invitation token from your SA Chat admin.')
+  }
+  return {
+    username: trimmedUsername,
+    password,
+    displayName: trimmedDisplayName,
+    registrationToken: trimmedToken,
+  }
+}
+
+/**
+ * Map Matrix registration and UIA errors to safe, user-facing messages
+ * without exposing homeserver URLs or internal protocol details.
+ */
+export function formatMatrixRegistrationError(error: unknown): string {
+  if (!error || typeof error !== 'object') {
+    return 'Unable to create your account right now. Please try again.'
+  }
+  const candidate = error as {
+    name?: string
+    message?: string
+    errcode?: string
+    httpStatus?: number
+    data?: { errcode?: string; error?: string }
+  }
+  const errcode = candidate.errcode ?? candidate.data?.errcode
+  const httpStatus = candidate.httpStatus
+  const rawMessage = typeof candidate.message === 'string' ? candidate.message : ''
+
+  if (errcode === 'M_USER_IN_USE') {
+    return 'That username is already taken. Choose another username or sign in.'
+  }
+  if (errcode === 'M_INVALID_USERNAME') {
+    return "Username can only use lowercase letters, numbers, and '._=-/+' characters."
+  }
+  if (errcode === 'M_WEAK_PASSWORD') {
+    return 'Choose a stronger password (at least 12 characters).'
+  }
+  if (errcode === 'M_EXCLUSIVE') {
+    return 'That username is reserved by the homeserver.'
+  }
+  if (errcode === 'M_UNAUTHORIZED' || errcode === 'M_FORBIDDEN' || httpStatus === 401 || httpStatus === 403 || /invalid registration token/i.test(rawMessage)) {
+    return 'The invitation token is invalid or expired.'
+  }
+  if (errcode === 'M_LIMIT_EXCEEDED' || httpStatus === 429) {
+    return 'Too many registration attempts. Please wait a moment and try again.'
+  }
+  if (errcode === 'M_INVALID_PARAM' || errcode === 'M_BAD_JSON' || errcode === 'M_NOT_JSON' || errcode === 'M_UNKNOWN' || httpStatus === 400) {
+    return 'Please check your registration details and try again.'
+  }
+  if (typeof httpStatus === 'number' && httpStatus >= 500) {
+    return 'The Matrix homeserver is currently unavailable. Please try again.'
+  }
+  if (
+    candidate.name === 'ConnectionError'
+    || candidate.name === 'AbortError'
+    || /failed to fetch|networkerror|load failed|fetch failed|econnrefused|enotfound|etimedout|network/i.test(rawMessage)
+  ) {
+    return 'Cannot reach the Matrix homeserver. Check your connection and try again.'
+  }
+  if (rawMessage && !/MatrixError:|https?:\/\//i.test(rawMessage)) {
+    return rawMessage
+  }
+  return 'Unable to create your account right now. Please try again.'
+}
+
 export async function registerMatrix(
   username: string,
   password: string,
@@ -523,23 +792,24 @@ export async function registerMatrix(
   options: SignInOptions = {},
 ): Promise<MatrixSession> {
   requireSecureContext()
+  const validated = validateMatrixRegistrationInput(username, password, displayName, registrationToken)
   const baseUrl = matrixBaseUrl()
   const rememberMe = Boolean(options.rememberMe)
   const deviceId = await resolveLoginDeviceId({
     homeserver: baseUrl,
-    usernameOrUserId: username,
+    usernameOrUserId: validated.username,
     reuseRememberedDevice: rememberMe,
   })
-  const client = sdk.createClient({ baseUrl })
+  const makeClient = options.createClientFn ?? sdk.createClient
+  const client = makeClient({ baseUrl })
   const request = {
-    username: username.trim(),
-    password,
+    username: validated.username,
+    password: validated.password,
     device_id: deviceId,
     initial_device_display_name: options.initialDeviceName?.trim() || 'SA Chat Web',
     refresh_token: true,
   }
-  const token = registrationToken.trim()
-  if (!token) throw new Error('Enter the invitation token from your SA Chat admin.')
+  const token = validated.registrationToken
   let interactiveAuth!: sdk.InteractiveAuth<Awaited<ReturnType<typeof client.registerRequest>>>
   interactiveAuth = new sdk.InteractiveAuth({
     matrixClient: client,
@@ -548,7 +818,7 @@ export async function registerMatrix(
     doRequest: (auth) => client.registerRequest(auth ? { ...request, auth } : request),
     stateUpdated: (stage, status) => {
       if (status.errcode || status.error) {
-        throw new Error(status.error || 'The homeserver rejected the invitation token.')
+        throw new Error(formatMatrixRegistrationError(status))
       }
       if (stage === 'm.login.registration_token' || stage === 'org.matrix.msc3231.login.registration_token') {
         void interactiveAuth.submitAuthDict({ type: stage, token })
@@ -558,8 +828,15 @@ export async function registerMatrix(
     },
     requestEmailToken: async () => { throw new Error('Email verification is not configured for SA Chat.') },
   })
-  const result = await interactiveAuth.attemptAuth() as Awaited<ReturnType<typeof client.registerRequest>> & { refresh_token?: string; expires_in_ms?: number }
-  if (!result.access_token || !result.device_id) throw new Error('The homeserver registered the account but did not return a usable device session.')
+  let result: Awaited<ReturnType<typeof client.registerRequest>> & { refresh_token?: string; expires_in_ms?: number }
+  try {
+    result = await interactiveAuth.attemptAuth() as Awaited<ReturnType<typeof client.registerRequest>> & { refresh_token?: string; expires_in_ms?: number }
+  } catch (error) {
+    throw new Error(formatMatrixRegistrationError(error))
+  }
+  if (!result?.user_id || !result?.access_token || !result?.device_id) {
+    throw new Error('The homeserver registered the account but did not return a usable device session.')
+  }
   const now = Date.now()
   const accessTokenExpiresAt = expiresAtFromLifetimeMs(result.expires_in_ms, now)
   const session: MatrixSession = {
@@ -579,9 +856,11 @@ export async function registerMatrix(
       : {}),
   }
   saveSession(session)
-  const authenticated = sdk.createClient({ baseUrl: session.homeserver, accessToken: session.accessToken, userId: session.userId, deviceId: session.deviceId })
+  const authenticated = makeClient({ baseUrl: session.homeserver, accessToken: session.accessToken, userId: session.userId, deviceId: session.deviceId })
   try {
-    await authenticated.setDisplayName(displayName.trim())
+    await authenticated.setDisplayName(validated.displayName)
+  } catch {
+    // Non-fatal: the account and session are already registered; display name can be updated later.
   } finally {
     authenticated.stopClient()
     authenticated.removeAllListeners?.()
@@ -816,23 +1095,32 @@ export function roomMessages(room: sdk.Room, outboxItems: PersistedPendingMessag
 
 export async function searchMatrixUsers(client: sdk.MatrixClient, term: string) {
   requireSecureContext()
-  const result = await client.searchUserDirectory({ term: term.trim(), limit: 10 })
+  const trimmed = term.trim()
+  if (!/^@[^:\s]+:[^\s]+$/.test(trimmed)) {
+    throw new Error('Enter a full Matrix ID, such as @alex:chat.example.com.')
+  }
   const ownUserId = client.getUserId()?.toLowerCase()
-  return result.results.filter((user) => user.user_id.toLowerCase() === term.trim().toLowerCase() && user.user_id.toLowerCase() !== ownUserId)
+  if (ownUserId && trimmed.toLowerCase() === ownUserId) {
+    throw new Error('You cannot start a direct chat with your own account.')
+  }
+  const result = await client.searchUserDirectory({ term: trimmed, limit: 10 })
+  return result.results.filter((user) => user.user_id.toLowerCase() === trimmed.toLowerCase() && user.user_id.toLowerCase() !== ownUserId)
 }
 
 export async function createEncryptedDirectRoom(client: sdk.MatrixClient, targetUserId: string, _title?: string) {
   requireSecureContext()
-  if (!/^@[^:\s]+:[^\s]+$/.test(targetUserId)) throw new Error('Enter a full Matrix ID, such as @alex:chat.example.com.')
-  if (targetUserId.toLowerCase() === client.getUserId()?.toLowerCase()) throw new Error('You cannot start a direct chat with your own account.')
+  const normalizedTarget = targetUserId.trim()
+  if (!/^@[^:\s]+:[^\s]+$/.test(normalizedTarget)) throw new Error('Enter a full Matrix ID, such as @alex:chat.example.com.')
+  if (normalizedTarget.toLowerCase() === client.getUserId()?.toLowerCase()) throw new Error('You cannot start a direct chat with your own account.')
   const existingRoom = client.getRooms().find((room) => {
-    const peerMembership = room.getMember(targetUserId)?.membership
+    const peerMember = room.getMembers().find((member) => member.userId.toLowerCase() === normalizedTarget.toLowerCase())
+    const peerMembership = peerMember?.membership
     const participants = room.getMembers().filter((member) => member.membership === 'join' || member.membership === 'invite')
     return room.hasEncryptionStateEvent() && participants.length === 2 && ['join', 'invite'].includes(room.getMyMembership()) && ['join', 'invite'].includes(peerMembership ?? '')
   })
   if (existingRoom) return existingRoom.roomId
   const result = await client.createRoom({
-    invite: [targetUserId],
+    invite: [normalizedTarget],
     is_direct: true,
     visibility: sdk.Visibility.Private,
     preset: sdk.Preset.TrustedPrivateChat,
@@ -861,6 +1149,7 @@ function runSingleFlightTxn<T>(client: sdk.MatrixClient, txnId: string, fn: () =
 export async function sendEncryptedText(client: sdk.MatrixClient, room: sdk.Room, body: string, replyToEventId?: string, transactionId?: string) {
   requireSecureContext()
   if (!room.hasEncryptionStateEvent()) throw new Error('Sending is blocked because this conversation is not encrypted.')
+  if (!body.trim() || body.length > 10_000) throw new Error('Messages must contain 1–10,000 characters.')
   const txnId = transactionId || createTransactionId()
   if (replyToEventId) {
     return runSingleFlightTxn(client, txnId, () =>
@@ -1041,6 +1330,39 @@ function linkAbortSignals(external?: AbortSignal): { controller: AbortController
   return { controller, timedOut: () => didTimeout, armTimeout, clear }
 }
 
+const SUPPORTED_ATTACHMENT_EXTENSIONS = new Set([
+  '.gif', '.pdf', '.txt', '.json', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
+  '.zip', '.rar', '.7z', '.csv', '.odt', '.ods', '.odp', '.rtf', '.xml', '.yaml', '.yml', '.md', '.bin',
+])
+const BLOCKED_ATTACHMENT_EXTENSIONS = new Set([
+  '.exe', '.dll', '.bat', '.cmd', '.ps1', '.sh', '.msi', '.vbs', '.js', '.mjs', '.cjs', '.html', '.htm', '.svg',
+])
+
+/**
+ * Validate attachment size and type before encrypting and uploading to Matrix media.
+ */
+export function validateEncryptedAttachmentFile(file: Pick<File, 'name' | 'size' | 'type'>): void {
+  if (file.size <= 0) {
+    throw new Error('Empty files cannot be sent.')
+  }
+  if (file.size > MAX_ATTACHMENT_BYTES) {
+    throw new Error('Files must be smaller than 100 MB.')
+  }
+  const lowerName = file.name.trim().toLowerCase()
+  const dotIndex = lowerName.lastIndexOf('.')
+  const ext = dotIndex >= 0 ? lowerName.slice(dotIndex) : ''
+  const mime = (file.type || '').trim().toLowerCase()
+  if (BLOCKED_ATTACHMENT_EXTENSIONS.has(ext) || mime === 'image/svg+xml' || mime === 'text/html' || mime.includes('javascript') || mime === 'application/x-msdownload') {
+    throw new Error('Unsupported file type.')
+  }
+  const safeMediaMime = (mime.startsWith('image/') && mime !== 'image/svg+xml')
+    || mime.startsWith('video/')
+    || mime.startsWith('audio/')
+  if (!safeMediaMime && !SUPPORTED_ATTACHMENT_EXTENSIONS.has(ext)) {
+    throw new Error('Unsupported file type.')
+  }
+}
+
 export async function sendEncryptedFile(
   client: sdk.MatrixClient,
   room: sdk.Room,
@@ -1053,7 +1375,7 @@ export async function sendEncryptedFile(
   requireSecureContext()
   if (!globalThis.crypto?.subtle) throw new Error('Encrypted file attachments require HTTPS. Text testing mode does not enable insecure file encryption.')
   if (!room.hasEncryptionStateEvent()) throw new Error('Sending is blocked because this conversation is not encrypted.')
-  if (file.size > MAX_ATTACHMENT_BYTES) throw new Error('Files must be smaller than 100 MB.')
+  validateEncryptedAttachmentFile(file)
 
   const txnId = options.transactionId || createTransactionId()
   if (activeAttachmentUploadControllers.has(txnId)) {
@@ -1357,6 +1679,8 @@ export async function clearLocalSessionState(
   }
 
   if (client) {
+    terminatedClients.add(client)
+    latestClientSessions.delete(client)
     try { client.stopClient() } catch { /* ignore stopClient error */ }
     try { client.removeAllListeners?.() } catch { /* ignore listener teardown error */ }
     clearSecretStorageKeyStore(client)
@@ -1435,18 +1759,20 @@ export async function signOutMatrix(
       serverLoggedOut = true
     } catch (error) {
       if (!isSessionExpiredError(error)) {
-        warnings.push('Could not reach the homeserver to revoke the session remotely; local keys and session data were still cleared.')
+        warnings.push('Could not reach the homeserver to revoke the session remotely; local session data was cleared while encrypted device storage was preserved.')
       }
     }
   }
 
   const cleanup = await clearLocalSessionState(client, session, {
     clearScheduledMessages: options.clearScheduledMessages !== false,
-    clearDeviceId: true,
+    clearDeviceId: false,
+    clearCryptoStore: false,
+    clearRememberedDevice: false,
   })
   warnings.push(...cleanup.warnings)
 
-  options.coordinator?.broadcastSessionTerminated(options.reason)
+  options.coordinator?.broadcastSessionTerminated(options.reason, { preserveCryptoStore: true })
   options.coordinator?.dispose()
 
   return {

@@ -117,7 +117,12 @@ async def message_socket(websocket: WebSocket):
     async with SessionLocal() as db:
         try:
             auth_ctx = await authenticate_access_token(token, db)
-        except HTTPException:
+        except HTTPException as exc:
+            logger.warning(
+                "WebSocket authentication rejected: status=%s detail=%s",
+                exc.status_code,
+                exc.detail,
+            )
             await websocket.close(code=4401)
             return
         user_id = auth_ctx.user.id

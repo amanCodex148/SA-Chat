@@ -27,6 +27,17 @@ export default defineConfig({
       '/ws': { target: 'ws://localhost:8000', ws: true },
       '/_matrix': 'http://localhost:8008',
       '/_synapse': 'http://localhost:8008',
+
+      // Serve Sygnal's runtime VAPID configuration through Vite.
+      '/push-config': {
+        target: 'https://127.0.0.1:8443',
+        changeOrigin: true,
+        secure: false,
+      },
     },
+    allowedHosts: [
+      'classifieds-two-perfume-aquarium.z1.trycloudflare.com',
+      'recommendation-beaches-polls-lying.trycloudflare.com',
+    ],
   },
 })

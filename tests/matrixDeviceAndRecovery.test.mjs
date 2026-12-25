@@ -245,8 +245,12 @@ test('revokeDevice completes UIA password challenge with retry, handles cancella
   assert.equal(h.state.devices.length, 1)
   assert.ok(h.calls.getUserDeviceInfo.some((call) => call.downloadUncached === true))
 
-  // Revoking the current session flags revokedCurrentDevice so caller ends session locally
-  const currentOutcome = await h.service.revokeDevice(ownDeviceId, async () => 'correct-matrix-password')
+  // Revoking the current session requires explicit allowCurrentDevice: true and flags revokedCurrentDevice
+  await assert.rejects(
+    () => h.service.revokeDevice(ownDeviceId, async () => 'correct-matrix-password'),
+    /protected from accidental self-revocation/i,
+  )
+  const currentOutcome = await h.service.revokeDevice(ownDeviceId, async () => 'correct-matrix-password', { allowCurrentDevice: true })
   assert.equal(currentOutcome.revokedCurrentDevice, true)
   const serializedLogs = JSON.stringify(h.logs)
   assert.equal(serializedLogs.includes('correct-matrix-password'), false)

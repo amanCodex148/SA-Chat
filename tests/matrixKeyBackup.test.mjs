@@ -811,7 +811,8 @@ test('orphaned m.megolm_backup.v1 is distinguished from absent secret in refresh
   assert.equal(snap.backupSecretStored, false)
   assert.deepEqual(snap.backupSecretKeyIds, ['old-orphaned-key'])
   const description = describeKeyBackupState(snap.state, snap)
-  assert.match(description, /remains protected by the previous recovery key/i)
+  assert.match(description, /encrypted under a non-default \(previous\) Secret Storage key/i)
+  assert.doesNotMatch(description, /new recovery key is active/i)
   assert.doesNotMatch(description, /is missing from Secret Storage/i)
 
   // 2. Unlocking with the NEW key explains backup key is protected by the previous key (not "missing")
@@ -861,4 +862,50 @@ test('genuinely absent m.megolm_backup.v1 reports absent state and missing wordi
   assert.equal(snap.backupSecretState, 'absent')
   assert.equal(snap.backupSecretStored, false)
   assert.match(describeKeyBackupState(snap.state, snap), /is missing from Secret Storage/i)
+})
+
+test('describeKeyBackupState respects orphaned_old_key metadata across untrusted and key_unavailable states', () => {
+  const base = {
+    version: '1',
+    trusted: false,
+    matchesDecryptionKey: false,
+    autoBackupEnabled: false,
+    serverSessionCount: 1,
+    localSessionCount: 0,
+    remainingToUpload: 0,
+    secretStorageReady: false,
+    backupSecretStored: false,
+    passphraseConfigured: false,
+    lastSyncedAt: null,
+  }
+
+  // 1. untrusted + orphaned_old_key displays previous-key explanation without claiming decryptability or active new key
+  const untrustedOrphaned = describeKeyBackupState('untrusted', { ...base, state: 'untrusted', backupSecretState: 'orphaned_old_key' })
+  assert.match(untrustedOrphaned, /encrypted under a non-default \(previous\) Secret Storage key/i)
+  assert.match(untrustedOrphaned, /not yet trusted on this device/i)
+  assert.match(untrustedOrphaned, /decryptability is not yet verified/i)
+  assert.doesNotMatch(untrustedOrphaned, /new recovery key is active/i)
+
+  // 2. key_unavailable + orphaned_old_key retains accurate explanation without claiming active new key
+  const unavailableOrphaned = describeKeyBackupState('key_unavailable', { ...base, state: 'key_unavailable', backupSecretState: 'orphaned_old_key' })
+  assert.match(unavailableOrphaned, /encrypted under a non-default \(previous\) Secret Storage key/i)
+  assert.doesNotMatch(unavailableOrphaned, /new recovery key is active/i)
+
+  // 3. under_default_key does NOT display previous-key warning
+  const underDefaultUntrusted = describeKeyBackupState('untrusted', { ...base, state: 'untrusted', backupSecretState: 'under_default_key', backupSecretStored: true })
+  assert.doesNotMatch(underDefaultUntrusted, /non-default \(previous\) Secret Storage key/i)
+  const underDefaultUnavailable = describeKeyBackupState('key_unavailable', { ...base, state: 'key_unavailable', backupSecretState: 'under_default_key', backupSecretStored: true })
+  assert.doesNotMatch(underDefaultUnavailable, /non-default \(previous\) Secret Storage key/i)
+
+  // 4. absent does NOT display previous-key warning
+  const absentUntrusted = describeKeyBackupState('untrusted', { ...base, state: 'untrusted', backupSecretState: 'absent' })
+  assert.doesNotMatch(absentUntrusted, /non-default \(previous\) Secret Storage key/i)
+  const absentUnavailable = describeKeyBackupState('key_unavailable', { ...base, state: 'key_unavailable', backupSecretState: 'absent' })
+  assert.doesNotMatch(absentUnavailable, /non-default \(previous\) Secret Storage key/i)
+  assert.match(absentUnavailable, /is missing from Secret Storage/i)
+
+  // 5. unknown metadata retains cautious wording
+  const unknownUntrusted = describeKeyBackupState('untrusted', { ...base, state: 'untrusted', backupSecretState: undefined })
+  assert.match(unknownUntrusted, /not trusted by your verified cross-signing identity/i)
+  assert.doesNotMatch(unknownUntrusted, /non-default \(previous\) Secret Storage key/i)
 })

@@ -81,7 +81,10 @@ export type SecuritySetupStatus = {
   backupSecretStored: boolean
   backupSecretStoredUnderAnyKey: boolean
   backupSecretUnderDefaultKey: boolean
+  backupSecretProtectedByPreviousKey: boolean
   crossSigningSecretsUnderDefaultKey: boolean
+  crossSigningSecretsUnderAnyKey: boolean
+  crossSigningSecretsProtectedByPreviousKey: boolean
   backupPrivateKeyAvailable: boolean
   backupMatchesDecryptionKey: boolean
   passphraseMetadataExists: boolean
@@ -242,15 +245,28 @@ export class MatrixSecuritySetup {
     const backupSecretUnderDefaultKey = Boolean(
       defaultKeyId && backupSecretStoredMap && Object.hasOwn(backupSecretStoredMap, defaultKeyId),
     )
+    const backupSecretProtectedByPreviousKey = Boolean(
+      defaultKeyId && backupSecretStoredUnderAnyKey && !backupSecretUnderDefaultKey,
+    )
     const backupSecretStored = defaultKeyId ? backupSecretUnderDefaultKey : backupSecretStoredUnderAnyKey
     const crossSigningSecretsUnderDefaultKey = Boolean(
       defaultKeyId && CROSS_SIGNING_SECRETS.every((name) => (inspection.secretKeyIds[name] ?? []).includes(defaultKeyId)),
+    )
+    const crossSigningSecretsUnderAnyKey = CROSS_SIGNING_SECRETS.some(
+      (name) => (inspection.secretKeyIds[name] ?? []).length > 0,
+    )
+    const crossSigningSecretsProtectedByPreviousKey = Boolean(
+      defaultKeyId
+      && crossSigningSecretsUnderAnyKey
+      && !crossSigningSecretsUnderDefaultKey,
     )
     const keyBackupTrusted = Boolean(backupTrust?.trusted)
     const backupMatchesDecryptionKey = Boolean(backupTrust?.matchesDecryptionKey)
     const backupPrivateKeyAvailable = Boolean(backupMatchesDecryptionKey || (storedBackupKey && keyBackupTrusted))
     const secretStorageKeyExists = Boolean(defaultKeyId)
-    const secretStorageUnlocked = this.keyStore.hasCachedKey()
+    const secretStorageUnlocked = defaultKeyId
+      ? this.keyStore.hasCachedKey(defaultKeyId)
+      : this.keyStore.hasCachedKey()
     const passphraseMetadataExists = Boolean(passphraseKey || inspection.activePassphraseKeyIds.length > 0)
     return {
       crossSigningReady: Boolean(crossSigningReady && cachedPrivateKeysCount === 3),
@@ -263,7 +279,10 @@ export class MatrixSecuritySetup {
       backupSecretStored,
       backupSecretStoredUnderAnyKey,
       backupSecretUnderDefaultKey,
+      backupSecretProtectedByPreviousKey,
       crossSigningSecretsUnderDefaultKey,
+      crossSigningSecretsUnderAnyKey,
+      crossSigningSecretsProtectedByPreviousKey,
       backupPrivateKeyAvailable,
       backupMatchesDecryptionKey,
       passphraseMetadataExists,
@@ -288,6 +307,21 @@ export class MatrixSecuritySetup {
       const crypto = this.requireCrypto()
       let status = await this.getStatus()
       if (status.crossSigningReady && status.secretStorageReady && !restoreExistingKeys) return status
+
+      // Stop inappropriate bootstrap/setup attempts when existing cross-signing secrets are
+      // orphaned under a previous Secret Storage key ID. Never replace the identity or
+      // generate another recovery key/backup version in this state.
+      const existingIdentityPresent = status.identityExists || status.crossSigning.publicKeysOnDevice
+      if (
+        existingIdentityPresent
+        && status.cachedPrivateKeysCount < 3
+        && status.crossSigningSecretsProtectedByPreviousKey
+        && !status.crossSigningSecretsUnderDefaultKey
+      ) {
+        throw new Error(
+          'Your existing cross-signing secrets are protected by a previous Secret Storage recovery key. The currently active recovery key cannot unlock these older secrets. Recover them using your previous recovery key or an existing trusted device. Your existing identity and server backup have been preserved. No replacement keys were created.',
+        )
+      }
 
       if (!status.crossSigningReady || restoreExistingKeys) {
         const hasAnyCachedPrivateKey = Object.values(status.crossSigning.privateKeysCachedLocally).some(Boolean)
@@ -718,7 +752,10 @@ export class MatrixSecuritySetup {
         diagnostic.orphanedKeyIds = [...before.orphanedKeyIds]
 
         const warnings: string[] = []
-        if (before.secretStorageUnlocked) {
+        if (before.crossSigningSecretsProtectedByPreviousKey || before.backupSecretProtectedByPreviousKey) {
+          warnings.push('The active default recovery key is already installed, while existing encrypted secrets remain protected by a previous key. Resetting again or replacing the current recovery key cannot decrypt those older secrets.')
+          warnings.push('To recover those secrets, use your previous recovery key, an existing trusted device, or a separate copy of the backup decryption key.')
+        } else if (before.secretStorageUnlocked) {
           warnings.push('Secret Storage is already unlocked on this device. Consider using "Replace recovery key" instead of reset whenever possible.')
         }
 

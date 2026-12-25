@@ -20,9 +20,10 @@ type Props = {
   onClose: () => void
   onRefresh: () => Promise<SecuritySetupStatus | null>
   onSetup: (prompts: SecuritySetupPrompts, restoreExistingKeys?: boolean) => Promise<SecuritySetupStatus>
+  onOpenRecovery?: () => void
 }
 
-export function MatrixSecuritySetupDialog({ open, connected, busy, status, onClose, onRefresh, onSetup }: Props) {
+export function MatrixSecuritySetupDialog({ open, connected, busy, status, onClose, onRefresh, onSetup, onOpenRecovery }: Props) {
   const [working, setWorking] = useState(false)
   const [error, setError] = useState('')
   const [generatedRecoveryKey, setGeneratedRecoveryKey] = useState('')
@@ -104,6 +105,16 @@ export function MatrixSecuritySetupDialog({ open, connected, busy, status, onClo
   const isReady = Boolean(status?.crossSigningReady && status.secretStorageReady)
   const isWorking = working || busy
   const cachedPrivateKeys = status?.cachedPrivateKeysCount ?? 0
+  const crossSigningOrphaned = Boolean(
+    status?.identityExists
+    && cachedPrivateKeys < 3
+    && status.crossSigningSecretsProtectedByPreviousKey,
+  )
+  const backupOrphaned = Boolean(
+    status?.keyBackupExists
+    && status.backupSecretProtectedByPreviousKey,
+  )
+  const hasOrphanedSecrets = crossSigningOrphaned || backupOrphaned
 
   return <div className="modal-scrim verification-scrim setup-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !isWorking && !prompt) closeDialog() }}>
     <section className="account-modal verification-modal setup-modal" role="dialog" aria-modal="true" aria-labelledby="security-setup-title">
@@ -118,11 +129,11 @@ export function MatrixSecuritySetupDialog({ open, connected, busy, status, onClo
       </div>
 
       <div className="security-setup-status" aria-live="polite">
-        <div><span>Cross-signing identity</span><strong className={status?.crossSigningReady ? 'is-ready' : ''}>{status ? status.crossSigningReady ? 'Ready (3 of 3 signing keys cached)' : status.identityExists ? 'Public identity exists; signing keys missing' : 'Not set up' : 'Checking…'}</strong></div>
-        <div><span>Secret Storage</span><strong className={status?.secretStorageReady && status?.secretStorageUnlocked ? 'is-ready' : ''}>{status ? status.secretStorageReady ? (status.secretStorageUnlocked ? 'Unlocked and ready' : 'Configured (locked)') : status.secretStorageKeyExists ? (status.backupSecretStored ? 'Key exists; setup incomplete' : 'Key exists; backup secret missing') : 'Not set up' : 'Checking…'}</strong></div>
-        <div><span>Encrypted key backup</span><strong className={status?.keyBackupExists && status?.backupPrivateKeyAvailable && status?.keyBackupTrusted ? 'is-ready' : ''}>{status ? status.keyBackupExists ? (status.backupPrivateKeyAvailable && status.keyBackupTrusted ? `Synced (v${status.keyBackupVersion ?? '1'})` : status.backupSecretStored ? `On homeserver (v${status.keyBackupVersion ?? '1'}; locked)` : `On homeserver (v${status.keyBackupVersion ?? '1'}; key missing from Secret Storage)`) : status.secretStorageReady ? 'Not configured' : 'Created automatically on setup' : 'Checking…'}</strong></div>
+        <div><span>Cross-signing identity</span><strong className={status?.crossSigningReady ? 'is-ready' : ''}>{status ? status.crossSigningReady ? 'Ready (3 of 3 signing keys cached)' : crossSigningOrphaned ? 'Protected by previous key' : status.identityExists ? 'Public identity exists; signing keys missing' : 'Not set up' : 'Checking…'}</strong></div>
+        <div><span>Secret Storage</span><strong className={status?.secretStorageReady && status?.secretStorageUnlocked ? 'is-ready' : ''}>{status ? status.secretStorageReady ? (status.secretStorageUnlocked ? 'Unlocked and ready' : 'Configured (locked)') : status.secretStorageKeyExists ? (hasOrphanedSecrets ? 'Active key installed; older secrets protected by previous key' : status.backupSecretStored ? 'Key exists; setup incomplete' : 'Key exists; backup secret missing') : 'Not set up' : 'Checking…'}</strong></div>
+        <div><span>Encrypted key backup</span><strong className={status?.keyBackupExists && status?.backupPrivateKeyAvailable && status?.keyBackupTrusted ? 'is-ready' : ''}>{status ? status.keyBackupExists ? (status.backupPrivateKeyAvailable && status.keyBackupTrusted ? `Synced (v${status.keyBackupVersion ?? '1'})` : backupOrphaned ? `On homeserver (v${status.keyBackupVersion ?? '1'}; protected by previous key)` : status.backupSecretStored ? `On homeserver (v${status.keyBackupVersion ?? '1'}; locked)` : `On homeserver (v${status.keyBackupVersion ?? '1'}; key missing from Secret Storage)`) : status.secretStorageReady ? 'Not configured' : 'Created automatically on setup' : 'Checking…'}</strong></div>
         <div><span>Recovery passphrase</span><strong className={status?.passphraseConfigured ? 'is-ready' : ''}>{status ? status.passphraseConfigured ? 'Configured and usable' : status.passphraseMetadataExists ? 'Metadata exists; backup secret missing' : 'Recovery key only' : 'Checking…'}</strong></div>
-        {status && <small>Private signing keys cached locally: {status.cachedPrivateKeysCount} of 3 · Cross-signing in Secret Storage: {status.crossSigningInSecretStorage ? 'Stored' : 'Missing'} · Backup secret (m.megolm_backup.v1): {status.backupSecretStored ? 'Stored' : 'Missing'}.</small>}
+        {status && <small>Private signing keys cached locally: {status.cachedPrivateKeysCount} of 3 · Cross-signing in Secret Storage: {status.crossSigningSecretsProtectedByPreviousKey ? 'Protected by previous key' : status.crossSigningInSecretStorage ? 'Stored' : 'Missing'} · Backup secret (m.megolm_backup.v1): {status.backupSecretProtectedByPreviousKey ? 'Protected by previous key' : status.backupSecretStored ? 'Stored' : 'Missing'}.</small>}
       </div>
 
       {canCreatePassphrase && !prompt && <div className="setup-mode-panel">
@@ -177,7 +188,8 @@ export function MatrixSecuritySetupDialog({ open, connected, busy, status, onClo
         </div>}
       </div>}
 
-      {status?.identityExists && !status.crossSigningReady && !status.crossSigning.privateKeysInSecretStorage && cachedPrivateKeys < 3 && <p className="verification-muted">An existing signing identity was found. Setup will ask for its saved recovery key or a verification from a trusted device. SA Chat will not replace it.</p>}
+      {hasOrphanedSecrets && !isReady && <p className="verification-muted" role="note">Your existing cross-signing and/or backup secrets are protected by a previous Secret Storage recovery key. The currently active recovery key cannot unlock these older secrets. Recover them using your previous recovery key, a direct backup decryption key, or an existing trusted device. Your existing identity and server backup have been preserved.</p>}
+      {!hasOrphanedSecrets && status?.identityExists && !status.crossSigningReady && !status.crossSigning.privateKeysInSecretStorage && cachedPrivateKeys < 3 && <p className="verification-muted">An existing signing identity was found. Setup will ask for its saved recovery key or a verification from a trusted device. SA Chat will not replace it.</p>}
       {!connected && <p className="auth-error" role="status">Connect to the Matrix homeserver before setting up or restoring keys.</p>}
       {error && <p className="auth-error" role="alert">{error}</p>}
 
@@ -204,7 +216,8 @@ export function MatrixSecuritySetupDialog({ open, connected, busy, status, onClo
       </form>}
 
       {!prompt && <div className="verification-flow-actions setup-actions">
-        {!isReady && <button type="button" className="auth-submit" disabled={!connected || isWorking || !status} onClick={() => void runSetup()}>{isWorking ? 'Setting up…' : status?.identityExists ? 'Restore or finish setup' : 'Set up cross-signing & recovery'}</button>}
+        {!isReady && hasOrphanedSecrets && onOpenRecovery && <button type="button" className="auth-submit" disabled={isWorking} onClick={() => { closeDialog(); onOpenRecovery() }}><KeyRound size={15}/> Open recovery (previous key)</button>}
+        {!isReady && !hasOrphanedSecrets && <button type="button" className="auth-submit" disabled={!connected || isWorking || !status} onClick={() => void runSetup()}>{isWorking ? 'Setting up…' : status?.identityExists ? 'Restore or finish setup' : 'Set up cross-signing & recovery'}</button>}
         {isReady && cachedPrivateKeys < 3 && <button type="button" className="auth-submit" disabled={!connected || isWorking} onClick={() => void runSetup(true)}>{isWorking ? 'Restoring…' : 'Restore existing keys on this device'}</button>}
         {isReady && cachedPrivateKeys === 3 && <span className="security-setup-complete"><Check size={15}/> Setup complete</span>}
         <button type="button" className="chat-header-action" disabled={isWorking} onClick={() => void onRefresh()}>{status ? 'Refresh status' : 'Check status'}</button>

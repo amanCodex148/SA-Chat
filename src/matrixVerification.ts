@@ -147,6 +147,10 @@ type FlowRecord = {
   error?: string
 }
 
+export type RefreshDevicesOptions = {
+  forceDownload?: boolean
+}
+
 export type MatrixVerificationOptions = {
   isSecureContext?: () => boolean
   onSnapshot: (snapshot: MatrixVerificationSnapshot) => void
@@ -221,6 +225,10 @@ export class MatrixVerificationService {
   private refreshGeneration = 0
   private clock?: ReturnType<typeof setInterval>
   private trustRefreshTimer?: ReturnType<typeof setTimeout>
+  private eventRefreshTimer?: ReturnType<typeof setTimeout>
+  private inFlightRefresh: Promise<void> | null = null
+  private queuedRefresh = false
+  private queuedForceDownload = false
   private inFlightOwnVerificationRequest = false
   private inFlightVerificationRequests = new Set<string>()
   private readonly inFlightConfirmIds = new Set<string>()
@@ -256,24 +264,26 @@ export class MatrixVerificationService {
     this.trackRequest(request, 'incoming')
   }
 
+  private static readonly EVENT_REFRESH_DEBOUNCE_MS = 250
+
   private readonly onDevicesUpdated = (userIds: string[]) => {
     if (this.disposed || !userIds.some((userId) => this.watchedUsers.has(userId))) return
     this.clearTrustRefreshTimer()
-    void this.refreshDevices()
+    this.scheduleEventRefresh()
   }
 
   private readonly onTrustChanged = (userId: string) => {
     if (this.disposed || !this.watchedUsers.has(userId)) return
     this.clearTrustRefreshTimer()
     this.logDiagnostic('trust-status-changed', { isOwnUser: userId === this.ownUserId })
-    void this.refreshDevices()
+    this.scheduleEventRefresh()
   }
 
   private readonly onKeysChanged = () => {
     if (this.disposed) return
     this.clearTrustRefreshTimer()
     this.logDiagnostic('keys-changed', { listenerAttached: this.attached })
-    void this.refreshDevices()
+    this.scheduleEventRefresh()
   }
 
   start() {
@@ -298,6 +308,9 @@ export class MatrixVerificationService {
     if (this.clock !== undefined) clearInterval(this.clock)
     this.clock = undefined
     this.clearTrustRefreshTimer()
+    this.clearEventRefreshTimer()
+    this.queuedRefresh = false
+    this.queuedForceDownload = false
     if (this.attached) {
       this.client.removeListener(CryptoEvent.VerificationRequestReceived, this.onVerificationRequest)
       this.client.removeListener(CryptoEvent.DevicesUpdated, this.onDevicesUpdated)
@@ -317,6 +330,15 @@ export class MatrixVerificationService {
     if (next.size === this.watchedUsers.size && [...next].every((userId) => this.watchedUsers.has(userId))) return
     this.watchedUsers.clear()
     next.forEach((userId) => this.watchedUsers.add(userId))
+    if (this.inFlightRefresh) {
+      const previousByUser = new Map(this.users.map((entry) => [entry.userId, entry]))
+      this.users = [...this.watchedUsers].map((userId) => previousByUser.get(userId) ?? {
+        userId,
+        devices: [],
+        trust: null,
+        loadState: 'loading',
+      })
+    }
     this.reconcileInProgressRequests()
     void this.refreshDevices()
   }
@@ -399,7 +421,38 @@ export class MatrixVerificationService {
     return reconciledCount
   }
 
-  async refreshDevices() {
+  async refreshDevices(options: RefreshDevicesOptions = {}): Promise<void> {
+    if (this.disposed) return
+    const forceDownload = options.forceDownload !== false
+    if (this.inFlightRefresh) {
+      this.queuedRefresh = true
+      if (forceDownload) this.queuedForceDownload = true
+      return this.inFlightRefresh
+    }
+
+    const runLoop = async (): Promise<void> => {
+      let nextForce = forceDownload
+      try {
+        while (!this.disposed) {
+          this.queuedRefresh = false
+          this.queuedForceDownload = false
+          await this.performRefreshDevices(nextForce)
+          if (!this.queuedRefresh || this.disposed) break
+          nextForce = this.queuedForceDownload
+        }
+      } finally {
+        this.inFlightRefresh = null
+        this.queuedRefresh = false
+        this.queuedForceDownload = false
+      }
+    }
+
+    const promise = runLoop()
+    this.inFlightRefresh = promise
+    return promise
+  }
+
+  private async performRefreshDevices(forceDownload: boolean): Promise<void> {
     if (this.disposed) return
     const generation = ++this.refreshGeneration
     const userIds = [...this.watchedUsers]
@@ -418,11 +471,11 @@ export class MatrixVerificationService {
     this.publish()
     try {
       const hasServerIdentity = typeof this.crypto.userHasCrossSigningKeys === 'function'
-        ? await this.crypto.userHasCrossSigningKeys(this.ownUserId, true).catch(() => false)
+        ? await this.crypto.userHasCrossSigningKeys(this.ownUserId, forceDownload).catch(() => false)
         : false
       let deviceMapError: string | undefined
       const [deviceMap, crossSigningReady, secretStorageReady, ownKeys, ownServerDevices] = await Promise.all([
-        this.crypto.getUserDeviceInfo(userIds, true).catch(() => {
+        this.crypto.getUserDeviceInfo(userIds, forceDownload).catch(() => {
           deviceMapError = 'Could not load device list from the homeserver.'
           return new Map<string, Map<string, { deviceId: string; displayName?: string }>>()
         }),
@@ -448,7 +501,8 @@ export class MatrixVerificationService {
 
         // For tracked users whose local device cache is still empty (or when getUserDeviceInfo
         // returned nothing), explicitly fetch device keys via Matrix Client-Server /keys/query.
-        if (userDevices.length === 0 && typeof this.client.downloadKeysForUsers === 'function') {
+        // Only perform this fallback on forced downloads so event-driven refreshes never loop.
+        if (forceDownload && userDevices.length === 0 && typeof this.client.downloadKeysForUsers === 'function') {
           try {
             const downloaded = await this.client.downloadKeysForUsers([userId])
             const serverKeys = downloaded?.device_keys?.[userId]
@@ -805,7 +859,7 @@ export class MatrixVerificationService {
           localConfirmSucceeded: true,
           macExchangeCompleted: flow.completed || flow.request.phase === VerificationPhase.Done,
         })
-        void this.refreshDevices()
+        void this.refreshDevices({ forceDownload: false })
         this.publish()
       } catch (error) {
         // Restore callbacks so the user can retry Match or cancel instead of being stuck.
@@ -1140,6 +1194,22 @@ export class MatrixVerificationService {
       : ''
   }
 
+  private clearEventRefreshTimer() {
+    if (this.eventRefreshTimer !== undefined) {
+      clearTimeout(this.eventRefreshTimer)
+      this.eventRefreshTimer = undefined
+    }
+  }
+
+  private scheduleEventRefresh(delayMs = MatrixVerificationService.EVENT_REFRESH_DEBOUNCE_MS) {
+    if (this.disposed) return
+    if (this.eventRefreshTimer !== undefined) return
+    this.eventRefreshTimer = setTimeout(() => {
+      this.eventRefreshTimer = undefined
+      if (!this.disposed) void this.refreshDevices({ forceDownload: false })
+    }, delayMs)
+  }
+
   private clearTrustRefreshTimer() {
     if (this.trustRefreshTimer !== undefined) {
       clearTimeout(this.trustRefreshTimer)
@@ -1304,7 +1374,7 @@ export class MatrixVerificationService {
         macExchangeCompleted: true,
         elapsedMs: flow.startedAtMs ? Math.max(0, Date.now() - flow.startedAtMs) : undefined,
       })
-      void this.refreshDevices()
+      void this.refreshDevices({ forceDownload: false })
       this.scheduleTrustRefresh()
     } else if (flow.request.phase === VerificationPhase.Cancelled) {
       flow.sasCallbacks = undefined
@@ -1384,7 +1454,7 @@ export class MatrixVerificationService {
       })
       this.publish()
       if (!alreadyCompleted) {
-        void this.refreshDevices()
+        void this.refreshDevices({ forceDownload: false })
         this.scheduleTrustRefresh()
       }
     }).catch((error: unknown) => {

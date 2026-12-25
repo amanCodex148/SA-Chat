@@ -478,7 +478,8 @@ test('refreshes device trust when CryptoEvent.KeysChanged fires after completion
   // Simulate async signature upload + /keys/query completing and firing KeysChanged
   phoneVerified = true
   client.emit(CryptoEvent.KeysChanged, {})
-  await nextFrame()
+  // Wait for 250ms event-refresh debounce window to flush
+  await new Promise((resolve) => setTimeout(resolve, 300))
   const ownAfter = service.getSnapshot().users.find((u) => u.userId === ownUserId)
   assert.equal(ownAfter.devices.find((d) => d.deviceId === 'DEVICE_C').trust, 'verified')
 })
@@ -843,29 +844,177 @@ test('refreshDevices emits loading -> loaded/empty/error states and falls back t
   assert.equal(retriedPeer.devices[0].deviceId, 'PEER_DEV_RETRY')
 })
 
-test('stale refreshDevices response cannot overwrite newer device list state', async (t) => {
+test('stale refreshDevices response cannot overwrite newer device list state and single-flight coalesces concurrent callers', async (t) => {
   const { service, crypto } = createHarness()
   t.after(() => service.dispose())
-  let resolveFirst
+  let active = 0
+  let maxActive = 0
   let call = 0
-  crypto.getUserDeviceInfo = async () => {
-    call += 1
-    if (call === 1) {
-      await new Promise((resolve) => { resolveFirst = resolve })
-      return new Map([[ownUserId, new Map([['STALE_DEV', { deviceId: 'STALE_DEV', displayName: 'Old' }]])]])
+  let releaseFirst
+  const firstEntered = new Promise((resolve) => {
+    crypto.getUserDeviceInfo = async () => {
+      call += 1
+      active += 1
+      maxActive = Math.max(maxActive, active)
+      try {
+        if (call === 1) {
+          resolve()
+          await new Promise((res) => { releaseFirst = res })
+          return new Map([[ownUserId, new Map([['STALE_DEV', { deviceId: 'STALE_DEV', displayName: 'Old' }]])]])
+        }
+        return new Map([[ownUserId, new Map([['NEW_DEV', { deviceId: 'NEW_DEV', displayName: 'New' }]])]])
+      } finally {
+        active -= 1
+      }
     }
-    return new Map([[ownUserId, new Map([['NEW_DEV', { deviceId: 'NEW_DEV', displayName: 'New' }]])]])
-  }
+  })
 
   const first = service.refreshDevices()
+  await firstEntered
   const second = service.refreshDevices()
-  await second
-  resolveFirst()
-  await first
+  const third = service.refreshDevices()
+  releaseFirst()
+  await Promise.all([first, second, third])
 
+  assert.equal(maxActive, 1, 'at most one refreshDevices network request may be in flight at a time')
+  assert.equal(call, 2, 'concurrent callers must coalesce to 1 active + 1 trailing refresh')
   const own = service.getSnapshot().users.find((u) => u.userId === ownUserId)
   assert.equal(own.loadState, 'loaded')
   assert.equal(own.devices[0].deviceId, 'NEW_DEV')
+})
+
+test('refreshDevices coalesces rapid mixed crypto events with debounce, avoids forced downloads, and prevents feedback loops', async (t) => {
+  const { service, client, crypto } = createHarness()
+  t.after(() => service.dispose())
+
+  const calls = []
+  let downloadFallbackCalls = 0
+  crypto.getUserDeviceInfo = async (_userIds, forceDownload) => {
+    calls.push(Boolean(forceDownload))
+    // Emit crypto events DURING getUserDeviceInfo to simulate Rust Crypto feedback
+    if (calls.length === 1) {
+      client.emit(CryptoEvent.KeysChanged, {})
+      client.emit(CryptoEvent.DevicesUpdated, [ownUserId])
+    }
+    return new Map()
+  }
+  client.downloadKeysForUsers = async () => {
+    downloadFallbackCalls += 1
+    return { device_keys: {} }
+  }
+
+  // Wait out the initial start() refresh first
+  await service.refreshDevices({ forceDownload: true })
+  calls.length = 0
+  downloadFallbackCalls = 0
+
+  // Emit a storm of 15 mixed crypto events rapidly
+  for (let i = 0; i < 5; i += 1) {
+    client.emit(CryptoEvent.KeysChanged, {})
+    client.emit(CryptoEvent.DevicesUpdated, [ownUserId])
+    client.emit(CryptoEvent.UserTrustStatusChanged, ownUserId)
+  }
+
+  // Wait past 250ms debounce + settle window
+  await new Promise((resolve) => setTimeout(resolve, 650))
+
+  // First event-driven flush uses forceDownload=false (and emits KeysChanged+DevicesUpdated which coalesce into at most 1 more non-forced read)
+  assert.ok(calls.length >= 1 && calls.length <= 2, `expected 1-2 bounded event-driven refreshes, got ${calls.length}`)
+  assert.ok(calls.every((flag) => flag === false), 'event-driven refreshes must not force remote key downloads')
+  assert.equal(downloadFallbackCalls, 0, 'event-driven refreshes must not trigger downloadKeysForUsers fallback')
+
+  // Explicit forced refresh retains forceDownload=true
+  await service.refreshDevices({ forceDownload: true })
+  assert.equal(calls.at(-1), true)
+  assert.equal(downloadFallbackCalls, 1)
+})
+
+test('refreshDevices cancels trailing work on dispose and recovers cleanly after failure', async (t) => {
+  // 1) Disposal during active refresh suppresses queued trailing refresh
+  const h1 = createHarness()
+  let callCount = 0
+  let releaseActive
+  const entered = new Promise((resolve) => {
+    h1.crypto.getUserDeviceInfo = async () => {
+      callCount += 1
+      if (callCount === 1) {
+        resolve()
+        await new Promise((res) => { releaseActive = res })
+      }
+      return new Map([[ownUserId, new Map([[ownDeviceId, { deviceId: ownDeviceId }]])]])
+    }
+  })
+  const active = h1.service.refreshDevices()
+  await entered
+  const queued = h1.service.refreshDevices({ forceDownload: true })
+  h1.client.emit(CryptoEvent.KeysChanged, {})
+  h1.service.dispose()
+  releaseActive()
+  await Promise.all([active, queued])
+  await new Promise((resolve) => setTimeout(resolve, 320))
+  assert.equal(callCount, 1, 'disposing during an active refresh must prevent trailing refreshes')
+
+  // 2) Failure does not leave single-flight state stuck
+  const h2 = createHarness()
+  t.after(() => h2.service.dispose())
+  let shouldFail = true
+  h2.crypto.getUserDeviceInfo = async () => {
+    if (shouldFail) throw new Error('temporary network outage')
+    return new Map([[ownUserId, new Map([[ownDeviceId, { deviceId: ownDeviceId, displayName: 'Recovered' }]])]])
+  }
+  h2.client.downloadKeysForUsers = async () => { throw new Error('temporary network outage') }
+  await h2.service.refreshDevices()
+  assert.equal(h2.service.getSnapshot().users.find((u) => u.userId === ownUserId).loadState, 'error')
+  shouldFail = false
+  await h2.service.refreshDevices()
+  const recovered = h2.service.getSnapshot().users.find((u) => u.userId === ownUserId)
+  assert.equal(recovered.loadState, 'loaded')
+  assert.equal(recovered.devices[0].deviceId, ownDeviceId)
+})
+
+test('refreshDevices stays non-forced, skips fallback, and remains rate-bounded even if events fire on every read', async (t) => {
+  const { service, client, crypto } = createHarness()
+  t.after(() => service.dispose())
+
+  const calls = []
+  let downloadFallbackCalls = 0
+  let forcedCrossSigningCalls = 0
+
+  crypto.userHasCrossSigningKeys = async (_userId, forceDownload) => {
+    if (forceDownload) forcedCrossSigningCalls += 1
+    return true
+  }
+  crypto.getUserDeviceInfo = async (_userIds, forceDownload) => {
+    calls.push(Boolean(forceDownload))
+    // Adversarially re-emit crypto events on EVERY invocation
+    client.emit(CryptoEvent.KeysChanged, {})
+    client.emit(CryptoEvent.DevicesUpdated, [ownUserId])
+    return new Map()
+  }
+  client.downloadKeysForUsers = async () => {
+    downloadFallbackCalls += 1
+    return { device_keys: {} }
+  }
+
+  // Let initial startup refresh finish, then reset counters
+  await service.refreshDevices({ forceDownload: true })
+  calls.length = 0
+  downloadFallbackCalls = 0
+  forcedCrossSigningCalls = 0
+
+  // Bounded observation window (~650ms with 250ms debounce -> at most 3-4 local reads, 0 forced remote calls)
+  await new Promise((resolve) => setTimeout(resolve, 650))
+  service.dispose()
+
+  const countAtDispose = calls.length
+  assert.ok(countAtDispose >= 1 && countAtDispose <= 4, `expected rate-bounded local refreshes (1..4), got ${countAtDispose}`)
+  assert.ok(calls.every((flag) => flag === false), 'every event-driven refresh must use forceDownload: false')
+  assert.equal(forcedCrossSigningCalls, 0, 'no forced cross-signing key check may occur from event-driven refreshes')
+  assert.equal(downloadFallbackCalls, 0, 'no downloadKeysForUsers fallback may occur from event-driven refreshes')
+
+  // Confirm disposal stops any further scheduled event refreshes cleanly
+  await new Promise((resolve) => setTimeout(resolve, 320))
+  assert.equal(calls.length, countAtDispose, 'no further refreshes may run after dispose')
 })
 
 test('P1-4: revokeOtherDevices blocks concurrent calls and surfaces refreshDevices failure', async (t) => {
@@ -1145,10 +1294,20 @@ test('getRoomSecuritySummary: device information still loading -> unknown', asyn
   const devicesRequested = new Promise((resolve) => { markDevicesRequested = resolve })
   const { service, crypto } = createRoomSummaryHarness()
   t.after(() => service.dispose())
-  crypto.getUserDeviceInfo = () => new Promise((resolve) => {
-    resolveDevices = resolve
-    markDevicesRequested()
-  })
+  // Let initial harness startup refresh settle cleanly before injecting a stalled request
+  await service.refreshDevices({ forceDownload: false })
+
+  let blockedOnce = false
+  crypto.getUserDeviceInfo = () => {
+    if (!blockedOnce) {
+      blockedOnce = true
+      return new Promise((resolve) => {
+        resolveDevices = resolve
+        markDevicesRequested()
+      })
+    }
+    return Promise.resolve(new Map())
+  }
 
   const refreshPromise = service.refreshDevices()
   await devicesRequested

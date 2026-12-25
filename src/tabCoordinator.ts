@@ -633,7 +633,7 @@ export class MatrixTabCoordinator {
         }
       }
       if (acquired) {
-        const renewIntervalMs = Math.max(50, Math.floor(this.leaseTtlMs / 3))
+        const renewIntervalMs = Math.max(15, Math.floor(this.leaseTtlMs / 4))
         renewTimer = setInterval(() => {
           if (this.disposed || !this.renewOwnStorageLock(key)) {
             stopRenewal()

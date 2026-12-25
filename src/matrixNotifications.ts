@@ -414,31 +414,192 @@ export function classifyMatrixNotificationEvent(
   }
 }
 
+export const NOTIFICATION_DEDUPE_STORAGE_PREFIX = 'sa-chat.notified-events.'
+export const DEFAULT_DEDUPE_TTL_MS = 7 * 24 * 60 * 60 * 1000
+
+export function notificationDedupeStorageKey(userId: string): string {
+  return `${NOTIFICATION_DEDUPE_STORAGE_PREFIX}${userId}`
+}
+
+export type NotificationDeduplicatorOptions = {
+  maxEntries?: number
+  ttlMs?: number
+  storageKey?: string
+  storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null
+  now?: () => number
+}
+
 export class NotificationDeduplicator {
   private readonly maxEntries: number
-  private readonly seen = new Set<string>()
+  private readonly ttlMs: number
+  private readonly storageKey?: string
+  private readonly storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null
+  private readonly now: () => number
+  private readonly seen = new Map<string, number>()
 
-  constructor(maxEntries = 500) {
-    this.maxEntries = maxEntries
+  constructor(maxEntriesOrOptions: number | NotificationDeduplicatorOptions = 500) {
+    if (typeof maxEntriesOrOptions === 'number') {
+      this.maxEntries = maxEntriesOrOptions
+      this.ttlMs = DEFAULT_DEDUPE_TTL_MS
+      this.storage = null
+      this.now = () => Date.now()
+    } else {
+      this.maxEntries = maxEntriesOrOptions.maxEntries ?? 500
+      this.ttlMs = maxEntriesOrOptions.ttlMs ?? DEFAULT_DEDUPE_TTL_MS
+      this.storageKey = maxEntriesOrOptions.storageKey
+      this.storage = maxEntriesOrOptions.storage !== undefined
+        ? maxEntriesOrOptions.storage
+        : (typeof localStorage !== 'undefined' ? localStorage : null)
+      this.now = maxEntriesOrOptions.now ?? (() => Date.now())
+    }
+    this.loadFromStorage()
+  }
+
+  private prune(currentNow = this.now()): void {
+    const cutoff = currentNow - this.ttlMs
+    for (const [id, ts] of this.seen.entries()) {
+      if (ts < cutoff) this.seen.delete(id)
+    }
+    while (this.seen.size > this.maxEntries) {
+      const oldest = this.seen.keys().next().value
+      if (!oldest) break
+      this.seen.delete(oldest)
+    }
+  }
+
+  private loadFromStorage(): void {
+    if (!this.storageKey || !this.storage) return
+    try {
+      const raw = this.storage.getItem(this.storageKey)
+      if (!raw) return
+      const parsed = JSON.parse(raw) as unknown
+      if (Array.isArray(parsed)) {
+        const ts = this.now()
+        for (const item of parsed) {
+          if (typeof item === 'string' && item) this.seen.set(item, ts)
+        }
+      } else if (parsed && typeof parsed === 'object') {
+        for (const [id, ts] of Object.entries(parsed as Record<string, unknown>)) {
+          if (id && typeof ts === 'number' && Number.isFinite(ts)) {
+            this.seen.set(id, ts)
+          }
+        }
+      }
+      this.prune()
+    } catch {
+      // Ignore corrupt or unavailable storage
+    }
+  }
+
+  private persist(): void {
+    if (!this.storageKey || !this.storage) return
+    try {
+      const entries: Record<string, number> = {}
+      for (const [id, ts] of this.seen.entries()) {
+        entries[id] = ts
+      }
+      this.storage.setItem(this.storageKey, JSON.stringify(entries))
+    } catch {
+      // Ignore storage quota errors
+    }
   }
 
   hasSeen(eventId: string): boolean {
-    return this.seen.has(eventId)
+    if (!eventId) return false
+    const ts = this.seen.get(eventId)
+    if (ts === undefined) return false
+    if (this.now() - ts > this.ttlMs) {
+      this.seen.delete(eventId)
+      return false
+    }
+    return true
   }
 
   markSeen(eventId: string): boolean {
-    if (!eventId || this.seen.has(eventId)) return false
-    if (this.seen.size >= this.maxEntries) {
-      const oldest = this.seen.values().next().value
-      if (oldest) this.seen.delete(oldest)
+    if (!eventId) return false
+    const currentNow = this.now()
+    const existing = this.seen.get(eventId)
+    if (existing !== undefined && currentNow - existing <= this.ttlMs) {
+      return false
     }
-    this.seen.add(eventId)
+    this.seen.delete(eventId)
+    this.seen.set(eventId, currentNow)
+    this.prune(currentNow)
+    this.persist()
     return true
+  }
+
+  seedSeen(eventIds: Iterable<string>): void {
+    const currentNow = this.now()
+    let changed = false
+    for (const eventId of eventIds) {
+      if (!eventId) continue
+      const existing = this.seen.get(eventId)
+      if (existing !== undefined && currentNow - existing <= this.ttlMs) continue
+      this.seen.set(eventId, currentNow)
+      changed = true
+    }
+    if (changed) {
+      this.prune(currentNow)
+      this.persist()
+    }
   }
 
   clear(): void {
     this.seen.clear()
+    if (this.storageKey && this.storage) {
+      try {
+        this.storage.removeItem(this.storageKey)
+      } catch {
+        // Ignore storage removal errors
+      }
+    }
   }
+}
+
+/**
+ * Determine whether a Matrix event is already covered by the user's read receipt
+ * in the room's live timeline. Returns false when read state cannot be established.
+ */
+export function isEventAlreadyRead(
+  room: Room,
+  currentUserId: string,
+  eventId: string,
+): boolean {
+  if (!eventId || !currentUserId) return false
+  const readUpToEventId = typeof room.getEventReadUpTo === 'function'
+    ? room.getEventReadUpTo(currentUserId)
+    : null
+  if (!readUpToEventId) return false
+  if (eventId === readUpToEventId) return true
+  const events = room.getLiveTimeline?.().getEvents?.() ?? []
+  const readIdx = events.findIndex((ev) => ev.getId?.() === readUpToEventId)
+  if (readIdx < 0) return false
+  const eventIdx = events.findIndex((ev) => ev.getId?.() === eventId)
+  if (eventIdx < 0) return false
+  return eventIdx <= readIdx
+}
+
+/**
+ * Guard deciding whether a Room.timeline or delayed Decrypted event represents
+ * a genuinely new event eligible for notification processing.
+ */
+export function shouldNotifyForTimelineEvent(params: {
+  initialSyncDone: boolean
+  isLeader: boolean
+  toStartOfTimeline?: boolean
+  removed?: boolean
+  liveEvent?: boolean
+  isHistoricalEvent?: boolean
+  alreadyRead?: boolean
+}): boolean {
+  if (!params.initialSyncDone || !params.isLeader) return false
+  if (params.toStartOfTimeline === true) return false
+  if (params.removed === true) return false
+  if (params.liveEvent === false) return false
+  if (params.isHistoricalEvent === true) return false
+  if (params.alreadyRead === true) return false
+  return true
 }
 
 /**

@@ -1,8 +1,11 @@
 const SW_PREFS_CACHE = 'sa-chat-sw-state-v1'
 const SW_PREFS_URL = '/_sa_chat_sw_internal/prefs.json'
+const SW_SEEN_EVENTS_URL = '/_sa_chat_sw_internal/seen-events.json'
 const MAX_SEEN_EVENT_IDS = 500
+const SEEN_EVENT_TTL_MS = 7 * 24 * 60 * 60 * 1000
 
-const seenEventIds = new Set()
+const seenEventIds = new Map()
+let seenLoaded = false
 let inMemoryPrefs = {
   userId: null,
   osEnabled: false,
@@ -11,14 +14,72 @@ let inMemoryPrefs = {
   mutedRoomIds: [],
 }
 
-function rememberSeenEventId(eventId) {
-  if (!eventId || typeof eventId !== 'string') return true
-  if (seenEventIds.has(eventId)) return false
-  if (seenEventIds.size >= MAX_SEEN_EVENT_IDS) {
-    const oldest = seenEventIds.values().next().value
-    if (oldest) seenEventIds.delete(oldest)
+function pruneSeenEventIds(now = Date.now()) {
+  const cutoff = now - SEEN_EVENT_TTL_MS
+  for (const [id, ts] of seenEventIds.entries()) {
+    if (typeof ts !== 'number' || ts < cutoff) {
+      seenEventIds.delete(id)
+    }
   }
-  seenEventIds.add(eventId)
+  while (seenEventIds.size > MAX_SEEN_EVENT_IDS) {
+    const oldest = seenEventIds.keys().next().value
+    if (!oldest) break
+    seenEventIds.delete(oldest)
+  }
+}
+
+async function loadSeenEventIds() {
+  if (seenLoaded) return
+  seenLoaded = true
+  try {
+    const cache = await caches.open(SW_PREFS_CACHE)
+    const response = await cache.match(SW_SEEN_EVENTS_URL)
+    if (response) {
+      const parsed = await response.json()
+      if (parsed && typeof parsed === 'object') {
+        for (const [id, ts] of Object.entries(parsed)) {
+          if (id && typeof ts === 'number' && Number.isFinite(ts) && !seenEventIds.has(id)) {
+            seenEventIds.set(id, ts)
+          }
+        }
+        pruneSeenEventIds()
+      }
+    }
+  } catch {
+    // Ignore cache read failures
+  }
+}
+
+async function persistSeenEventIds() {
+  try {
+    const cache = await caches.open(SW_PREFS_CACHE)
+    const obj = {}
+    for (const [id, ts] of seenEventIds.entries()) {
+      obj[id] = ts
+    }
+    await cache.put(
+      SW_SEEN_EVENTS_URL,
+      new Response(JSON.stringify(obj), {
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+      }),
+    )
+  } catch {
+    // Ignore cache write failures
+  }
+}
+
+async function rememberSeenEventId(eventId) {
+  if (!eventId || typeof eventId !== 'string') return true
+  await loadSeenEventIds()
+  const now = Date.now()
+  const existing = seenEventIds.get(eventId)
+  if (typeof existing === 'number' && now - existing <= SEEN_EVENT_TTL_MS) {
+    return false
+  }
+  seenEventIds.delete(eventId)
+  seenEventIds.set(eventId, now)
+  pruneSeenEventIds(now)
+  await persistSeenEventIds()
   return true
 }
 
@@ -70,6 +131,7 @@ async function writePrefs(raw) {
 async function clearPrefs() {
   inMemoryPrefs = normalizePrefs(null)
   seenEventIds.clear()
+  seenLoaded = false
   try {
     await caches.delete(SW_PREFS_CACHE)
   } catch {
@@ -191,9 +253,10 @@ self.addEventListener('message', (event) => {
 
   if (data.type === 'SA_CHAT_MARK_EVENT_SEEN') {
     if (typeof data.eventId === 'string' && data.eventId) {
-      rememberSeenEventId(data.eventId)
+      event.waitUntil(rememberSeenEventId(data.eventId).then(() => reply({ ok: true })))
+    } else {
+      reply({ ok: true })
     }
-    reply({ ok: true })
     return
   }
 
@@ -207,7 +270,7 @@ self.addEventListener('message', (event) => {
 
     event.waitUntil(
       (async () => {
-        if (eventId && !rememberSeenEventId(eventId)) {
+        if (eventId && !(await rememberSeenEventId(eventId))) {
           reply({ ok: true, shown: false, reason: 'duplicate' })
           return
         }
@@ -252,7 +315,7 @@ self.addEventListener('push', (event) => {
       const roomId = typeof payload.room_id === 'string' ? payload.room_id : ''
       const unread = typeof payload.unread === 'number' && Number.isFinite(payload.unread) ? payload.unread : null
 
-      if (eventId && !rememberSeenEventId(eventId)) {
+      if (eventId && !(await rememberSeenEventId(eventId))) {
         return
       }
 

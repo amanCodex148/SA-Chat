@@ -142,6 +142,8 @@ type FlowRecord = {
   sasConfirmed: boolean
   completed: boolean
   lastLoggedPhase?: VerificationPhase
+  startedAtMs?: number
+  sasShownAtMs?: number
   error?: string
 }
 
@@ -1180,7 +1182,11 @@ export class MatrixVerificationService {
         changed = true
       }
     }
-    if (!changed) this.publish()
+    if (changed) return
+    const hasActiveFlow = [...this.requests.values()].some(
+      (flow) => !flow.completed && flow.request.phase !== VerificationPhase.Done && flow.request.phase !== VerificationPhase.Cancelled,
+    )
+    if (hasActiveFlow) this.publish()
   }
 
   private trackRequest(request: VerificationRequest, direction: VerificationDirection) {
@@ -1211,8 +1217,12 @@ export class MatrixVerificationService {
         || existing.request.cancellationCode !== request.cancellationCode
         || (!existingTerminal && request.timeout === 0 && !existing.error)
       )
-      // Never swap the active request wrapper while a SAS verifier is running.
-      if (existing.request !== request && !existing.verifierRunning && (!existingTerminal || incomingTerminal)) {
+      // Never swap the active request wrapper while a SAS verifier is running,
+      // UNLESS the incoming wrapper reports a terminal transition (Done/Cancelled).
+      if (
+        existing.request !== request
+        && ((!existing.verifierRunning && (!existingTerminal || incomingTerminal)) || (!existingTerminal && incomingTerminal))
+      ) {
         existing.request.removeListener(VerificationRequestEvent.Change, existing.requestChange)
         existing.request = request
         request.on(VerificationRequestEvent.Change, existing.requestChange)
@@ -1240,6 +1250,7 @@ export class MatrixVerificationService {
       verifierRunning: false,
       sasConfirmed: false,
       completed: false,
+      startedAtMs: Date.now(),
     }
     this.requests.set(id, flow)
     this.requestIds.set(request, id)
@@ -1286,18 +1297,22 @@ export class MatrixVerificationService {
       flow.completed = true
       flow.error = undefined
       flow.sasCallbacks = undefined
+      this.detachVerifier(flow)
       this.logDiagnostic('verification-phase-done', {
         ...this.flowSummary(flow),
         remoteConfirmObserved: true,
         macExchangeCompleted: true,
+        elapsedMs: flow.startedAtMs ? Math.max(0, Date.now() - flow.startedAtMs) : undefined,
       })
       void this.refreshDevices()
       this.scheduleTrustRefresh()
     } else if (flow.request.phase === VerificationPhase.Cancelled) {
       flow.sasCallbacks = undefined
+      this.detachVerifier(flow)
       if (!flow.error) flow.error = this.cancellationMessage(flow.request)
     } else if (!flow.completed && flow.request.phase !== VerificationPhase.Done && flow.request.timeout === 0) {
       flow.sasCallbacks = undefined
+      this.detachVerifier(flow)
       if (!flow.error) flow.error = this.cancellationMessage(flow.request)
     }
     this.publish()
@@ -1321,9 +1336,11 @@ export class MatrixVerificationService {
       if (this.disposed || !this.requests.has(flow.id)) return
       flow.sasCallbacks = callbacks
       flow.sasConfirmed = false
+      flow.sasShownAtMs = Date.now()
       this.logDiagnostic('sas-values-displayed', {
         ...this.flowSummary(flow),
         display: callbacks.sas.emoji?.length ? 'emoji' : callbacks.sas.decimal ? 'decimal' : 'unsupported',
+        elapsedSinceRequestMs: flow.startedAtMs ? Math.max(0, flow.sasShownAtMs - flow.startedAtMs) : undefined,
       })
       this.publish()
     }
@@ -1357,11 +1374,13 @@ export class MatrixVerificationService {
       flow.completed = true
       flow.error = undefined
       flow.sasCallbacks = undefined
+      this.detachVerifier(flow)
       this.logDiagnostic('verification-completed', {
         ...this.flowSummary(flow),
         completionResolved: true,
         remoteConfirmObserved: true,
         macExchangeCompleted: true,
+        elapsedMs: flow.startedAtMs ? Math.max(0, Date.now() - flow.startedAtMs) : undefined,
       })
       this.publish()
       if (!alreadyCompleted) {
@@ -1372,9 +1391,11 @@ export class MatrixVerificationService {
       if (this.disposed || !this.requests.has(flow.id)) return
       if (flow.request.phase !== VerificationPhase.Cancelled) flow.error = errorMessage(error, 'Verification failed.')
       else if (!flow.error) flow.error = this.cancellationMessage(flow.request)
+      this.detachVerifier(flow)
       this.logDiagnostic('verification-error', {
         ...this.flowSummary(flow),
         completionRejected: true,
+        elapsedMs: flow.startedAtMs ? Math.max(0, Date.now() - flow.startedAtMs) : undefined,
         ...diagnosticError(error),
       })
       flow.sasCallbacks = undefined
@@ -1460,13 +1481,18 @@ export class MatrixVerificationService {
     }
   }
 
-  private detachFlow(flow: FlowRecord) {
-    flow.request.removeListener(VerificationRequestEvent.Change, flow.requestChange)
+  private detachVerifier(flow: FlowRecord) {
     if (flow.verifier && flow.verifierHandlers) {
       flow.verifier.removeListener(VerifierEvent.ShowSas, flow.verifierHandlers.showSas)
       flow.verifier.removeListener(VerifierEvent.Cancel, flow.verifierHandlers.cancel)
       flow.verifier.removeListener(VerifierEvent.ShowReciprocateQr, flow.verifierHandlers.showQr)
+      flow.verifierHandlers = undefined
     }
+  }
+
+  private detachFlow(flow: FlowRecord) {
+    flow.request.removeListener(VerificationRequestEvent.Change, flow.requestChange)
+    this.detachVerifier(flow)
   }
 
   private publish() {

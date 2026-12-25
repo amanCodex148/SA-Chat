@@ -270,11 +270,11 @@
   .emoji-only-glyphs { font-size: 52px; line-height: 1.2; }
   .message-author, .message-meta { font-size: 10px; }
   .composer, .matrix-composer { margin: 0 8px calc(8px + env(safe-area-inset-bottom)); }
-  .matrix-composer { min-height: 54px; grid-template-columns: 34px 36px minmax(0, 1fr) 34px 40px; column-gap: 8px; row-gap: 3px; padding: 5px 8px; }
+  .matrix-composer { min-height: 54px; grid-template-columns: 34px minmax(0, 1fr) 34px 40px; grid-template-areas: "attach input schedule send" "hint hint hint hint"; column-gap: 8px; row-gap: 3px; padding: 5px 8px; }
   .matrix-composer textarea { min-height: 42px; max-height: 120px; padding: 8px 2px; font-size: 16px; }
   .matrix-composer textarea::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .matrix-composer .tool-btn { width: 34px; height: 40px; }
-  .matrix-composer > .emoji-compose-toggle { width: 36px; height: 36px; min-width: 36px; }
+  .matrix-composer > .emoji-compose-toggle { display: none; }
   .matrix-composer .send-btn { width: 40px; height: 40px; min-width: 40px; padding: 0 5px; }
   .matrix-composer .schedule-send-btn { width: 34px; height: 36px; }
   .composer-hint { display: none; }
@@ -578,6 +578,18 @@
   .image-viewer-btn {
     width: 34px;
     height: 34px;
+  }
+}
+
+@media (max-width: 1024px), (hover: none) and (pointer: coarse) {
+  .matrix-composer {
+    grid-template-columns: 34px minmax(0, 1fr) 34px 40px;
+    grid-template-areas:
+      "attach input schedule send"
+      "hint hint hint hint";
+  }
+  .matrix-composer > .emoji-compose-toggle {
+    display: none;
   }
 }
 

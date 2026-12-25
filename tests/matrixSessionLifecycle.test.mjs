@@ -605,7 +605,7 @@ test('scheduled message clear resets cached IndexedDB connection cleanly for sub
   assert.equal(db2.msgMap.size, 0)
 })
 
-test('Synapse entrypoint config-update logic adds session policy defaults safely while preserving secrets', () => {
+test('Synapse entrypoint config-update logic adds session policy defaults safely while preserving secrets', (t) => {
   const entrypointSh = fs.readFileSync(path.resolve('ops/matrix/entrypoint.sh'), 'utf8')
   const matches = [...entrypointSh.matchAll(/python - <<'PY'\n([\s\S]*?)\nPY/g)]
   assert.equal(matches.length, 2, 'expected two embedded Python blocks in entrypoint.sh')
@@ -630,14 +630,92 @@ test('Synapse entrypoint config-update logic adds session policy defaults safely
   )
 
   const adapted = policyScript.replace("path = '/data/homeserver.yaml'", `path = ${JSON.stringify(yamlPath)}`)
-  const pythonExe =
-    process.env.PYTHON ||
-    (process.platform === 'win32'
-      ? path.resolve('backend/.venv/Scripts/python.exe')
-      : 'python3')
 
-  if (process.platform !== 'win32' || fs.existsSync(pythonExe)) {
-    execFileSync(pythonExe, ['-c', adapted], {
+  const isWslVenvLauncher = (exePath) => {
+    if (process.platform !== 'win32') return false
+    const cfgPath = path.resolve(path.dirname(exePath), '..', 'pyvenv.cfg')
+    if (!fs.existsSync(cfgPath)) return false
+    try {
+      const cfg = fs.readFileSync(cfgPath, 'utf8')
+      return /^home\s*=\s*\//m.test(cfg)
+    } catch {
+      return false
+    }
+  }
+
+  const probePython = (cmd, prefixArgs = []) => {
+    if (process.platform === 'win32' && /^\/(usr|bin|mnt)\//.test(cmd)) {
+      return { ok: false, reason: 'WSL/Linux path is not runnable under Windows-native Node.js' }
+    }
+    if (path.isAbsolute(cmd) && !fs.existsSync(cmd)) {
+      return { ok: false, reason: 'executable path does not exist' }
+    }
+    if (path.isAbsolute(cmd) && isWslVenvLauncher(cmd)) {
+      return { ok: false, reason: 'virtual environment pyvenv.cfg targets a POSIX home path (WSL venv)' }
+    }
+    try {
+      execFileSync(cmd, [...prefixArgs, '-c', 'import sys, yaml; print(sys.executable); print(yaml.__version__)'], {
+        stdio: 'pipe',
+        encoding: 'utf8',
+      })
+      return { ok: true, reason: '' }
+    } catch (error) {
+      const stderr = String(error?.stderr || '').trim().replace(/\s+/g, ' ').slice(0, 160)
+      return { ok: false, reason: stderr || (error instanceof Error ? error.message : 'failed to import yaml') }
+    }
+  }
+
+  const rejected = []
+  let selected = null
+
+  // Explicit interpreter overrides must NEVER silently skip if invalid.
+  const explicitEnv = process.env.SA_CHAT_TEST_PYTHON
+    ? ['SA_CHAT_TEST_PYTHON', process.env.SA_CHAT_TEST_PYTHON]
+    : process.env.PYTHON
+      ? ['PYTHON', process.env.PYTHON]
+      : null
+
+  if (explicitEnv) {
+    const [envName, envExe] = explicitEnv
+    const probe = probePython(envExe)
+    if (!probe.ok) {
+      assert.fail(`Configured ${envName}=${envExe} is not a usable Python with PyYAML: ${probe.reason}`)
+    }
+    selected = [envExe, []]
+  } else {
+    const candidates = process.platform === 'win32'
+      ? [
+          [path.resolve('backend/.venv/Scripts/python.exe'), []],
+          ['python3', []],
+          ['python', []],
+          ['py', ['-3']],
+        ]
+      : [
+          ['python3', []],
+          ['python', []],
+        ]
+
+    for (const [cmd, prefixArgs] of candidates) {
+      const probe = probePython(cmd, prefixArgs)
+      if (probe.ok) {
+        selected = [cmd, prefixArgs]
+        break
+      }
+      rejected.push(`${cmd}${prefixArgs.length ? ` ${prefixArgs.join(' ')}` : ''}: ${probe.reason}`)
+    }
+  }
+
+  try {
+    if (!selected) {
+      const details = rejected.length ? ` Rejected: ${rejected.join(' | ')}` : ''
+      if (process.platform === 'win32') {
+        t.skip(`No runnable Windows Python executable with PyYAML found.${details}`)
+        return
+      }
+      assert.fail(`No runnable Python executable with PyYAML found to validate ops/matrix/entrypoint.sh.${details}`)
+    }
+    const [pythonExe, prefixArgs] = selected
+    execFileSync(pythonExe, [...prefixArgs, '-c', adapted], {
       env: {
         ...process.env,
         SYNAPSE_REFRESHABLE_ACCESS_TOKEN_LIFETIME: '10m',
@@ -654,8 +732,9 @@ test('Synapse entrypoint config-update logic adds session policy defaults safely
     assert.match(updated, /session_lifetime: 120d/)
     assert.match(updated, /refresh_token_lifetime: 30d/)
     assert.match(updated, /burst_count: 20/)
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true })
   }
-  fs.rmSync(tempDir, { recursive: true, force: true })
 })
 
 test('connectMatrix recovers from expired access token via refreshToken, initializes RustCrypto cleanly, and tears down on failure', async () => {

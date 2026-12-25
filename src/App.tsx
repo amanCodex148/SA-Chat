@@ -40,13 +40,16 @@ import {
   formatTypingSummary,
   formatUnreadBadge,
   isEmojiOnlyText,
+  isEventAlreadyRead,
   isRoomActivelyFocused,
   isRoomMuted,
   loadNotificationPreferences,
   NotificationDeduplicator,
+  notificationDedupeStorageKey,
   playNotificationChime,
   pruneExpiredTypers,
   saveNotificationPreferences,
+  shouldNotifyForTimelineEvent,
   toggleRoomMuted,
   TYPING_DEBOUNCE_MS,
   TYPING_IDLE_STOP_MS,
@@ -285,7 +288,12 @@ export default function App() {
   roomsRef.current = rooms
   const pushSyncedKeyRef = useRef('')
   const typingByRoomRef = useRef(new Map<string, TypingParticipant[]>())
-  const notificationDedupeRef = useRef(new NotificationDeduplicator())
+  const notificationDedupeRef = useRef(new NotificationDeduplicator(
+    typeof session?.userId === 'string' && session.userId
+      ? { storageKey: notificationDedupeStorageKey(session.userId) }
+      : {},
+  ))
+  const historicalEventIdsRef = useRef(new Set<string>())
   const initialSyncDoneRef = useRef(false)
   const focusComposerAfterSend = useRef(false)
   const timelineRef = useRef<HTMLDivElement>(null)
@@ -367,6 +375,7 @@ export default function App() {
     setTypingParticipants([])
     setUnreadByRoom({})
     notificationDedupeRef.current.clear()
+    historicalEventIdsRef.current.clear()
     pushSyncedKeyRef.current = ''
     setShowNotificationSettings(false)
     setPushStatus(pushGatewayConfigRef.current.enabled ? 'not_subscribed' : 'gateway_unconfigured')
@@ -421,6 +430,10 @@ export default function App() {
 
   useEffect(() => {
     setNotificationPrefs(loadNotificationPreferences(session?.userId))
+    notificationDedupeRef.current = new NotificationDeduplicator(
+      session?.userId ? { storageKey: notificationDedupeStorageKey(session.userId) } : {},
+    )
+    historicalEventIdsRef.current.clear()
   }, [session?.userId])
 
   const updateNotificationPrefs = useCallback((updater: (prev: NotificationPreferences) => NotificationPreferences) => {
@@ -549,6 +562,11 @@ export default function App() {
             port.postMessage(null)
             return
           }
+          if (isEventAlreadyRead(room, activeSession.userId, eventId)) {
+            notificationDedupeRef.current.markSeen(eventId)
+            port.postMessage({ suppress: true, handled: true })
+            return
+          }
           try {
             let targetEvent = room.getLiveTimeline().getEvents().find((ev) => ev.getId?.() === eventId)
             if (!targetEvent && typeof activeClient.fetchRoomEvent === 'function') {
@@ -578,7 +596,7 @@ export default function App() {
             }
             notificationDedupeRef.current.markSeen(classified.eventId)
             port.postMessage({
-              suppressed: false,
+              suppress: false,
               title: classified.title,
               body: classified.desktopBody,
               silent: !prefs.soundEnabled,
@@ -757,7 +775,9 @@ export default function App() {
 
   const sendRoomReadReceiptIfVisible = useCallback((matrix: sdk.MatrixClient, room: sdk.Room) => {
     if (!readReceiptsEnabledRef.current || syncStatusRef.current !== 'connected') return
-    if (document.visibilityState !== 'visible' || room.getMyMembership() !== 'join') return
+    const isVisible = typeof document === 'undefined' || document.visibilityState === 'visible'
+    const isFocused = typeof document === 'undefined' || typeof document.hasFocus !== 'function' ? isVisible : document.hasFocus()
+    if (!isVisible || !isFocused || room.getMyMembership() !== 'join') return
     const events = room.getLiveTimeline().getEvents()
     const latestRemote = events.toReversed().find((event) => {
       const id = event.getId()
@@ -1212,6 +1232,14 @@ export default function App() {
                 console.warn('[SA Chat verification] sync-reconcile-error', error instanceof Error ? error.name : typeof error)
               }
               recomputeUnreadCounts(matrix)
+              if (!initialSyncDoneRef.current) {
+                for (const r of matrix.getRooms()) {
+                  for (const ev of r.getLiveTimeline?.().getEvents?.() ?? []) {
+                    const id = ev.getId?.()
+                    if (id) historicalEventIdsRef.current.add(id)
+                  }
+                }
+              }
               initialSyncDoneRef.current = true
               const selected = matrix.getRoom(activeRoomRef.current)
               if (selected) {
@@ -1239,17 +1267,44 @@ export default function App() {
           const recomputeUnreadCounts = (targetMatrix: sdk.MatrixClient) => {
             const nextUnread: Record<string, number> = {}
             const isVisible = typeof document === 'undefined' || document.visibilityState === 'visible'
+            const isFocused = typeof document === 'undefined' || typeof document.hasFocus !== 'function' ? isVisible : document.hasFocus()
             for (const r of targetMatrix.getRooms()) {
               if (r.getMyMembership() !== 'join') continue
-              const isViewing = isVisible && r.roomId === activeRoomRef.current
+              const isViewing = isRoomActivelyFocused({
+                activeRoomId: activeRoomRef.current,
+                targetRoomId: r.roomId,
+                visibilityState: isVisible ? 'visible' : 'hidden',
+                hasFocus: isFocused,
+              })
               const count = computeRoomUnreadCount(r, latestSession.userId, isViewing)
               if (count > 0) nextUnread[r.roomId] = count
             }
             setUnreadByRoom(nextUnread)
             coordinator?.broadcastUnreadCounts(nextUnread)
           }
-          const dispatchIncomingActivity = (event: sdk.MatrixEvent, room: sdk.Room) => {
-            if (!mounted || sessionEnded || !initialSyncDoneRef.current || tabRoleRef.current !== 'leader') return
+          const dispatchIncomingActivity = (
+            event: sdk.MatrixEvent,
+            room: sdk.Room,
+            timelineMeta?: { toStartOfTimeline?: boolean; removed?: boolean; liveEvent?: boolean },
+          ) => {
+            if (!mounted || sessionEnded) return
+            const eventId = event.getId?.() ?? ''
+            const isHistorical = Boolean(eventId && historicalEventIdsRef.current.has(eventId))
+            const alreadyRead = Boolean(eventId && isEventAlreadyRead(room, latestSession.userId, eventId))
+            if (!shouldNotifyForTimelineEvent({
+              initialSyncDone: initialSyncDoneRef.current,
+              isLeader: tabRoleRef.current === 'leader',
+              toStartOfTimeline: timelineMeta?.toStartOfTimeline,
+              removed: timelineMeta?.removed,
+              liveEvent: timelineMeta?.liveEvent,
+              isHistoricalEvent: isHistorical,
+              alreadyRead,
+            })) {
+              if (eventId && (isHistorical || alreadyRead)) {
+                notificationDedupeRef.current.markSeen(eventId)
+              }
+              return
+            }
             const prefs = notificationPrefsRef.current
             const classified = classifyMatrixNotificationEvent(event, room, latestSession.userId, {
               showMessagePreview: prefs.showMessagePreview,
@@ -1264,6 +1319,13 @@ export default function App() {
               return
             }
             if (!notificationDedupeRef.current.markSeen(classified.eventId)) return
+            coordinator?.broadcastActivityNotification({
+              eventId: classified.eventId,
+              roomId: classified.roomId,
+              title: classified.title,
+              body: classified.inAppBody,
+              kind: classified.kind,
+            })
             if (isRoomMuted(prefs, room.roomId)) {
               void postToServiceWorker({ type: 'SA_CHAT_MARK_EVENT_SEEN', eventId: classified.eventId })
               return
@@ -1316,21 +1378,51 @@ export default function App() {
             }
           }
           const attachEventLifecycle = (event: sdk.MatrixEvent, room: sdk.Room) => {
+            const eventId = event.getId?.()
+            if (!initialSyncDoneRef.current && eventId) {
+              historicalEventIdsRef.current.add(eventId)
+            }
             if (observedTimelineEvents.has(event)) return
             observedTimelineEvents.add(event)
-            event.on(matrixApi.MatrixEvents.Decrypted, () => {
-              updateRoom(room)
-              dispatchIncomingActivity(event, room)
-            })
+            if (event.isEncrypted?.() || event.getType?.() === 'm.room.encrypted') {
+              const onDecrypted = () => {
+                event.removeListener?.(matrixApi.MatrixEvents.Decrypted, onDecrypted)
+                updateRoom(room)
+                dispatchIncomingActivity(event, room)
+              }
+              event.on(matrixApi.MatrixEvents.Decrypted, onDecrypted)
+            }
             event.on(matrixApi.MatrixEvents.Replaced, () => updateRoom(room))
           }
-          const roomTimelineListener = (event: sdk.MatrixEvent, room: sdk.Room) => {
+          const roomTimelineListener = (
+            event: sdk.MatrixEvent,
+            room: sdk.Room,
+            toStartOfTimeline?: boolean,
+            removed?: boolean,
+            data?: { liveEvent?: boolean },
+          ) => {
+            if (toStartOfTimeline === true || data?.liveEvent === false) {
+              const id = event.getId?.()
+              if (id) historicalEventIdsRef.current.add(id)
+            }
             attachEventLifecycle(event, room)
-            if (matrix && room.roomId === activeRoomRef.current && event.getSender() !== latestSession.userId && (event.getType() === 'm.room.message' || event.getType() === 'm.room.encrypted')) {
+            if (
+              matrix
+              && !toStartOfTimeline
+              && !removed
+              && data?.liveEvent !== false
+              && room.roomId === activeRoomRef.current
+              && event.getSender() !== latestSession.userId
+              && (event.getType() === 'm.room.message' || event.getType() === 'm.room.encrypted')
+            ) {
               sendRoomReadReceiptIfVisible(matrix, room)
             }
             updateRoom(room)
-            dispatchIncomingActivity(event, room)
+            dispatchIncomingActivity(event, room, {
+              toStartOfTimeline,
+              removed,
+              liveEvent: data?.liveEvent,
+            })
           }
           const localEchoListener = (event: sdk.MatrixEvent, room: sdk.Room) => {
             if (!mounted || !matrix) return
@@ -2755,7 +2847,7 @@ export default function App() {
           </span>
         </button>
       )}
-      <label className="search-box"><Search size={15}/><input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Search conversations"/><kbd>⌘ K</kbd></label>
+      <label className="search-box"><Search size={15}/><input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Search conversations"/></label>
       <div className="sidebar-section-nav" role="tablist" aria-label="Workspace sections">
         <button type="button" role="tab" aria-selected={activeSection === 'chats'} className={`sidebar-nav-tab ${activeSection === 'chats' ? 'is-active' : ''}`} onClick={() => setActiveSection('chats')}><MessageCircle size={14}/><span>Chats</span></button>
         <button type="button" role="tab" aria-selected={activeSection === 'invitations'} className={`sidebar-nav-tab ${activeSection === 'invitations' ? 'is-active' : ''}`} onClick={() => { setActiveSection('invitations'); setMobileView('chat') }}><Inbox size={14}/><span>Invitations</span>{pendingInvitations.length > 0 && <span className="nav-badge" aria-label={`${pendingInvitations.length} pending invitations`}>{pendingInvitations.length}</span>}</button>

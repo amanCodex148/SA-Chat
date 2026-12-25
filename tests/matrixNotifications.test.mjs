@@ -7,11 +7,14 @@ import {
   formatTypingSummary,
   formatUnreadBadge,
   isEmojiOnlyText,
+  isEventAlreadyRead,
   isRoomMuted,
   loadNotificationPreferences,
   NotificationDeduplicator,
+  notificationDedupeStorageKey,
   pruneExpiredTypers,
   saveNotificationPreferences,
+  shouldNotifyForTimelineEvent,
   toggleRoomMuted,
   upsertTypingParticipant,
 } from '../src/matrixNotifications.ts'
@@ -310,4 +313,118 @@ test('ChatMessageRow and responsive CSS render emoji-only messages via dedicated
   assert.match(cssSrc, /\.emoji-only-glyphs[\s\S]*font-size:\s*64px/)
   assert.match(cssSrc, /\.emoji-only-glyphs[\s\S]*line-height:\s*1\.2/)
   assert.match(cssSrc, /\.emoji-only-glyphs\s*\{\s*font-size:\s*52px/)
+})
+
+test('NotificationDeduplicator persists across reloads, prunes by TTL, isolates accounts, and supports seedSeen/clear', () => {
+  const storage = createFakeStorage()
+  let now = 1_000_000
+  const keyA = notificationDedupeStorageKey(ALEX)
+  const keyB = notificationDedupeStorageKey(SAM)
+
+  const session1 = new NotificationDeduplicator({
+    maxEntries: 4,
+    ttlMs: 10_000,
+    storageKey: keyA,
+    storage,
+    now: () => now,
+  })
+  assert.equal(session1.markSeen('$old1'), true)
+  assert.equal(session1.markSeen('$old1'), false)
+  session1.seedSeen(['$hist1', '$hist2'])
+
+  // Simulate full page reload with same storage
+  const session2 = new NotificationDeduplicator({
+    maxEntries: 4,
+    ttlMs: 10_000,
+    storageKey: keyA,
+    storage,
+    now: () => now,
+  })
+  assert.equal(session2.hasSeen('$old1'), true)
+  assert.equal(session2.hasSeen('$hist1'), true)
+  assert.equal(session2.markSeen('$hist2'), false)
+
+  // Account isolation
+  const otherAccount = new NotificationDeduplicator({
+    maxEntries: 4,
+    ttlMs: 10_000,
+    storageKey: keyB,
+    storage,
+    now: () => now,
+  })
+  assert.equal(otherAccount.hasSeen('$old1'), false)
+
+  // TTL expiry allows re-notification only after retention window
+  now += 10_001
+  assert.equal(session2.hasSeen('$old1'), false)
+  assert.equal(session2.markSeen('$old1'), true)
+
+  // Clear wipes persisted state on logout
+  session2.clear()
+  const session3 = new NotificationDeduplicator({
+    maxEntries: 4,
+    ttlMs: 10_000,
+    storageKey: keyA,
+    storage,
+    now: () => now,
+  })
+  assert.equal(session3.hasSeen('$old1'), false)
+})
+
+test('isEventAlreadyRead and shouldNotifyForTimelineEvent prevent historical, backfilled, and read replays', () => {
+  const events = [
+    fakeEvent({ id: '$1', sender: ALEX, content: { msgtype: 'm.text', body: 'first' } }),
+    fakeEvent({ id: '$2', sender: ALEX, content: { msgtype: 'm.text', body: 'second (read up to here)' } }),
+    fakeEvent({ id: '$3', sender: ALEX, content: { msgtype: 'm.text', body: 'third (unread)' } }),
+  ]
+  const room = createFakeRoom('!r1:example.test', events, '$2')
+
+  assert.equal(isEventAlreadyRead(room, ME, '$1'), true)
+  assert.equal(isEventAlreadyRead(room, ME, '$2'), true)
+  assert.equal(isEventAlreadyRead(room, ME, '$3'), false)
+  assert.equal(isEventAlreadyRead(room, ME, '$unknown'), false)
+
+  // Genuinely new unread event notifies
+  assert.equal(shouldNotifyForTimelineEvent({
+    initialSyncDone: true,
+    isLeader: true,
+    toStartOfTimeline: false,
+    removed: false,
+    liveEvent: true,
+    isHistoricalEvent: false,
+    alreadyRead: false,
+  }), true)
+
+  // Suppressed cases
+  assert.equal(shouldNotifyForTimelineEvent({ initialSyncDone: false, isLeader: true }), false)
+  assert.equal(shouldNotifyForTimelineEvent({ initialSyncDone: true, isLeader: false }), false)
+  assert.equal(shouldNotifyForTimelineEvent({ initialSyncDone: true, isLeader: true, toStartOfTimeline: true }), false)
+  assert.equal(shouldNotifyForTimelineEvent({ initialSyncDone: true, isLeader: true, removed: true }), false)
+  assert.equal(shouldNotifyForTimelineEvent({ initialSyncDone: true, isLeader: true, liveEvent: false }), false)
+  assert.equal(shouldNotifyForTimelineEvent({ initialSyncDone: true, isLeader: true, isHistoricalEvent: true }), false)
+  assert.equal(shouldNotifyForTimelineEvent({ initialSyncDone: true, isLeader: true, alreadyRead: true }), false)
+})
+
+test('App.tsx, sw.js, and matrixVerification.ts enforce persistent dedupe, live-only notifications, and terminal verifier cleanup', () => {
+  const appSrc = fs.readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8')
+  const swSrc = fs.readFileSync(new URL('../public/sw.js', import.meta.url), 'utf8')
+  const verSrc = fs.readFileSync(new URL('../src/matrixVerification.ts', import.meta.url), 'utf8')
+
+  // App.tsx notification guards
+  assert.match(appSrc, /notificationDedupeStorageKey\(/)
+  assert.match(appSrc, /historicalEventIdsRef/)
+  assert.match(appSrc, /shouldNotifyForTimelineEvent\(/)
+  assert.match(appSrc, /isEventAlreadyRead\(/)
+  assert.match(appSrc, /broadcastActivityNotification\(/)
+  assert.match(appSrc, /toStartOfTimeline\?: boolean/)
+
+  // Service worker persists seen event IDs in Cache API
+  assert.match(swSrc, /SW_SEEN_EVENTS_URL/)
+  assert.match(swSrc, /persistSeenEventIds/)
+  assert.match(swSrc, /loadSeenEventIds/)
+
+  // Verification lifecycle guards
+  assert.match(verSrc, /detachVerifier\(flow\)/)
+  assert.match(verSrc, /!existingTerminal && incomingTerminal/)
+  assert.match(verSrc, /elapsedSinceRequestMs/)
 })

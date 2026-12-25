@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
+import path from 'node:path'
 import test from 'node:test'
 import { CryptoEvent } from 'matrix-js-sdk/lib/crypto-api/CryptoEvent.js'
 import { ImportRoomKeyStage } from 'matrix-js-sdk/lib/crypto-api/index.js'
@@ -815,11 +817,13 @@ test('orphaned m.megolm_backup.v1 is distinguished from absent secret in refresh
   assert.doesNotMatch(description, /new recovery key is active/i)
   assert.doesNotMatch(description, /is missing from Secret Storage/i)
 
-  // 2. Unlocking with the NEW key explains backup key is protected by the previous key (not "missing")
+  // 2. Unlocking with the non-default-mismatch key explains secret is encrypted under a non-default (previous) key (not "missing" or "new recovery key is active")
   await assert.rejects(
     () => svc.restoreWithRecoveryKey(newKey.encoded),
     (err) => {
-      assert.match(err.message, /remains protected by the previous recovery key/i)
+      assert.match(err.message, /encrypted under a non-default \(previous\) Secret Storage key/i)
+      assert.match(err.message, /decryptability is not yet verified/i)
+      assert.doesNotMatch(err.message, /new recovery key is active/i)
       assert.doesNotMatch(err.message, /is missing from Secret Storage/i)
       return true
     },
@@ -908,4 +912,14 @@ test('describeKeyBackupState respects orphaned_old_key metadata across untrusted
   const unknownUntrusted = describeKeyBackupState('untrusted', { ...base, state: 'untrusted', backupSecretState: undefined })
   assert.match(unknownUntrusted, /not trusted by your verified cross-signing identity/i)
   assert.doesNotMatch(unknownUntrusted, /non-default \(previous\) Secret Storage key/i)
+})
+
+test('EncryptionRecoveryModal Recovery Key banner uses accurate non-default key wording for orphaned_old_key', () => {
+  const modalSrc = fs.readFileSync(path.resolve('src/components/EncryptionRecoveryModal.tsx'), 'utf8')
+  const backupSrc = fs.readFileSync(path.resolve('src/matrixKeyBackup.ts'), 'utf8')
+  assert.match(modalSrc, /backupSnapshot\?\.backupSecretState === 'orphaned_old_key' && !backupSnapshot\.matchesDecryptionKey/)
+  assert.match(modalSrc, /decryption secret is encrypted under a non-default \(<strong>previous<\/strong>\) Secret Storage key/)
+  assert.match(modalSrc, /backup decryptability is not yet verified/)
+  assert.doesNotMatch(modalSrc, /Your new recovery key is active/i)
+  assert.doesNotMatch(backupSrc, /Your new recovery key is active/i)
 })

@@ -181,14 +181,20 @@ function backupStatusMessage(state: KeyBackupState): string {
 }
 
 export function describeKeyBackupState(state: KeyBackupState, snapshot?: KeyBackupSnapshot | null): string {
-  if (state === 'key_unavailable' && snapshot) {
+  if ((state === 'key_unavailable' || state === 'untrusted') && snapshot) {
     if (snapshot.backupSecretState === 'orphaned_old_key') {
-      return `Your new recovery key is active. Your existing encrypted message backup${snapshot.version ? ` v${snapshot.version}` : ''} is still present, but its decryption key remains protected by the previous recovery key. Recover it using your previous key or another trusted device.`
+      const versionLabel = snapshot.version ? ` v${snapshot.version}` : ''
+      if (state === 'untrusted') {
+        return `Encrypted message backup${versionLabel} is present on the homeserver (not yet trusted on this device), and its decryption secret is encrypted under a non-default (previous) Secret Storage key. Recover it using that previous recovery key or another trusted device; backup decryptability is not yet verified.`
+      }
+      return `Encrypted message backup${versionLabel} is present on the homeserver, and its decryption secret is encrypted under a non-default (previous) Secret Storage key. Recover it using that previous recovery key or another trusted device.`
     }
-    if (!snapshot.backupSecretStored) {
-      return `Server key backup${snapshot.version ? ` v${snapshot.version}` : ''} exists, but its decryption key (m.megolm_backup.v1) is missing from Secret Storage. Import your backup recovery key or verify from another trusted device.`
+    if (state === 'key_unavailable') {
+      if (!snapshot.backupSecretStored) {
+        return `Server key backup${snapshot.version ? ` v${snapshot.version}` : ''} exists, but its decryption key (m.megolm_backup.v1) is missing from Secret Storage. Import your backup recovery key or verify from another trusted device.`
+      }
+      return `Server key backup${snapshot.version ? ` v${snapshot.version}` : ''} is available, and Secret Storage is locked. Enter your recovery key or encryption recovery passphrase to unlock and restore it.`
     }
-    return `Server key backup${snapshot.version ? ` v${snapshot.version}` : ''} is available, and Secret Storage is locked. Enter your recovery key or encryption recovery passphrase to unlock and restore it.`
   }
   return backupStatusMessage(state)
 }

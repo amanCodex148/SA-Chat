@@ -663,19 +663,66 @@ export class MatrixVerificationService {
   async requestVerificationDM(userId: string, roomId: string) {
     this.requireSecureTransport()
     if (userId === this.ownUserId) throw new Error('Use own-device verification for another device on your account.')
-    const reqKey = `dm:${userId}:${roomId}`
+    const normalizedUserId = userId.trim()
+    if (!normalizedUserId || !normalizedUserId.startsWith('@') || !normalizedUserId.includes(':')) {
+      throw new Error('Could not verify this person because their Matrix user ID is invalid.')
+    }
+    const reqKey = `dm:${normalizedUserId}:${roomId}`
     if (this.inFlightVerificationRequests.has(reqKey)) {
       throw new Error('A verification request in this conversation is already in progress.')
     }
     this.inFlightVerificationRequests.add(reqKey)
     try {
+      this.reconcileInProgressRequests()
+      const activePeerFlow = [...this.requests.values()].find(
+        (flow) => !flow.request.isSelfVerification && flow.request.otherUserId === normalizedUserId && flow.request.pending && flow.request.timeout !== 0,
+      )
+      if (activePeerFlow) {
+        this.logDiagnostic('peer-request-blocked-duplicate', {
+          ...this.flowSummary(activePeerFlow),
+          listenerAttached: this.attached,
+        })
+        throw new Error('A verification request with this person is already in progress. Finish or cancel it before starting another.')
+      }
       const room: Room | null = this.client.getRoom(roomId)
-      if (!room || !room.hasEncryptionStateEvent() || room.getMyMembership() !== 'join' || room.getMember(userId)?.membership !== 'join') {
+      if (!room || !room.hasEncryptionStateEvent() || room.getMyMembership() !== 'join' || room.getMember(normalizedUserId)?.membership !== 'join') {
         throw new Error('Verify a person only from an encrypted room that both of you have joined.')
       }
-      const status = await this.crypto.getUserVerificationStatus(userId)
-      if (status.isCrossSigningVerified() && !status.needsUserApproval) throw new Error('This person’s current cross-signing identity is already verified.')
-      return this.createOutgoing(await this.crypto.requestVerificationDM(userId, roomId))
+      let devices: Map<string, Map<string, { deviceId: string; displayName?: string }>>
+      try {
+        devices = await this.crypto.getUserDeviceInfo([normalizedUserId], true)
+      } catch (error) {
+        this.logDiagnostic('peer-device-discovery-error', diagnosticError(error))
+        throw new Error('Could not load this person’s device keys from the homeserver. Check your connection and try again.')
+      }
+      const peerDevices = [...(devices.get(normalizedUserId)?.values() ?? [])]
+      this.logDiagnostic('peer-request-attempt', {
+        peerDeviceCount: peerDevices.length,
+        hasRoomId: Boolean(roomId),
+      })
+      if (peerDevices.length === 0) {
+        this.logDiagnostic('peer-request-error', { reason: 'no-active-peer-device' })
+        throw new Error('No active devices were found for this person. Ask them to sign in and try again.')
+      }
+      const status = await this.crypto.getUserVerificationStatus(normalizedUserId)
+      if (status.isCrossSigningVerified() && !status.needsUserApproval) {
+        throw new Error('This person’s current cross-signing identity is already verified.')
+      }
+      if (!status.known) {
+        this.logDiagnostic('peer-request-error', { reason: 'peer-identity-missing' })
+        throw new Error('This person has not set up cross-signing identity yet, so in-chat identity verification cannot start. Ask them to finish Cross-signing & recovery setup first.')
+      }
+      try {
+        const request = await this.crypto.requestVerificationDM(normalizedUserId, roomId)
+        this.logDiagnostic('peer-request-sent', this.requestSummary(request))
+        return this.createOutgoing(request)
+      } catch (error) {
+        this.logDiagnostic('peer-request-error', diagnosticError(error))
+        if (error instanceof Error && /unknown userId/i.test(error.message)) {
+          throw new Error('This person’s cross-signing identity is not available yet. Ask them to finish Cross-signing & recovery setup and try again.')
+        }
+        throw error
+      }
     } finally {
       this.inFlightVerificationRequests.delete(reqKey)
     }

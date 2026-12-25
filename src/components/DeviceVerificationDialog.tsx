@@ -60,6 +60,8 @@ type Props = {
   onSelectContact?: (userId: string) => void
   connected: boolean
   busy: boolean
+  actionError?: string | null
+  onDismissActionError?: () => void
   onClose: () => void
   onRefresh: () => void
   onOpenSecuritySetup: () => void
@@ -133,7 +135,7 @@ function roomDeviceStatusLabel(status: RoomDeviceTrustStatus) {
 
 export function DeviceVerificationDialog(props: Props) {
   const {
-    open, snapshot, roomSecuritySummary, securitySetupStatus, sessionSummary, ownUserId, peerUserId, peerRoomId, availableContacts = [], initialTab, onSelectContact, connected, busy,
+    open, snapshot, roomSecuritySummary, securitySetupStatus, sessionSummary, ownUserId, peerUserId, peerRoomId, availableContacts = [], initialTab, onSelectContact, connected, busy, actionError, onDismissActionError,
     onClose, onRefresh, onOpenSecuritySetup, onOpenRecovery, onRequestOwn, onRequestDevice, onRequestPeer,
     onRenameDevice, onRevokeDevice, onRevokeOtherDevices,
     onAccept, onReject, onStartSas, onConfirmSas, onMismatchSas, onCancel, onDismiss,
@@ -510,6 +512,17 @@ export function DeviceVerificationDialog(props: Props) {
           My devices
         </button>
       </div>
+
+      {actionError && (
+        <div className="verification-warning" role="alert" style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '0.75rem' }}>
+          <span>{actionError}</span>
+          {onDismissActionError && (
+            <button type="button" className="verification-dismiss-btn" aria-label="Dismiss verification error" onClick={onDismissActionError}>
+              <X size={14} />
+            </button>
+          )}
+        </div>
+      )}
 
       {activeTab === 'requests' && flowsSection}
 

@@ -724,7 +724,7 @@ export class MatrixKeyBackupService {
           )
           if (isOrphaned) {
             throw new Error(
-              `Your new recovery key is active. Your existing encrypted message backup v${info.version} is still present, but its decryption key remains protected by the previous recovery key. Recover it using your previous recovery key, import the backup decryption key directly, or verify from another trusted device.`,
+              `Backup v${info.version} secret is encrypted under a non-default (previous) Secret Storage key; decryptability is not yet verified. Use the previous key or a trusted device.`,
             )
           }
           throw new Error(

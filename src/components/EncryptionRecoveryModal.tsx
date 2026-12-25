@@ -801,7 +801,7 @@ export function EncryptionRecoveryModal({
           <form className="recovery-method-panel" onSubmit={(event) => void submitRecoveryKey(event)}>
             {backupSnapshot?.backupSecretState === 'orphaned_old_key' && !backupSnapshot.matchesDecryptionKey && (
               <p className="recovery-hint-note" role="note">
-                Your new recovery key is active. Your existing encrypted message backup{backupSnapshot.version ? ` v${backupSnapshot.version}` : ''} is still present, but its decryption key remains protected by the <strong>previous recovery key</strong>. Enter your previous recovery key below, import the backup decryption key directly, or verify from another trusted device.
+                Your existing encrypted message backup{backupSnapshot.version ? ` v${backupSnapshot.version}` : ''} is still present on the homeserver, and its decryption secret is encrypted under a non-default (<strong>previous</strong>) Secret Storage key. Recover it using that previous recovery key below, import the backup decryption key directly, or verify from another trusted device; backup decryptability is not yet verified.
               </p>
             )}
             <p className="verification-muted">

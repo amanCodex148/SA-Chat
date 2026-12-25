@@ -11,6 +11,7 @@ import {
   addPassphraseToExistingSecretStorage,
   findPassphraseSecretStorageKey,
   getSecretStorageKeyStore,
+  inspectSecretStorageState,
   redactRecoveryDiagnostic,
   tryUnlockSecretStorageWithRecoveryKey,
   unlockSecretStorageWithPassphrase,
@@ -18,6 +19,8 @@ import {
   type MatrixSecretStorageKeyStore,
   type PassphraseMigrationResult,
 } from './matrixSecretStorage.ts'
+
+export type BackupSecretState = 'under_default_key' | 'orphaned_old_key' | 'absent'
 
 export type KeyBackupState =
   | 'not_configured'
@@ -40,6 +43,9 @@ export type KeyBackupSnapshot = {
   secretStorageReady: boolean
   secretStorageUnlocked?: boolean
   backupSecretStored: boolean
+  backupSecretState?: BackupSecretState
+  backupSecretKeyIds?: string[]
+  defaultSecretStorageKeyId?: string | null
   passphraseConfigured: boolean
   lastSyncedAt: number | null
   lastRecoveredAt?: number | null
@@ -176,6 +182,9 @@ function backupStatusMessage(state: KeyBackupState): string {
 
 export function describeKeyBackupState(state: KeyBackupState, snapshot?: KeyBackupSnapshot | null): string {
   if (state === 'key_unavailable' && snapshot) {
+    if (snapshot.backupSecretState === 'orphaned_old_key') {
+      return `Your new recovery key is active. Your existing encrypted message backup${snapshot.version ? ` v${snapshot.version}` : ''} is still present, but its decryption key remains protected by the previous recovery key. Recover it using your previous key or another trusted device.`
+    }
     if (!snapshot.backupSecretStored) {
       return `Server key backup${snapshot.version ? ` v${snapshot.version}` : ''} exists, but its decryption key (m.megolm_backup.v1) is missing from Secret Storage. Import your backup recovery key or verify from another trusted device.`
     }
@@ -423,7 +432,7 @@ export class MatrixKeyBackupService {
         }
       }
 
-      const [activeVersion, secretStorageReady, backupSecretStoredMap, passphraseKey, localCount, storedPrivateKey] = await Promise.all([
+      const [activeVersion, secretStorageReady, backupSecretStoredMap, passphraseKey, localCount, storedPrivateKey, ssssInspection] = await Promise.all([
         crypto.getActiveSessionBackupVersion().catch(() => null),
         crypto.isSecretStorageReady().catch(() => false),
         this.client.secretStorage.isStored('m.megolm_backup.v1').catch(() => null),
@@ -432,7 +441,17 @@ export class MatrixKeyBackupService {
         typeof crypto.getSessionBackupPrivateKey === 'function'
           ? crypto.getSessionBackupPrivateKey().catch(() => null)
           : Promise.resolve(null),
+        inspectSecretStorageState(this.client).catch(() => null),
       ])
+
+      const defaultKeyId = ssssInspection?.defaultKeyId ?? null
+      const backupSecretKeyIds = backupSecretStoredMap ? Object.keys(backupSecretStoredMap) : []
+      const hasBackupSecretUnderDefault = Boolean(defaultKeyId && backupSecretKeyIds.includes(defaultKeyId))
+      const backupSecretState: BackupSecretState = hasBackupSecretUnderDefault
+        ? 'under_default_key'
+        : backupSecretKeyIds.length > 0
+          ? (defaultKeyId ? 'orphaned_old_key' : 'under_default_key')
+          : 'absent'
 
       const hasKeyLocally = matchesDecryptionKey || Boolean(storedPrivateKey && trusted)
       let state: KeyBackupState
@@ -468,7 +487,10 @@ export class MatrixKeyBackupService {
         remainingToUpload: this.snapshot.remainingToUpload,
         secretStorageReady,
         secretStorageUnlocked: this.keyStore.hasCachedKey(),
-        backupSecretStored: Boolean(backupSecretStoredMap && Object.keys(backupSecretStoredMap).length > 0),
+        backupSecretStored: backupSecretState === 'under_default_key',
+        backupSecretState,
+        backupSecretKeyIds,
+        defaultSecretStorageKeyId: defaultKeyId,
         passphraseConfigured: Boolean(passphraseKey),
         lastSyncedAt: syncedNow,
         lastRecoveredAt: this.snapshot.lastRecoveredAt ?? null,
@@ -669,9 +691,16 @@ export class MatrixKeyBackupService {
           const secretValue = await this.client.secretStorage.get('m.megolm_backup.v1').catch(() => null)
           if (typeof secretValue === 'string' && secretValue.length > 0) {
             await crypto.loadSessionBackupPrivateKeyFromSecretStorage()
+            const trust = await crypto.isKeyBackupTrusted(info)
+            if (!trust.matchesDecryptionKey) {
+              throw new Error(
+                `Secret Storage unlocked, but the stored backup key does not match active backup v${info.version}. Import the matching backup decryption key or verify from another trusted device.`,
+              )
+            }
             return
           }
-          // Secret Storage unlocked, but m.megolm_backup.v1 is missing or encrypted under another key: check direct backup key.
+          // Secret Storage unlocked, but m.megolm_backup.v1 is either encrypted under an orphaned
+          // previous key ID or genuinely absent. Check whether the entered key is the direct backup key.
           if (typeof crypto.storeSessionBackupPrivateKey === 'function') {
             await crypto.storeSessionBackupPrivateKey(decoded, info.version)
             const trust = await crypto.isKeyBackupTrusted(info)
@@ -679,6 +708,18 @@ export class MatrixKeyBackupService {
               await this.healBackupSecretInStorage(decoded)
               return
             }
+          }
+          const inspection = await inspectSecretStorageState(this.client).catch(() => null)
+          const backupKeyIds = inspection?.secretKeyIds['m.megolm_backup.v1'] ?? []
+          const isOrphaned = Boolean(
+            inspection?.defaultKeyId
+            && backupKeyIds.length > 0
+            && !backupKeyIds.includes(inspection.defaultKeyId),
+          )
+          if (isOrphaned) {
+            throw new Error(
+              `Your new recovery key is active. Your existing encrypted message backup v${info.version} is still present, but its decryption key remains protected by the previous recovery key. Recover it using your previous recovery key, import the backup decryption key directly, or verify from another trusted device.`,
+            )
           }
           throw new Error(
             `Secret Storage unlocked, but backup v${info.version} decryption key (m.megolm_backup.v1) is missing from Secret Storage. Import the backup recovery key directly or verify from another trusted device.`,
@@ -706,6 +747,12 @@ export class MatrixKeyBackupService {
   private async healBackupSecretInStorage(rawBackupKey: Uint8Array): Promise<void> {
     if (typeof this.client.secretStorage?.store !== 'function') return
     try {
+      const inspection = await inspectSecretStorageState(this.client).catch(() => null)
+      const defaultKeyId = inspection?.defaultKeyId ?? null
+      // Only repair m.megolm_backup.v1 when the exact active default key is cached and
+      // doing so will not silently drop a PBKDF2 passphrase key ID.
+      if (!defaultKeyId || !this.keyStore.hasCachedKey(defaultKeyId)) return
+      if (inspection && inspection.activePassphraseKeyIds.length > 0) return
       let bin = ''
       for (let i = 0; i < rawBackupKey.length; i += 1) {
         bin += String.fromCharCode(rawBackupKey[i]!)

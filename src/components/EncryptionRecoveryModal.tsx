@@ -668,7 +668,13 @@ export function EncryptionRecoveryModal({
               </div>
               <div>
                 <span>Backup key stored</span>
-                <strong>{backupSnapshot.backupSecretStored ? 'In Secret Storage' : 'Missing'}</strong>
+                <strong>
+                  {backupSnapshot.backupSecretState === 'orphaned_old_key'
+                    ? 'Protected by previous key'
+                    : backupSnapshot.backupSecretStored
+                      ? 'In Secret Storage'
+                      : 'Missing'}
+                </strong>
               </div>
               <div>
                 <span>Recovery passphrase</span>
@@ -793,6 +799,11 @@ export function EncryptionRecoveryModal({
 
         {activeTab === 'recovery_key' && (
           <form className="recovery-method-panel" onSubmit={(event) => void submitRecoveryKey(event)}>
+            {backupSnapshot?.backupSecretState === 'orphaned_old_key' && !backupSnapshot.matchesDecryptionKey && (
+              <p className="recovery-hint-note" role="note">
+                Your new recovery key is active. Your existing encrypted message backup{backupSnapshot.version ? ` v${backupSnapshot.version}` : ''} is still present, but its decryption key remains protected by the <strong>previous recovery key</strong>. Enter your previous recovery key below, import the backup decryption key directly, or verify from another trusted device.
+              </p>
+            )}
             <p className="verification-muted">
               Enter your Matrix Security Key to unlock Secret Storage, restore your cross-signing trust, and decrypt historical conversations from your encrypted server backup.
             </p>

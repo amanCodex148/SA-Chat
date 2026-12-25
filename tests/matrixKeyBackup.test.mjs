@@ -762,3 +762,103 @@ test('P3.1-3: addPassphraseToExistingSecretStorage redacts secret-bearing detail
     },
   )
 })
+
+test('orphaned m.megolm_backup.v1 is distinguished from absent secret in refreshStatus, describeKeyBackupState, and restoreWithRecoveryKey', async () => {
+  const oldKey = createRandomKeyMaterial()
+  const newKey = createRandomKeyMaterial()
+  const keyInfoOld = { algorithm: 'm.secret_storage.v1.aes-hmac-sha2', iv: 'iv-old', mac: 'mac-old' }
+  const keyInfoNew = { algorithm: 'm.secret_storage.v1.aes-hmac-sha2', iv: 'iv-new', mac: 'mac-new' }
+  let deletedVersions = 0
+  let resetBackups = 0
+
+  const harness = createFakeSecretStorageClient({
+    initialKeys: new Map([
+      ['new-default-key', { raw: newKey.raw, info: keyInfoNew }],
+      ['old-orphaned-key', { raw: oldKey.raw, info: keyInfoOld }],
+    ]),
+    defaultKeyId: 'new-default-key',
+    secrets: new Map([
+      ['m.megolm_backup.v1', 'fake-backup-secret-b64'],
+    ]),
+    secretKeyMap: new Map([
+      ['m.megolm_backup.v1', ['old-orphaned-key']],
+    ]),
+    backupInfo: { version: '1', count: 5 },
+  })
+  // Override get() to mimic real Matrix SDK: cannot decrypt old-orphaned-key secret with new-default-key cached
+  harness.client.secretStorage.get = async (name) => {
+    if (name === 'm.megolm_backup.v1' && !harness.keyStore.hasCachedKey('old-orphaned-key')) {
+      throw new Error('Cannot decrypt secret encrypted under old-orphaned-key')
+    }
+    return 'fake-backup-secret-b64'
+  }
+  const crypto = harness.client.getCrypto()
+  crypto.getActiveSessionBackupVersion = async () => '1'
+  crypto.isSecretStorageReady = async () => false
+  crypto.isKeyBackupTrusted = async () => ({ trusted: true, matchesDecryptionKey: false })
+  crypto.loadSessionBackupPrivateKeyFromSecretStorage = async () => undefined
+  crypto.storeSessionBackupPrivateKey = async () => undefined
+  crypto.deleteKeyBackupVersion = async () => { deletedVersions += 1 }
+  crypto.resetKeyBackup = async () => { resetBackups += 1 }
+
+  const svc = new MatrixKeyBackupService(harness.client, '@alice:example.org', {
+    keyStore: harness.keyStore,
+  })
+
+  // 1. Status detects orphaned_old_key instead of claiming "missing"
+  const snap = await svc.refreshStatus({ forceServerCheck: true, silentCacheUnlock: true })
+  assert.equal(snap.backupSecretState, 'orphaned_old_key')
+  assert.equal(snap.backupSecretStored, false)
+  assert.deepEqual(snap.backupSecretKeyIds, ['old-orphaned-key'])
+  const description = describeKeyBackupState(snap.state, snap)
+  assert.match(description, /remains protected by the previous recovery key/i)
+  assert.doesNotMatch(description, /is missing from Secret Storage/i)
+
+  // 2. Unlocking with the NEW key explains backup key is protected by the previous key (not "missing")
+  await assert.rejects(
+    () => svc.restoreWithRecoveryKey(newKey.encoded),
+    (err) => {
+      assert.match(err.message, /remains protected by the previous recovery key/i)
+      assert.doesNotMatch(err.message, /is missing from Secret Storage/i)
+      return true
+    },
+  )
+
+  // 3. Mismatched stored backup key must be rejected when unlocking with OLD key
+  await assert.rejects(
+    () => svc.restoreWithRecoveryKey(oldKey.encoded),
+    /does not match/i,
+  )
+
+  // 4. Matching backup key succeeds and never deletes or resets backup versions
+  crypto.isKeyBackupTrusted = async () => ({ trusted: true, matchesDecryptionKey: true })
+  crypto.restoreKeyBackup = async () => ({ total: 5, imported: 5 })
+  const restored = await svc.restoreWithRecoveryKey(oldKey.encoded)
+  assert.equal(restored.stage, 'done')
+  assert.equal(deletedVersions, 0)
+  assert.equal(resetBackups, 0)
+})
+
+test('genuinely absent m.megolm_backup.v1 reports absent state and missing wording', async () => {
+  const newKey = createRandomKeyMaterial()
+  const keyInfoNew = { algorithm: 'm.secret_storage.v1.aes-hmac-sha2', iv: 'iv-new', mac: 'mac-new' }
+  const harness = createFakeSecretStorageClient({
+    initialKeys: new Map([['new-default-key', { raw: newKey.raw, info: keyInfoNew }]]),
+    defaultKeyId: 'new-default-key',
+    secrets: new Map(),
+    secretKeyMap: new Map(),
+    backupInfo: { version: '1', count: 3 },
+  })
+  const crypto = harness.client.getCrypto()
+  crypto.getActiveSessionBackupVersion = async () => '1'
+  crypto.isSecretStorageReady = async () => false
+  crypto.isKeyBackupTrusted = async () => ({ trusted: true, matchesDecryptionKey: false })
+
+  const svc = new MatrixKeyBackupService(harness.client, '@alice:example.org', {
+    keyStore: harness.keyStore,
+  })
+  const snap = await svc.refreshStatus({ forceServerCheck: true, silentCacheUnlock: true })
+  assert.equal(snap.backupSecretState, 'absent')
+  assert.equal(snap.backupSecretStored, false)
+  assert.match(describeKeyBackupState(snap.state, snap), /is missing from Secret Storage/i)
+})

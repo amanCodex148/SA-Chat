@@ -1052,7 +1052,20 @@ export default function App() {
           verificationService.start()
           const secretStorageKeyStore = getSecretStorageKeyStore(connectedMatrix)
           if (!secretStorageKeyStore) throw new Error('Secret Storage callbacks are unavailable for this Matrix session.')
-          const securitySetup = new MatrixSecuritySetup(connectedMatrix, latestSession.userId, secretStorageKeyStore, () => window.isSecureContext)
+          const securitySetup: MatrixSecuritySetup = new MatrixSecuritySetup(
+            connectedMatrix,
+            latestSession.userId,
+            secretStorageKeyStore,
+            () => window.isSecureContext,
+            {
+              sessionGuard: (): boolean =>
+                mounted
+                && !sessionEnded
+                && !loggingOutRef.current
+                && securitySetupRef.current === securitySetup
+                && sessionRef.current?.userId === latestSession.userId,
+            },
+          )
           securitySetupRef.current = securitySetup
           keyBackupService = new MatrixKeyBackupService(connectedMatrix, latestSession.userId, {
             keyStore: secretStorageKeyStore,
@@ -3101,6 +3114,54 @@ export default function App() {
         await svc.addRecoveryPassphraseToAccount(existingKey, newPass)
         await refreshSecuritySetupStatus()
         notify('Added encryption recovery passphrase while keeping existing keys active.')
+      }}
+      securitySetupStatus={securitySetupStatus}
+      otherTrustedDeviceCount={
+        verificationSnapshot.users
+          .find((entry) => entry.userId === session?.userId)
+          ?.devices.filter((device) => !device.isCurrent && device.trust === 'verified').length ?? 0
+      }
+      onReplaceRecoveryKey={async (prompts) => {
+        const setup = securitySetupRef.current
+        const originUserId = sessionRef.current?.userId ?? null
+        if (!setup || !originUserId) throw new Error('Matrix security setup is not connected.')
+        const status = await setup.replaceRecoveryKey(prompts)
+        if (securitySetupRef.current !== setup || sessionRef.current?.userId !== originUserId || loggingOutRef.current) {
+          throw new Error('The active Matrix session changed before recovery status could be refreshed.')
+        }
+        setSecuritySetupStatus(status)
+        await keyBackupServiceRef.current?.refreshStatus({ forceServerCheck: true, silentCacheUnlock: true }).catch(() => undefined)
+        await verificationServiceRef.current?.refreshDevices()
+        if (securitySetupRef.current === setup && sessionRef.current?.userId === originUserId && !loggingOutRef.current) {
+          notify('Recovery key replaced and verified.')
+        }
+        return status
+      }}
+      onResetLostRecoveryKey={async (prompts) => {
+        const setup = securitySetupRef.current
+        const originUserId = sessionRef.current?.userId ?? null
+        if (!setup || !originUserId) throw new Error('Matrix security setup is not connected.')
+        const result = await setup.resetLostRecoveryKey(prompts)
+        if (securitySetupRef.current !== setup || sessionRef.current?.userId !== originUserId || loggingOutRef.current) {
+          throw new Error('The active Matrix session changed before recovery status could be refreshed.')
+        }
+        setSecuritySetupStatus(result.status)
+        await keyBackupServiceRef.current?.refreshStatus({ forceServerCheck: true, silentCacheUnlock: true }).catch(() => undefined)
+        await verificationServiceRef.current?.refreshDevices()
+        return result
+      }}
+      onReplaceKeyBackupDestructively={async (prompts) => {
+        const setup = securitySetupRef.current
+        const originUserId = sessionRef.current?.userId ?? null
+        if (!setup || !originUserId) throw new Error('Matrix security setup is not connected.')
+        const result = await setup.replaceKeyBackupDestructively(prompts)
+        if (securitySetupRef.current !== setup || sessionRef.current?.userId !== originUserId || loggingOutRef.current) {
+          throw new Error('The active Matrix session changed before backup status could be refreshed.')
+        }
+        setSecuritySetupStatus(result.status)
+        await keyBackupServiceRef.current?.refreshStatus({ forceServerCheck: true, silentCacheUnlock: true }).catch(() => undefined)
+        await verificationServiceRef.current?.refreshDevices()
+        return result
       }}
       onOpenVerification={() => {
         setShowKeyRecovery(false)

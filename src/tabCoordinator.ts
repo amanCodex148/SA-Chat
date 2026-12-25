@@ -7,6 +7,7 @@ export const LEGACY_DEVICE_KEY = 'sa-chat.device-id'
 export const SESSION_BROADCAST_CHANNEL = 'sa-chat.session-sync'
 const CLIENT_LOCK_PREFIX = 'sa-chat:client:'
 const REFRESH_LOCK_PREFIX = 'sa-chat:refresh:'
+const RECOVERY_LOCK_PREFIX = 'sa-chat:recovery:'
 const FALLBACK_LEASE_PREFIX = 'sa-chat.tab-lease.'
 const FALLBACK_LEASE_TTL_MS = 6_000
 const FALLBACK_HEARTBEAT_MS = 2_000
@@ -953,6 +954,146 @@ export class MatrixTabCoordinator {
     }
     if (msg.type === 'activity-notification' && msg.notification) {
       this.callbacks.onActivityNotification?.(msg.notification)
+    }
+  }
+}
+
+export type AccountRecoveryLockIdentity = {
+  homeserver: string
+  userId: string
+}
+
+export type AccountRecoveryLockOptions = {
+  locks?: LockLike | null
+  localStorage?: StorageLike | null
+  tabId?: string
+  leaseTtlMs?: number
+  now?: () => number
+}
+
+function accountRecoveryLockKey(identity: AccountRecoveryLockIdentity): string {
+  const normalized = `${identity.homeserver.replace(/\/$/, '').toLowerCase()}|${identity.userId.toLowerCase()}`
+  return `${RECOVERY_LOCK_PREFIX}${normalized.replace(/[^a-zA-Z0-9_|-]/g, '_')}`
+}
+
+/**
+ * Acquire an exclusive, fail-fast per-account browser lock for Secret Storage recovery
+ * key replacement/reset operations. Uses Web Locks (`ifAvailable: true`) when available,
+ * falling back to an owner-checked localStorage lease with periodic renewal.
+ *
+ * IMPORTANT: A browser lease coordinates tabs in the same browser profile only. It does
+ * NOT provide a transactional or compare-and-swap guarantee across Matrix homeserver writes
+ * or across separate devices.
+ */
+export async function withAccountRecoveryLock<T>(
+  identity: AccountRecoveryLockIdentity,
+  operation: (assertLeaseHeld: () => void) => Promise<T>,
+  options: AccountRecoveryLockOptions = {},
+): Promise<T> {
+  const locks = options.locks !== undefined ? options.locks : defaultLocks()
+  const storage = options.localStorage !== undefined ? options.localStorage : defaultLocalStorage()
+  const tabId = options.tabId ?? createRandomHex(8)
+  const leaseTtlMs = options.leaseTtlMs ?? 30_000
+  const now = options.now ?? (() => Date.now())
+  const lockKey = accountRecoveryLockKey(identity)
+
+  if (locks) {
+    return await locks.request(
+      lockKey,
+      { mode: 'exclusive', ifAvailable: true },
+      async (lock) => {
+        if (!lock) {
+          throw new Error('Another browser tab is already managing recovery keys for this account. Wait for it to finish and refresh before retrying.')
+        }
+        return await operation(() => undefined)
+      },
+    )
+  }
+
+  if (!storage) {
+    return await operation(() => undefined)
+  }
+
+  const readOwner = (): { tabId?: string; expiresAt?: number } | null => {
+    try {
+      const raw = storage.getItem(lockKey)
+      if (!raw) return null
+      return JSON.parse(raw) as { tabId?: string; expiresAt?: number }
+    } catch {
+      return null
+    }
+  }
+
+  const current = readOwner()
+  const currentTime = now()
+  if (current?.tabId && current.tabId !== tabId && typeof current.expiresAt === 'number' && current.expiresAt > currentTime) {
+    throw new Error('Another browser tab is already managing recovery keys for this account. Wait for it to finish and refresh before retrying.')
+  }
+
+  storage.setItem(lockKey, JSON.stringify({ tabId, expiresAt: currentTime + leaseTtlMs }))
+  const confirmed = readOwner()
+  if (confirmed?.tabId !== tabId) {
+    throw new Error('Could not acquire the exclusive recovery lock because another tab claimed it.')
+  }
+
+  const renewIntervalMs = Math.max(15, Math.floor(leaseTtlMs / 4))
+  let leaseLost = false
+  let renewTimer: ReturnType<typeof setInterval> | null = setInterval(() => {
+    const owner = readOwner()
+    if (!owner || owner.tabId !== tabId) {
+      leaseLost = true
+      if (renewTimer !== null) {
+        clearInterval(renewTimer)
+        renewTimer = null
+      }
+      return
+    }
+    try {
+      storage.setItem(lockKey, JSON.stringify({ tabId, expiresAt: now() + leaseTtlMs }))
+      if (readOwner()?.tabId !== tabId) {
+        leaseLost = true
+        if (renewTimer !== null) {
+          clearInterval(renewTimer)
+          renewTimer = null
+        }
+      }
+    } catch {
+      leaseLost = true
+    }
+  }, renewIntervalMs)
+
+  /**
+   * Synchronously verify this tab still owns the fallback storage lease before starting
+   * another server mutation. Note: already-dispatched SDK network requests cannot be
+   * cancelled by a browser lease.
+   */
+  const assertLeaseHeld = (): void => {
+    const owner = readOwner()
+    if (leaseLost || !owner || owner.tabId !== tabId) {
+      leaseLost = true
+      if (renewTimer !== null) {
+        clearInterval(renewTimer)
+        renewTimer = null
+      }
+      throw new Error('Lost the exclusive recovery lock. Aborting before the next server mutation; refresh and verify account status before retrying.')
+    }
+  }
+
+  try {
+    assertLeaseHeld()
+    return await operation(assertLeaseHeld)
+  } finally {
+    if (renewTimer !== null) {
+      clearInterval(renewTimer)
+      renewTimer = null
+    }
+    const owner = readOwner()
+    if (owner?.tabId === tabId) {
+      try {
+        storage.removeItem(lockKey)
+      } catch {
+        // Ignore storage cleanup errors.
+      }
     }
   }
 }

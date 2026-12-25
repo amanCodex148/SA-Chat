@@ -89,9 +89,104 @@ export class MatrixSecretStorageKeyStore {
 
 export type RecoveryKeyAttemptPrompt = (secretName: string, errorMessage?: string) => Promise<string | null>
 
+export type SecretStorageInspection = {
+  defaultKeyId: string | null
+  defaultKeyHasPassphrase: boolean
+  secretKeyIds: Record<string, string[]>
+  activePassphraseKeyIds: string[]
+  orphanedKeyIds: string[]
+  hasMultipleKeyIds: boolean
+}
+
+const INSPECTED_SECRETS = [
+  'm.cross_signing.master',
+  'm.cross_signing.self_signing',
+  'm.cross_signing.user_signing',
+  'm.megolm_backup.v1',
+] as const
+
 /**
- * Prompt for and validate the default Matrix Secret Storage recovery key, retrying on
+ * Inspect live homeserver Secret Storage account data for the active default key ID,
+ * exact key IDs encrypting core secrets, active passphrase key metadata, and orphaned key IDs.
+ * Never returns or logs key material.
+ */
+export async function inspectSecretStorageState(
+  client: MatrixClient,
+): Promise<SecretStorageInspection> {
+  const defaultTuple = await client.secretStorage?.getKey?.().catch(() => null) ?? null
+  const defaultKeyId = defaultTuple ? defaultTuple[0] : null
+  const defaultKeyHasPassphrase = Boolean(
+    defaultTuple && isValidPassphraseInfo(defaultTuple[1]?.passphrase),
+  )
+
+  const secretKeyIds: Record<string, string[]> = {}
+  const activePassphraseKeyIds = new Set<string>()
+  const orphanedKeyIds = new Set<string>()
+  const allSeenKeyIds = new Set<string>()
+
+  if (defaultKeyId) {
+    allSeenKeyIds.add(defaultKeyId)
+    if (defaultKeyHasPassphrase) activePassphraseKeyIds.add(defaultKeyId)
+  }
+
+  for (const secretName of INSPECTED_SECRETS) {
+    const storedMap = typeof client.secretStorage?.isStored === 'function'
+      ? await client.secretStorage.isStored(secretName).catch(() => null)
+      : null
+    const keyIds = storedMap ? Object.keys(storedMap) : []
+    secretKeyIds[secretName] = keyIds
+    for (const keyId of keyIds) {
+      allSeenKeyIds.add(keyId)
+      const info = storedMap?.[keyId]
+      if (info && isValidPassphraseInfo(info.passphrase)) {
+        activePassphraseKeyIds.add(keyId)
+      }
+      if (defaultKeyId && keyId !== defaultKeyId) {
+        orphanedKeyIds.add(keyId)
+      }
+    }
+  }
+
+  return {
+    defaultKeyId,
+    defaultKeyHasPassphrase,
+    secretKeyIds,
+    activePassphraseKeyIds: Array.from(activePassphraseKeyIds),
+    orphanedKeyIds: Array.from(orphanedKeyIds),
+    hasMultipleKeyIds: allSeenKeyIds.size > 1,
+  }
+}
+
+/**
+ * Verify that a specific secret is encrypted under the given Secret Storage key ID
+ * with valid ciphertext metadata and a matching supported key description.
+ */
+export async function isSecretEncryptedWithKey(
+  client: MatrixClient,
+  secretName: string,
+  keyId: string | null,
+): Promise<boolean> {
+  if (!keyId || typeof client.secretStorage?.isStored !== 'function') return false
+  const storedMap = await client.secretStorage.isStored(secretName as typeof INSPECTED_SECRETS[number]).catch(() => null)
+  return Boolean(storedMap && Object.hasOwn(storedMap, keyId))
+}
+
+/**
+ * Collect all known Secret Storage key descriptions (default plus keys referenced by
+ * cross-signing or backup secrets).
+ */
+export async function collectSecretStorageKeyCandidates(
+  client: MatrixClient,
+): Promise<Record<string, SecretStorageKeyDescription>> {
+  const candidates = await collectAllSecretStorageKeys(client)
+  return Object.fromEntries(candidates.entries())
+}
+
+/**
+ * Prompt for and validate a Matrix Secret Storage recovery key, retrying on
  * invalid format or mismatched key up to `maxAttempts` times without replacing or logging secrets.
+ * By default checks the account's default key; when `allowNonDefaultKeys` is enabled, also
+ * accepts any verified key present in `requestedKeys`.
  */
 export async function unlockSecretStorageWithRecoveryPrompt(
   client: MatrixClient,
@@ -99,22 +194,36 @@ export async function unlockSecretStorageWithRecoveryPrompt(
   requestedKeys: Record<string, SecretStorageKeyDescription>,
   secretName: string,
   requestRecoveryKey: RecoveryKeyAttemptPrompt,
-  options: { maxAttempts?: number } = {},
+  options: { maxAttempts?: number; allowNonDefaultKeys?: boolean } = {},
 ): Promise<[string, Uint8Array<ArrayBuffer>] | null> {
   const maxAttempts = options.maxAttempts ?? 1
+  const allowNonDefaultKeys = options.allowNonDefaultKeys ?? false
   let attemptError: string | undefined
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const input = await requestRecoveryKey(secretName, attemptError)
     if (!input) return null
 
+    const candidateEntries: Array<[string, SecretStorageKeyDescription]> = []
     const defaultKey = await client.secretStorage.getKey()
-    if (!defaultKey) {
-      throw new Error('This account has no default Secret Storage key.')
-    }
-    const [keyId, keyInfo] = defaultKey
-    if (!Object.hasOwn(requestedKeys, keyId)) {
+    if (defaultKey && Object.hasOwn(requestedKeys, defaultKey[0])) {
+      candidateEntries.push(defaultKey)
+    } else if (!allowNonDefaultKeys) {
+      if (!defaultKey) {
+        throw new Error('This account has no default Secret Storage key.')
+      }
       throw new Error('The account default recovery key was not requested by Matrix Secret Storage.')
+    }
+
+    if (allowNonDefaultKeys) {
+      for (const [keyId, keyInfo] of Object.entries(requestedKeys)) {
+        if (!defaultKey || keyId !== defaultKey[0]) {
+          candidateEntries.push([keyId, keyInfo])
+        }
+      }
+      if (candidateEntries.length === 0) {
+        throw new Error('No matching Secret Storage keys are available to unlock.')
+      }
     }
 
     let decoded: Uint8Array<ArrayBuffer>
@@ -128,14 +237,21 @@ export async function unlockSecretStorageWithRecoveryPrompt(
     }
 
     try {
-      if (!await client.secretStorage.checkKey(decoded, keyInfo)) {
+      let matched: [string, SecretStorageKeyDescription] | null = null
+      for (const [keyId, keyInfo] of candidateEntries) {
+        if (await client.secretStorage.checkKey(decoded, keyInfo)) {
+          matched = [keyId, keyInfo]
+          break
+        }
+      }
+      if (!matched) {
         const error = new Error('That recovery key is incorrect.')
         if (attempt + 1 >= maxAttempts) throw error
         attemptError = error.message
         continue
       }
-      keyStore.cacheSecretStorageKey(keyId, keyInfo, decoded)
-      return [keyId, decoded.slice()]
+      keyStore.cacheSecretStorageKey(matched[0], matched[1], decoded)
+      return [matched[0], decoded.slice()]
     } finally {
       decoded.fill(0)
     }

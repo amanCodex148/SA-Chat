@@ -154,8 +154,18 @@ End-to-end encryption ensures that the homeserver cannot read message plaintext.
 ### Server-Visible Metadata
 Synapse and network infrastructure can still observe Matrix user IDs, room membership, event timestamps, message/attachment sizes, device lists, and client network metadata (such as IP addresses).
 
+### Recovery Key Management
+Located under **Account / Settings → Encryption & Chat Recovery → Replace / Reset Recovery Key**.
+
+- **Replace recovery key** (requires unlocked Secret Storage, all 3 cross-signing private keys cached locally, and a matching local backup key when a backup exists): rotates the default Secret Storage key while preserving cross-signing identity, device trust, and the existing encrypted backup version. Accounts with PBKDF2 passphrase recovery are warned and require explicit opt-in before rotating with a single random key.
+- **Reset Secret Storage access (lost recovery key):** installs a new default Secret Storage key without deleting existing server backups or replacing cross-signing identity. On a **locked** device without cached cross-signing/backup private keys, existing encrypted secrets remain under the previous key ID and SA Chat honestly reports `new_key_installed_old_secrets_preserved` (Secret Storage, cross-signing, and backup remain not ready until recovered with the previous key or a trusted device).
+- **Replace encrypted server backup (separate destructive flow):** requires explicit confirmation (`DELETE BACKUP`), the exact active default Secret Storage key unlocked in memory, and an additional cross-signing acknowledgement on locked devices.
+  > **Warning:** In `matrix-js-sdk@45.2.0`, `crypto.resetKeyBackup()` calls `deleteAllKeyBackupVersions()` **before** creating a new backup version. All previous server backup versions are permanently deleted and cannot be recovered if replacement fails.
+- **Handling & safe storage:** store recovery keys in a password manager. Keys are never sent to SA Chat backend servers or saved to `localStorage`/`sessionStorage`. React state references are cleared on close/unmount, though JavaScript strings cannot be guaranteed zeroed in memory, and OS clipboard history may retain a copied key even with the best-effort 60-second conditional clear.
+
 ### Known Limitations
 - SA Chat has **not** undergone an independent third-party security audit or formal verification.
+- Matrix homeserver account-data writes are non-transactional (no server-side rollback or compare-and-swap). If a recovery operation fails after mutation starts, keep **both** the previous and newly displayed recovery keys and inspect status before retrying.
 - Live two-device Matrix SAS verification across independent pilot accounts and browsers is still pending final manual confirmation.
 - An upstream `matrix-js-sdk@45.2.0` tie-breaking edge case exists when both devices start SAS simultaneously (`RustSASVerifier.replaceInner`).
 - Password-reset and external identity-provider recovery flows are not configured; losing both all verified devices and the recovery key can permanently prevent decrypting historical messages.

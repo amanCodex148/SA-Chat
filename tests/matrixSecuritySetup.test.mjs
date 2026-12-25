@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
+import path from 'node:path'
 import test from 'node:test'
 import { encodeRecoveryKey } from 'matrix-js-sdk/lib/crypto-api/recovery-key.js'
 import { MatrixVerificationService } from '../src/matrixVerification.ts'
-import { MatrixSecuritySetup } from '../src/matrixSecuritySetup.ts'
+import { MatrixSecuritySetup, RecoveryOperationError } from '../src/matrixSecuritySetup.ts'
 import { MatrixSecretStorageKeyStore } from '../src/matrixSecretStorage.ts'
+import { withAccountRecoveryLock } from '../src/tabCoordinator.ts'
 
 const userId = '@alice:example.test'
 const keyId = 'default-key-id'
@@ -285,4 +288,847 @@ test('P2-3: MatrixSecuritySetup fails closed when getKeyBackupInfo throws instea
     /Could not verify whether an encrypted key backup already exists/i,
   )
   assert.equal(bootstrapCalls, 0)
+})
+
+test('replaceRecoveryKey rotates Secret Storage key while preserving cross-signing and existing backup', async () => {
+  const newKeyId = 'new-key-id'
+  const newKeyBytes = Uint8Array.from({ length: 32 }, (_, index) => index + 40)
+  const newEncodedKey = encodeRecoveryKey(newKeyBytes)
+  const secretKeyMap = {
+    'm.cross_signing.master': { [keyId]: keyInfo },
+    'm.cross_signing.self_signing': { [keyId]: keyInfo },
+    'm.cross_signing.user_signing': { [keyId]: keyInfo },
+    'm.megolm_backup.v1': { [keyId]: keyInfo },
+  }
+  let currentDefaultKeyId = keyId
+  const h = createHarness({
+    identityExists: true,
+    publicKeysOnDevice: true,
+    crossSigningReady: true,
+    secretStorageReady: true,
+    privateKeysInSecretStorage: true,
+    privateKeysCachedLocally: { ...cachedKeys },
+    keyPresent: true,
+  })
+  h.store.cacheSecretStorageKey(keyId, keyInfo, privateKey)
+  h.client.secretStorage.getKey = async (requestedId) => {
+    const id = requestedId ?? currentDefaultKeyId
+    if (id === keyId || id === newKeyId) return [id, keyInfo]
+    return null
+  }
+  h.crypto.getSecretStorageStatus = async () => ({
+    ready: h.state.secretStorageReady,
+    defaultKeyId: currentDefaultKeyId,
+    secretStorageKeyValidityMap: {},
+  })
+  h.client.secretStorage.isStored = async (secretName) => secretKeyMap[secretName] ?? null
+  h.crypto.getKeyBackupInfo = async () => ({ version: '3', algorithm: 'm.megolm_backup.v1.curve25519-aes-sha2' })
+  h.crypto.isKeyBackupTrusted = async () => ({ trusted: true, matchesDecryptionKey: true })
+  h.crypto.getSessionBackupPrivateKey = async () => Uint8Array.from({ length: 32 }, () => 7)
+  h.crypto.createRecoveryKeyFromPassphrase = async () => ({
+    privateKey: newKeyBytes.slice(),
+    encodedPrivateKey: newEncodedKey,
+    keyInfo: {},
+  })
+
+  let capturedOpts = null
+  let shownKey = ''
+  h.crypto.bootstrapSecretStorage = async (opts) => {
+    capturedOpts = opts
+    const generated = await opts.createSecretStorageKey()
+    currentDefaultKeyId = newKeyId
+    h.state.serverKey = generated.privateKey.slice()
+    h.store.cacheSecretStorageKey(newKeyId, keyInfo, generated.privateKey)
+    secretKeyMap['m.cross_signing.master'] = { [newKeyId]: keyInfo }
+    secretKeyMap['m.cross_signing.self_signing'] = { [newKeyId]: keyInfo }
+    secretKeyMap['m.cross_signing.user_signing'] = { [newKeyId]: keyInfo }
+    secretKeyMap['m.megolm_backup.v1'] = { [newKeyId]: keyInfo }
+    h.state.secretStorageReady = true
+  }
+
+  const verified = await h.setup.replaceRecoveryKey({
+    showNewRecoveryKey: async (key) => { shownKey = key; return true },
+    requestRecoveryKey: async () => encodedKey,
+  })
+  assert.equal(shownKey, newEncodedKey)
+  assert.equal(capturedOpts.setupNewSecretStorage, true)
+  assert.equal(capturedOpts.setupNewKeyBackup, false)
+  assert.equal(h.calls.crossSigning.length, 0)
+  assert.equal(verified.secretStorageReady, true)
+  assert.equal(verified.crossSigningReady, true)
+  assert.equal(verified.defaultKeyId, newKeyId)
+  assert.equal(verified.backupSecretUnderDefaultKey, true)
+  assert.equal(verified.crossSigningSecretsUnderDefaultKey, true)
+  assert.equal(verified.keyBackupVersion, '3')
+  assert.equal(h.setup.getLastOperationDiagnostic()?.state, 'completed')
+})
+
+test('replaceRecoveryKey aborts cleanly on cancel, blocks inaccessible backup, and redacts SDK errors', async () => {
+  const h = createHarness({
+    identityExists: true,
+    publicKeysOnDevice: true,
+    crossSigningReady: true,
+    secretStorageReady: true,
+    privateKeysInSecretStorage: true,
+    privateKeysCachedLocally: { ...cachedKeys },
+    keyPresent: true,
+  })
+  h.store.cacheSecretStorageKey(keyId, keyInfo, privateKey)
+  h.client.secretStorage.isStored = async () => ({ [keyId]: keyInfo })
+  h.crypto.getKeyBackupInfo = async () => ({ version: '2' })
+  h.crypto.isKeyBackupTrusted = async () => ({ trusted: false, matchesDecryptionKey: false })
+  h.crypto.getSessionBackupPrivateKey = async () => null
+
+  // Inaccessible / non-matching backup must block replacement before mutation
+  await assert.rejects(
+    () => h.setup.replaceRecoveryKey({
+      showNewRecoveryKey: async () => true,
+      requestRecoveryKey: async () => encodedKey,
+    }),
+    (error) => {
+      assert.ok(error instanceof RecoveryOperationError)
+      assert.equal(error.diagnostic.state, 'failed_before_mutation')
+      return /existing encrypted key backup cannot be verified as decryptable/i.test(error.message)
+    },
+  )
+
+  // Non-null local key that does NOT match server backup must still be blocked (F-01)
+  h.crypto.getSessionBackupPrivateKey = async () => Uint8Array.from({ length: 32 }, () => 9)
+  await assert.rejects(
+    () => h.setup.replaceRecoveryKey({
+      showNewRecoveryKey: async () => true,
+      requestRecoveryKey: async () => encodedKey,
+    }),
+    /cannot be verified as decryptable/i,
+  )
+
+  // Make backup match, then cancel new-key acknowledgement (0 writes)
+  h.crypto.isKeyBackupTrusted = async () => ({ trusted: true, matchesDecryptionKey: true })
+  h.crypto.bootstrapSecretStorage = async (opts) => {
+    await opts.createSecretStorageKey()
+    throw new Error('should not reach server')
+  }
+  await assert.rejects(
+    () => h.setup.replaceRecoveryKey({
+      showNewRecoveryKey: async () => false,
+      requestRecoveryKey: async () => encodedKey,
+    }),
+    (error) => {
+      assert.ok(error instanceof RecoveryOperationError)
+      assert.equal(error.diagnostic.mutationStarted, false)
+      assert.equal(error.diagnostic.state, 'failed_before_mutation')
+      return /Replacement cancelled/i.test(error.message)
+    },
+  )
+
+  // SDK error with secret-looking string must be redacted
+  h.crypto.bootstrapSecretStorage = async () => {
+    throw new Error(`SDK failed with token Bearer secretTokenValue12345678901234567890 and key ${encodedKey}`)
+  }
+  await assert.rejects(
+    () => h.setup.replaceRecoveryKey({
+      showNewRecoveryKey: async () => true,
+      requestRecoveryKey: async () => encodedKey,
+    }),
+    (error) => {
+      assert.doesNotMatch(error.message, /secretTokenValue/)
+      assert.doesNotMatch(error.message, new RegExp(encodedKey.slice(0, 12)))
+      return /Could not replace the recovery key/i.test(error.message)
+    },
+  )
+})
+
+test('resetLostRecoveryKey requires confirmation, preserves old backup by default, and prevents concurrent operations', async () => {
+  const h = createHarness({
+    identityExists: true,
+    publicKeysOnDevice: true,
+    crossSigningReady: false,
+    secretStorageReady: true,
+    privateKeysInSecretStorage: true,
+    privateKeysCachedLocally: { ...emptyCachedKeys },
+    keyPresent: true,
+  })
+  h.crypto.getKeyBackupInfo = async () => ({ version: '4' })
+  h.crypto.isKeyBackupTrusted = async () => ({ trusted: false, matchesDecryptionKey: false })
+  h.crypto.getSessionBackupPrivateKey = async () => null
+
+  // Must refuse without explicit irreversible confirmation
+  await assert.rejects(
+    () => h.setup.resetLostRecoveryKey({
+      showNewRecoveryKey: async () => true,
+      confirmIrreversibleReset: false,
+    }),
+    /Explicit confirmation is required/i,
+  )
+
+  // Concurrent call must be blocked
+  let currentDefaultKeyId = keyId
+  h.client.secretStorage.getKey = async (id) => [(id ?? currentDefaultKeyId), keyInfo]
+  h.crypto.getSecretStorageStatus = async () => ({
+    ready: h.state.secretStorageReady,
+    defaultKeyId: currentDefaultKeyId,
+    secretStorageKeyValidityMap: {},
+  })
+  let capturedOpts = null
+  let releaseKeyPrompt
+  h.crypto.bootstrapSecretStorage = async (opts) => {
+    capturedOpts = opts
+    const generated = await opts.createSecretStorageKey()
+    currentDefaultKeyId = 'reset-key-id'
+    h.store.cacheSecretStorageKey('reset-key-id', keyInfo, generated.privateKey)
+    h.state.secretStorageReady = true
+  }
+  const activeReset = h.setup.resetLostRecoveryKey({
+    confirmIrreversibleReset: true,
+    createNewBackup: false,
+    showNewRecoveryKey: () => new Promise((resolve) => { releaseKeyPrompt = resolve }),
+  })
+  await new Promise((r) => setTimeout(r, 10))
+  await assert.rejects(
+    () => h.setup.resetLostRecoveryKey({ confirmIrreversibleReset: true, showNewRecoveryKey: async () => true }),
+    /already in progress/i,
+  )
+  releaseKeyPrompt(true)
+  const result = await activeReset
+
+  assert.equal(capturedOpts.setupNewSecretStorage, true)
+  assert.equal(capturedOpts.setupNewKeyBackup, false)
+  assert.equal(result.preservedOldBackup, true)
+  assert.equal(h.calls.crossSigning.length, 0)
+  assert.ok(result.warnings.some((w) => /backup v4 was left intact/i.test(w)))
+})
+
+test('EncryptionRecoveryModal exposes Replace / Reset Recovery Key tab with explicit RESET confirmation and no storage persistence', () => {
+  const modalSrc = fs.readFileSync(path.resolve('src/components/EncryptionRecoveryModal.tsx'), 'utf8')
+  assert.match(modalSrc, /Replace \/ Reset Recovery Key/)
+  assert.match(modalSrc, /Reset Secret Storage access/)
+  assert.match(modalSrc, /new_key_installed_old_secrets_preserved/)
+  assert.match(modalSrc, /DELETE BACKUP/)
+  assert.match(modalSrc, /deleteAllKeyBackupVersions/)
+  assert.doesNotMatch(modalSrc, /resetCreateNewBackup/)
+  assert.match(modalSrc, /handleReplaceKeyBackupDestructively/)
+  assert.match(modalSrc, /handleReplaceRecoveryKey/)
+  assert.match(modalSrc, /handleResetLostRecoveryKey/)
+  assert.match(modalSrc, /Type <code>RESET<\/code> to confirm/)
+  assert.match(modalSrc, /otherTrustedDeviceCount > 0/)
+  assert.match(modalSrc, /pendingManagePrompt\.current/)
+  assert.match(modalSrc, /beforeunload/)
+  assert.match(modalSrc, /clipboard history/i)
+  assert.match(modalSrc, /JavaScript strings cannot be guaranteed zeroed/i)
+  assert.match(modalSrc, /allowPassphraseReplacement/)
+  assert.match(modalSrc, /event\.key === 'Escape'/)
+  assert.doesNotMatch(modalSrc, /localStorage\.setItem|sessionStorage\.setItem/)
+})
+
+test('F-01: replaceRecoveryKey detects silent SDK backup-save no-op when old key ID persists', async () => {
+  const newKeyId = 'new-key-id'
+  let currentDefaultKeyId = keyId
+  const secretKeyMap = {
+    'm.cross_signing.master': { [keyId]: keyInfo },
+    'm.cross_signing.self_signing': { [keyId]: keyInfo },
+    'm.cross_signing.user_signing': { [keyId]: keyInfo },
+    'm.megolm_backup.v1': { [keyId]: keyInfo },
+  }
+  const h = createHarness({
+    identityExists: true,
+    publicKeysOnDevice: true,
+    crossSigningReady: true,
+    secretStorageReady: true,
+    privateKeysInSecretStorage: true,
+    privateKeysCachedLocally: { ...cachedKeys },
+    keyPresent: true,
+  })
+  h.store.cacheSecretStorageKey(keyId, keyInfo, privateKey)
+  h.client.secretStorage.getKey = async (id) => [(id ?? currentDefaultKeyId), keyInfo]
+  h.client.secretStorage.isStored = async (name) => secretKeyMap[name] ?? null
+  h.crypto.getSecretStorageStatus = async () => ({ ready: true, defaultKeyId: currentDefaultKeyId, secretStorageKeyValidityMap: {} })
+  h.crypto.getKeyBackupInfo = async () => ({ version: '5' })
+  h.crypto.isKeyBackupTrusted = async () => ({ trusted: true, matchesDecryptionKey: true })
+  h.crypto.bootstrapSecretStorage = async (opts) => {
+    const generated = await opts.createSecretStorageKey()
+    currentDefaultKeyId = newKeyId
+    h.store.cacheSecretStorageKey(newKeyId, keyInfo, generated.privateKey)
+    secretKeyMap['m.cross_signing.master'] = { [newKeyId]: keyInfo }
+    secretKeyMap['m.cross_signing.self_signing'] = { [newKeyId]: keyInfo }
+    secretKeyMap['m.cross_signing.user_signing'] = { [newKeyId]: keyInfo }
+    // Simulate silent saveBackupKeyToStorage() no-op: m.megolm_backup.v1 stays under OLD keyId!
+  }
+
+  await assert.rejects(
+    () => h.setup.replaceRecoveryKey({ showNewRecoveryKey: async () => true, requestRecoveryKey: async () => encodedKey }),
+    (error) => {
+      assert.ok(error instanceof RecoveryOperationError)
+      assert.equal(error.diagnostic.state, 'partially_completed')
+      assert.equal(error.diagnostic.secretsVerifiedUnderDefaultKey['m.megolm_backup.v1'], false)
+      assert.ok(error.diagnostic.orphanedKeyIds.includes(keyId))
+      return /NOT encrypted under the new default key ID/i.test(error.message)
+    },
+  )
+})
+
+test('F-01: replaceRecoveryKey detects unexpected backup version change mid-operation', async () => {
+  const newKeyId = 'new-key-id'
+  let currentDefaultKeyId = keyId
+  let backupVersion = '3'
+  const secretKeyMap = {
+    'm.cross_signing.master': { [keyId]: keyInfo },
+    'm.cross_signing.self_signing': { [keyId]: keyInfo },
+    'm.cross_signing.user_signing': { [keyId]: keyInfo },
+    'm.megolm_backup.v1': { [keyId]: keyInfo },
+  }
+  const h = createHarness({
+    identityExists: true,
+    publicKeysOnDevice: true,
+    crossSigningReady: true,
+    secretStorageReady: true,
+    privateKeysInSecretStorage: true,
+    privateKeysCachedLocally: { ...cachedKeys },
+    keyPresent: true,
+  })
+  h.store.cacheSecretStorageKey(keyId, keyInfo, privateKey)
+  h.client.secretStorage.getKey = async (id) => [(id ?? currentDefaultKeyId), keyInfo]
+  h.client.secretStorage.isStored = async (name) => secretKeyMap[name] ?? null
+  h.crypto.getSecretStorageStatus = async () => ({ ready: true, defaultKeyId: currentDefaultKeyId, secretStorageKeyValidityMap: {} })
+  h.crypto.getKeyBackupInfo = async () => ({ version: backupVersion })
+  h.crypto.isKeyBackupTrusted = async () => ({ trusted: true, matchesDecryptionKey: true })
+  h.crypto.bootstrapSecretStorage = async (opts) => {
+    const generated = await opts.createSecretStorageKey()
+    currentDefaultKeyId = newKeyId
+    backupVersion = '4'
+    h.store.cacheSecretStorageKey(newKeyId, keyInfo, generated.privateKey)
+    for (const k of Object.keys(secretKeyMap)) secretKeyMap[k] = { [newKeyId]: keyInfo }
+  }
+
+  await assert.rejects(
+    () => h.setup.replaceRecoveryKey({ showNewRecoveryKey: async () => true, requestRecoveryKey: async () => encodedKey }),
+    (error) => {
+      assert.ok(error instanceof RecoveryOperationError)
+      assert.equal(error.diagnostic.state, 'partially_completed')
+      assert.match(error.message, /backup version changed unexpectedly from v3 to v4/i)
+      return true
+    },
+  )
+})
+
+test('F-02: ambiguous post-mutation error sets outcome_unknown or partially_completed and advises keeping both keys', async () => {
+  let currentDefaultKeyId = keyId
+  const h = createHarness({
+    identityExists: true,
+    publicKeysOnDevice: true,
+    crossSigningReady: true,
+    secretStorageReady: true,
+    privateKeysInSecretStorage: true,
+    privateKeysCachedLocally: { ...cachedKeys },
+    keyPresent: true,
+  })
+  h.store.cacheSecretStorageKey(keyId, keyInfo, privateKey)
+  h.client.secretStorage.getKey = async () => [currentDefaultKeyId, keyInfo]
+  h.client.secretStorage.isStored = async () => ({ [keyId]: keyInfo })
+  h.crypto.getSecretStorageStatus = async () => ({ ready: true, defaultKeyId: currentDefaultKeyId, secretStorageKeyValidityMap: {} })
+  h.crypto.bootstrapSecretStorage = async (opts) => {
+    await opts.createSecretStorageKey()
+    currentDefaultKeyId = 'partial-new-key'
+    throw new Error('network timeout')
+  }
+
+  await assert.rejects(
+    () => h.setup.replaceRecoveryKey({ showNewRecoveryKey: async () => true, requestRecoveryKey: async () => encodedKey }),
+    (error) => {
+      assert.ok(error instanceof RecoveryOperationError)
+      assert.equal(error.diagnostic.state, 'partially_completed')
+      assert.equal(error.diagnostic.mutationStarted, true)
+      assert.match(error.diagnostic.retainKeyGuidance, /BOTH your previous recovery key and the newly displayed recovery key/i)
+      return /Do not blindly retry/i.test(error.message)
+    },
+  )
+})
+
+test('F-05: replaceRecoveryKey blocks silently dropping PBKDF2 passphrase recovery unless explicitly allowed', async () => {
+  const passKeyInfo = {
+    algorithm: 'm.secret_storage.v1.aes-hmac-sha2',
+    iv: 'iv',
+    mac: 'mac',
+    passphrase: { algorithm: 'm.pbkdf2', salt: 'salt', iterations: 100000, bits: 256 },
+  }
+  const newKeyId = 'new-key-id'
+  let currentDefaultKeyId = keyId
+  const secretKeyMap = {
+    'm.cross_signing.master': { [keyId]: passKeyInfo },
+    'm.cross_signing.self_signing': { [keyId]: passKeyInfo },
+    'm.cross_signing.user_signing': { [keyId]: passKeyInfo },
+  }
+  const h = createHarness({
+    identityExists: true,
+    publicKeysOnDevice: true,
+    crossSigningReady: true,
+    secretStorageReady: true,
+    privateKeysInSecretStorage: true,
+    privateKeysCachedLocally: { ...cachedKeys },
+    keyPresent: true,
+  })
+  h.store.cacheSecretStorageKey(keyId, passKeyInfo, privateKey)
+  h.client.secretStorage.getKey = async (id) => [(id ?? currentDefaultKeyId), passKeyInfo]
+  h.client.secretStorage.isStored = async (name) => secretKeyMap[name] ?? null
+  h.crypto.getSecretStorageStatus = async () => ({ ready: true, defaultKeyId: currentDefaultKeyId, secretStorageKeyValidityMap: {} })
+  h.crypto.bootstrapSecretStorage = async (opts) => {
+    const generated = await opts.createSecretStorageKey()
+    currentDefaultKeyId = newKeyId
+    h.store.cacheSecretStorageKey(newKeyId, keyInfo, generated.privateKey)
+    for (const k of Object.keys(secretKeyMap)) secretKeyMap[k] = { [newKeyId]: keyInfo }
+  }
+
+  await assert.rejects(
+    () => h.setup.replaceRecoveryKey({ showNewRecoveryKey: async () => true, requestRecoveryKey: async () => encodedKey }),
+    (error) => {
+      assert.ok(error instanceof RecoveryOperationError)
+      assert.equal(error.diagnostic.state, 'failed_before_mutation')
+      return /remove passphrase recovery/i.test(error.message)
+    },
+  )
+
+  const verified = await h.setup.replaceRecoveryKey({
+    showNewRecoveryKey: async () => true,
+    requestRecoveryKey: async () => encodedKey,
+    allowPassphraseReplacement: true,
+  })
+  assert.equal(verified.defaultKeyId, newKeyId)
+})
+
+test('F-03: withAccountRecoveryLock enforces fail-fast mutual exclusion and recovers after lease expiry', async () => {
+  const backing = new Map()
+  const storage = {
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => backing.set(k, v),
+    removeItem: (k) => backing.delete(k),
+  }
+  let currentTime = 1_000
+  const identity = { homeserver: 'https://chat.example.test', userId }
+  let releaseFirst
+  let signalEntered
+  const entered = new Promise((resolve) => { signalEntered = resolve })
+  const firstPromise = withAccountRecoveryLock(
+    identity,
+    async () => {
+      signalEntered()
+      await new Promise((r) => { releaseFirst = r })
+      return 'tab-a'
+    },
+    { locks: null, localStorage: storage, tabId: 'tab-a', leaseTtlMs: 500, now: () => currentTime },
+  )
+  await entered
+
+  // Second tab must fail fast while lease is active
+  await assert.rejects(
+    () => withAccountRecoveryLock(
+      identity,
+      async () => 'tab-b',
+      { locks: null, localStorage: storage, tabId: 'tab-b', leaseTtlMs: 500, now: () => currentTime + 100 },
+    ),
+    /Another browser tab is already managing recovery keys/i,
+  )
+
+  releaseFirst()
+  assert.equal(await firstPromise, 'tab-a')
+
+  // Expired abandoned lease must be reclaimable
+  backing.set(
+    'sa-chat:recovery:https___chat_example_test__alice_example_test',
+    JSON.stringify({ tabId: 'dead-tab', expiresAt: currentTime - 10 }),
+  )
+  const reclaimed = await withAccountRecoveryLock(
+    identity,
+    async () => 'tab-b-ok',
+    { locks: null, localStorage: storage, tabId: 'tab-b', leaseTtlMs: 500, now: () => currentTime },
+  )
+  assert.equal(reclaimed, 'tab-b-ok')
+})
+
+test('F-03: sessionGuard aborts recovery before server mutation when account changes or signs out', async () => {
+  let active = true
+  const h = createHarness({
+    identityExists: true,
+    publicKeysOnDevice: true,
+    crossSigningReady: true,
+    secretStorageReady: true,
+    privateKeysInSecretStorage: true,
+    privateKeysCachedLocally: { ...cachedKeys },
+    keyPresent: true,
+  })
+  const guardedSetup = new MatrixSecuritySetup(h.client, userId, h.store, () => true, {
+    sessionGuard: () => active,
+  })
+  h.store.cacheSecretStorageKey(keyId, keyInfo, privateKey)
+  let serverMutated = false
+  h.crypto.bootstrapSecretStorage = async (opts) => {
+    await opts.createSecretStorageKey()
+    serverMutated = true
+  }
+
+  await assert.rejects(
+    () => guardedSetup.replaceRecoveryKey({
+      showNewRecoveryKey: async () => {
+        active = false // Simulate logout / account switch mid-prompt
+        return true
+      },
+      requestRecoveryKey: async () => encodedKey,
+    }),
+    /session changed or signed out/i,
+  )
+  assert.equal(serverMutated, false)
+})
+
+test('F-06: locked Secret Storage accepts a verified non-default recovery key during replaceRecoveryKey', async () => {
+  const nonDefaultId = 'historical-key-id'
+  const nonDefaultBytes = Uint8Array.from({ length: 32 }, (_, i) => i + 90)
+  const nonDefaultEncoded = encodeRecoveryKey(nonDefaultBytes)
+  const newKeyId = 'rotated-key-id'
+  let currentDefaultKeyId = keyId
+  const secretKeyMap = {
+    'm.cross_signing.master': { [nonDefaultId]: keyInfo },
+    'm.cross_signing.self_signing': { [nonDefaultId]: keyInfo },
+    'm.cross_signing.user_signing': { [nonDefaultId]: keyInfo },
+  }
+  const h = createHarness({
+    identityExists: true,
+    publicKeysOnDevice: true,
+    crossSigningReady: true,
+    secretStorageReady: true,
+    privateKeysInSecretStorage: true,
+    privateKeysCachedLocally: { ...cachedKeys },
+    keyPresent: true,
+  })
+  h.client.secretStorage.getKey = async (id) => {
+    const target = id ?? currentDefaultKeyId
+    if (target === keyId || target === nonDefaultId || target === newKeyId) return [target, keyInfo]
+    return null
+  }
+  h.client.secretStorage.isStored = async (name) => secretKeyMap[name] ?? null
+  h.client.secretStorage.checkKey = async (candidate) =>
+    candidate.length === nonDefaultBytes.length && candidate.every((b, i) => b === nonDefaultBytes[i])
+  h.crypto.getSecretStorageStatus = async () => ({ ready: true, defaultKeyId: currentDefaultKeyId, secretStorageKeyValidityMap: {} })
+  h.crypto.bootstrapSecretStorage = async (opts) => {
+    const generated = await opts.createSecretStorageKey()
+    currentDefaultKeyId = newKeyId
+    h.store.cacheSecretStorageKey(newKeyId, keyInfo, generated.privateKey)
+    for (const k of Object.keys(secretKeyMap)) secretKeyMap[k] = { [newKeyId]: keyInfo }
+  }
+
+  const verified = await h.setup.replaceRecoveryKey({
+    showNewRecoveryKey: async () => true,
+    requestRecoveryKey: async () => nonDefaultEncoded,
+  })
+  assert.equal(verified.defaultKeyId, newKeyId)
+})
+
+test('F-07: resetLostRecoveryKey warns on mismatched local key, refuses createNewBackup, and separate replaceKeyBackupDestructively enforces safeguards', async () => {
+  const newKeyId = 'reset-new-key'
+  let currentDefaultKeyId = keyId
+  let backupVersion = '4'
+  let resetKeyBackupCalls = 0
+  const secretKeyMap = {
+    'm.cross_signing.master': { [keyId]: keyInfo },
+    'm.cross_signing.self_signing': { [keyId]: keyInfo },
+    'm.cross_signing.user_signing': { [keyId]: keyInfo },
+    'm.megolm_backup.v1': { [keyId]: keyInfo },
+  }
+  const h = createHarness({
+    identityExists: true,
+    publicKeysOnDevice: true,
+    crossSigningReady: false,
+    secretStorageReady: true,
+    privateKeysInSecretStorage: true,
+    privateKeysCachedLocally: { ...emptyCachedKeys },
+    keyPresent: true,
+  })
+  h.client.secretStorage.getKey = async (id) => [(id ?? currentDefaultKeyId), keyInfo]
+  h.client.secretStorage.isStored = async (name) => secretKeyMap[name] ?? null
+  h.crypto.getSecretStorageStatus = async () => ({ ready: h.state.secretStorageReady, defaultKeyId: currentDefaultKeyId, secretStorageKeyValidityMap: {} })
+  h.crypto.getKeyBackupInfo = async () => ({ version: backupVersion })
+  h.crypto.isKeyBackupTrusted = async () => ({ trusted: false, matchesDecryptionKey: false })
+  // Non-null local key that does NOT match server backup v4!
+  h.crypto.getSessionBackupPrivateKey = async () => Uint8Array.from({ length: 32 }, () => 5)
+  h.crypto.bootstrapSecretStorage = async (opts) => {
+    assert.equal(opts.setupNewKeyBackup, false)
+    const generated = await opts.createSecretStorageKey()
+    currentDefaultKeyId = newKeyId
+    h.store.cacheSecretStorageKey(newKeyId, keyInfo, generated.privateKey)
+  }
+  h.crypto.resetKeyBackup = async () => {
+    resetKeyBackupCalls += 1
+    // Simulate matrix-js-sdk@45.2.0 deleteAllKeyBackupVersions() followed by new v5 creation
+    backupVersion = '5'
+  }
+
+  // Ordinary Secret Storage reset must refuse createNewBackup: true
+  await assert.rejects(
+    () => h.setup.resetLostRecoveryKey({
+      confirmIrreversibleReset: true,
+      createNewBackup: true,
+      showNewRecoveryKey: async () => true,
+    }),
+    /permanently deletes previous server backups/i,
+  )
+  assert.equal(resetKeyBackupCalls, 0)
+
+  const preserved = await h.setup.resetLostRecoveryKey({
+    confirmIrreversibleReset: true,
+    showNewRecoveryKey: async () => true,
+  })
+  assert.equal(preserved.preservedOldBackup, true)
+  assert.equal(preserved.diagnostic.state, 'fully_recovered')
+  assert.ok(preserved.warnings.some((w) => /does not have a matching backup decryption key/i.test(w)))
+
+  // Separate destructive backup replacement must require confirmPermanentBackupDeletion
+  await assert.rejects(
+    () => h.setup.replaceKeyBackupDestructively({
+      confirmPermanentBackupDeletion: false,
+    }),
+    /Explicit confirmation of permanent previous-backup deletion is required/i,
+  )
+  assert.equal(resetKeyBackupCalls, 0)
+
+  // Locked device must require acknowledgeCrossSigningUnchanged
+  await assert.rejects(
+    () => h.setup.replaceKeyBackupDestructively({
+      confirmPermanentBackupDeletion: true,
+    }),
+    /does not have all three cross-signing private keys cached/i,
+  )
+  assert.equal(resetKeyBackupCalls, 0)
+
+  // No cached default key must fail before mutation with 0 calls to resetKeyBackup()
+  h.store.clear()
+  await assert.rejects(
+    () => h.setup.replaceKeyBackupDestructively({
+      confirmPermanentBackupDeletion: true,
+      acknowledgeCrossSigningUnchanged: true,
+    }),
+    (error) => {
+      assert.ok(error instanceof RecoveryOperationError)
+      assert.equal(error.diagnostic.state, 'failed_before_mutation')
+      return /Unlock the active default Secret Storage recovery key/i.test(error.message)
+    },
+  )
+  assert.equal(resetKeyBackupCalls, 0)
+
+  // A different/old cached key ID (NOT matching active defaultKeyId) must also fail before mutation
+  h.store.cacheSecretStorageKey(keyId, keyInfo, privateKey)
+  await assert.rejects(
+    () => h.setup.replaceKeyBackupDestructively({
+      confirmPermanentBackupDeletion: true,
+      acknowledgeCrossSigningUnchanged: true,
+    }),
+    (error) => {
+      assert.ok(error instanceof RecoveryOperationError)
+      assert.equal(error.diagnostic.state, 'failed_before_mutation')
+      return /Unlock the active default Secret Storage recovery key/i.test(error.message)
+    },
+  )
+  assert.equal(resetKeyBackupCalls, 0)
+
+  // Restore exact active default key ID to proceed
+  h.store.cacheSecretStorageKey(newKeyId, keyInfo, privateKey)
+
+  // Failure when m.megolm_backup.v1 is NOT verified under active defaultKeyId
+  await assert.rejects(
+    () => h.setup.replaceKeyBackupDestructively({
+      confirmPermanentBackupDeletion: true,
+      acknowledgeCrossSigningUnchanged: true,
+    }),
+    (error) => {
+      assert.ok(error instanceof RecoveryOperationError)
+      assert.equal(error.diagnostic.state, 'partially_completed')
+      return /new backup decryption key was NOT verified/i.test(error.message)
+    },
+  )
+  assert.equal(resetKeyBackupCalls, 1)
+
+  // Successful destructive backup replacement on locked device reports honest readiness
+  h.state.secretStorageReady = false
+  h.crypto.isKeyBackupTrusted = async () => ({ trusted: true, matchesDecryptionKey: true })
+  h.crypto.resetKeyBackup = async () => {
+    resetKeyBackupCalls += 1
+    backupVersion = '6'
+    secretKeyMap['m.megolm_backup.v1'] = { [newKeyId]: keyInfo }
+  }
+  const replaced = await h.setup.replaceKeyBackupDestructively({
+    confirmPermanentBackupDeletion: true,
+    acknowledgeCrossSigningUnchanged: true,
+  })
+  assert.equal(replaced.previousBackupVersion, '5')
+  assert.equal(replaced.newBackupVersion, '6')
+  assert.equal(replaced.backupSecretUnderDefaultKey, true)
+  assert.equal(replaced.backupMatchesDecryptionKey, true)
+  assert.equal(replaced.status.crossSigningReady, false)
+  assert.equal(replaced.status.secretStorageReady, false)
+  assert.equal(replaced.diagnostic.state, 'new_key_installed_old_secrets_preserved')
+  assert.ok(replaced.warnings.some((w) => /deletes all existing server backup versions/i.test(w)))
+
+  // Exception thrown inside resetKeyBackup() reports outcome_unknown
+  h.crypto.resetKeyBackup = async () => {
+    throw new Error('network failed after deleteAllKeyBackupVersions')
+  }
+  await assert.rejects(
+    () => h.setup.replaceKeyBackupDestructively({
+      confirmPermanentBackupDeletion: true,
+      acknowledgeCrossSigningUnchanged: true,
+    }),
+    (error) => {
+      assert.ok(error instanceof RecoveryOperationError)
+      assert.equal(error.diagnostic.state, 'outcome_unknown')
+      return /Previous server backups may already have been deleted/i.test(error.message)
+    },
+  )
+})
+
+test('R-01: withAccountRecoveryLock assertLeaseHeld aborts before subsequent mutation after lease loss', async () => {
+  const backing = new Map()
+  const storage = {
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => backing.set(k, v),
+    removeItem: (k) => backing.delete(k),
+  }
+  const identity = { homeserver: 'https://chat.example.test', userId }
+  let secondMutationRan = false
+
+  await assert.rejects(
+    () => withAccountRecoveryLock(
+      identity,
+      async (assertLeaseHeld) => {
+        assertLeaseHeld() // still owned
+        // Simulate another tab stealing the expired lease before next mutation
+        const [activeKey] = Array.from(backing.keys())
+        backing.set(activeKey, JSON.stringify({ tabId: 'tab-b', expiresAt: Date.now() + 30_000 }))
+        assertLeaseHeld() // must throw before second mutation
+        secondMutationRan = true
+      },
+      { locks: null, localStorage: storage, tabId: 'tab-a', leaseTtlMs: 500 },
+    ),
+    /Lost the exclusive recovery lock/i,
+  )
+  assert.equal(secondMutationRan, false)
+})
+
+test('R-02: replaceKeyBackupDestructively returns failed_before_mutation when resetKeyBackup is unavailable', async () => {
+  const h = createHarness({
+    identityExists: true,
+    publicKeysOnDevice: true,
+    crossSigningReady: true,
+    secretStorageReady: true,
+    privateKeysInSecretStorage: true,
+    privateKeysCachedLocally: { ...cachedKeys },
+    keyPresent: true,
+  })
+  h.store.cacheSecretStorageKey(keyId, keyInfo, privateKey)
+  h.crypto.resetKeyBackup = undefined
+
+  await assert.rejects(
+    () => h.setup.replaceKeyBackupDestructively({
+      confirmPermanentBackupDeletion: true,
+    }),
+    (error) => {
+      assert.ok(error instanceof RecoveryOperationError)
+      assert.equal(error.diagnostic.state, 'failed_before_mutation')
+      assert.equal(error.diagnostic.mutationStarted, false)
+      return /unavailable in this session/i.test(error.message)
+    },
+  )
+})
+
+test('Test D: locked-device reset returns new_key_installed_old_secrets_preserved without falsely claiming readiness', async () => {
+  const newKeyId = 'locked-reset-new-key'
+  let currentDefaultKeyId = keyId
+  const secretKeyMap = {
+    'm.cross_signing.master': { [keyId]: keyInfo },
+    'm.cross_signing.self_signing': { [keyId]: keyInfo },
+    'm.cross_signing.user_signing': { [keyId]: keyInfo },
+    'm.megolm_backup.v1': { [keyId]: keyInfo },
+  }
+  const h = createHarness({
+    identityExists: true,
+    publicKeysOnDevice: true,
+    crossSigningReady: false,
+    secretStorageReady: false,
+    privateKeysInSecretStorage: true,
+    privateKeysCachedLocally: { ...emptyCachedKeys },
+    keyPresent: true,
+  })
+  h.client.secretStorage.getKey = async (id) => [(id ?? currentDefaultKeyId), keyInfo]
+  h.client.secretStorage.isStored = async (name) => secretKeyMap[name] ?? null
+  h.crypto.getSecretStorageStatus = async () => ({
+    // Real matrix-js-sdk@45.2.0 behavior: returns false when cross-signing / backup secrets
+    // are NOT encrypted under the new defaultKeyId.
+    ready: false,
+    defaultKeyId: currentDefaultKeyId,
+    secretStorageKeyValidityMap: {
+      'm.cross_signing.master': false,
+      'm.cross_signing.self_signing': false,
+      'm.cross_signing.user_signing': false,
+      'm.megolm_backup.v1': false,
+    },
+  })
+  h.crypto.getKeyBackupInfo = async () => ({ version: '1' })
+  h.crypto.isKeyBackupTrusted = async () => ({ trusted: false, matchesDecryptionKey: false })
+  h.crypto.getSessionBackupPrivateKey = async () => null
+  h.crypto.bootstrapSecretStorage = async (opts) => {
+    const generated = await opts.createSecretStorageKey()
+    currentDefaultKeyId = newKeyId
+    h.store.cacheSecretStorageKey(newKeyId, keyInfo, generated.privateKey)
+    // Locked device has no private keys: all 4 secrets stay under OLD keyId!
+  }
+
+  const result = await h.setup.resetLostRecoveryKey({
+    confirmIrreversibleReset: true,
+    createNewBackup: false,
+    showNewRecoveryKey: async () => true,
+  })
+
+  assert.equal(result.diagnostic.state, 'new_key_installed_old_secrets_preserved')
+  assert.equal(result.diagnostic.previousDefaultKeyId, keyId)
+  assert.equal(result.diagnostic.newDefaultKeyId, newKeyId)
+  assert.ok(result.diagnostic.orphanedKeyIds.includes(keyId))
+  assert.equal(result.preservedOldBackup, true)
+  assert.equal(result.status.secretStorageReady, false)
+  assert.equal(result.status.crossSigningReady, false)
+  assert.equal(result.status.backupSecretUnderDefaultKey, false)
+  assert.equal(result.status.keyBackupVersion, '1')
+  assert.equal(h.calls.crossSigning.length, 0)
+  assert.ok(result.warnings.some((w) => /remain encrypted under the previous key/i.test(w)))
+  assert.ok(result.warnings.some((w) => /NOT reported ready/i.test(w)))
+})
+
+test('Test D: reset failure after default-key mutation reports partially_completed with retain guidance', async () => {
+  let currentDefaultKeyId = keyId
+  const h = createHarness({
+    identityExists: true,
+    publicKeysOnDevice: true,
+    crossSigningReady: false,
+    secretStorageReady: false,
+    privateKeysInSecretStorage: true,
+    privateKeysCachedLocally: { ...emptyCachedKeys },
+    keyPresent: true,
+  })
+  h.client.secretStorage.getKey = async () => [currentDefaultKeyId, keyInfo]
+  h.client.secretStorage.isStored = async () => ({ [keyId]: keyInfo })
+  h.crypto.getSecretStorageStatus = async () => ({ ready: false, defaultKeyId: currentDefaultKeyId, secretStorageKeyValidityMap: {} })
+  h.crypto.bootstrapSecretStorage = async (opts) => {
+    await opts.createSecretStorageKey()
+    currentDefaultKeyId = 'reset-partial-key'
+    throw new Error('simulated timeout after default key write')
+  }
+
+  await assert.rejects(
+    () => h.setup.resetLostRecoveryKey({
+      confirmIrreversibleReset: true,
+      createNewBackup: false,
+      showNewRecoveryKey: async () => true,
+    }),
+    (error) => {
+      assert.ok(error instanceof RecoveryOperationError)
+      assert.equal(error.diagnostic.state, 'partially_completed')
+      assert.equal(error.diagnostic.mutationStarted, true)
+      assert.match(error.diagnostic.retainKeyGuidance, /Keep the newly displayed recovery key/i)
+      return /Do not blindly retry/i.test(error.message)
+    },
+  )
 })

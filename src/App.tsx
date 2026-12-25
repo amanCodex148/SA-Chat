@@ -3350,6 +3350,13 @@ export default function App() {
       onClose={() => { setShowSecuritySetup(false); setShowVerificationDialog(true) }}
       onRefresh={refreshSecuritySetupStatus}
       onSetup={runSecuritySetup}
+      onOpenRecovery={() => {
+        setShowSecuritySetup(false)
+        setShowVerificationDialog(false)
+        setKeyRecoveryStatus('')
+        setRecoveryModalTab('recovery_key')
+        setShowKeyRecovery(true)
+      }}
     />}
     {toast && <div className="toast" role="status">{toast}</div>}
     {viewerImageId && active && session && (() => {

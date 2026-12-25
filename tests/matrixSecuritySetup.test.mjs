@@ -1132,3 +1132,107 @@ test('Test D: reset failure after default-key mutation reports partially_complet
     },
   )
 })
+
+test('orphaned cross-signing and backup secrets block unsafe setup bootstrap and report exact default-key lock state', async () => {
+  const newDefaultId = 'new-active-default-key'
+  const oldKeyId = 'previous-orphaned-key'
+  let resetKeyBackupCalls = 0
+  let deleteKeyBackupCalls = 0
+  let bootstrapSecretStorageCalls = 0
+
+  const secretKeyMap = {
+    'm.cross_signing.master': { [oldKeyId]: keyInfo },
+    'm.cross_signing.self_signing': { [oldKeyId]: keyInfo },
+    'm.cross_signing.user_signing': { [oldKeyId]: keyInfo },
+    'm.megolm_backup.v1': { [oldKeyId]: keyInfo },
+  }
+  const h = createHarness({
+    identityExists: true,
+    publicKeysOnDevice: true,
+    crossSigningReady: false,
+    secretStorageReady: false,
+    privateKeysInSecretStorage: true,
+    privateKeysCachedLocally: { ...emptyCachedKeys },
+    keyPresent: true,
+  })
+  h.client.secretStorage.getKey = async (id) => [(id ?? newDefaultId), keyInfo]
+  h.client.secretStorage.isStored = async (name) => secretKeyMap[name] ?? null
+  h.crypto.getSecretStorageStatus = async () => ({
+    ready: false,
+    defaultKeyId: newDefaultId,
+    secretStorageKeyValidityMap: {
+      'm.cross_signing.master': false,
+      'm.cross_signing.self_signing': false,
+      'm.cross_signing.user_signing': false,
+      'm.megolm_backup.v1': false,
+    },
+  })
+  h.crypto.getKeyBackupInfo = async () => ({ version: '1' })
+  h.crypto.isKeyBackupTrusted = async () => ({ trusted: false, matchesDecryptionKey: false })
+  h.crypto.getSessionBackupPrivateKey = async () => null
+  h.crypto.bootstrapSecretStorage = async () => { bootstrapSecretStorageCalls += 1 }
+  h.crypto.resetKeyBackup = async () => { resetKeyBackupCalls += 1 }
+  h.crypto.deleteKeyBackupVersion = async () => { deleteKeyBackupCalls += 1 }
+
+  // 1. Non-default cached key must NOT count as active default key unlocked
+  h.store.cacheSecretStorageKey(oldKeyId, keyInfo, privateKey)
+  const statusWithOldKeyCached = await h.setup.getStatus()
+  assert.equal(statusWithOldKeyCached.defaultKeyId, newDefaultId)
+  assert.equal(statusWithOldKeyCached.secretStorageUnlocked, false)
+  assert.equal(statusWithOldKeyCached.crossSigningSecretsUnderAnyKey, true)
+  assert.equal(statusWithOldKeyCached.crossSigningSecretsUnderDefaultKey, false)
+  assert.equal(statusWithOldKeyCached.crossSigningSecretsProtectedByPreviousKey, true)
+  assert.equal(statusWithOldKeyCached.backupSecretStoredUnderAnyKey, true)
+  assert.equal(statusWithOldKeyCached.backupSecretUnderDefaultKey, false)
+  assert.equal(statusWithOldKeyCached.backupSecretProtectedByPreviousKey, true)
+
+  // 2. Exact active default key cached counts as secretStorageUnlocked: true
+  h.store.cacheSecretStorageKey(newDefaultId, keyInfo, privateKey)
+  const statusWithNewKeyCached = await h.setup.getStatus()
+  assert.equal(statusWithNewKeyCached.secretStorageUnlocked, true)
+  assert.equal(statusWithNewKeyCached.crossSigningReady, false)
+  assert.equal(statusWithNewKeyCached.secretStorageReady, false)
+
+  // 3. setup() must refuse to bootstrap or replace keys in orphaned-secret state
+  await assert.rejects(
+    () => h.setup.setup(h.prompts),
+    /protected by a previous Secret Storage recovery key/i,
+  )
+  assert.equal(h.calls.crossSigning.length, 0)
+  assert.equal(bootstrapSecretStorageCalls, 0)
+  assert.equal(resetKeyBackupCalls, 0)
+  assert.equal(deleteKeyBackupCalls, 0)
+
+  // 4. resetLostRecoveryKey() emits orphaned-key guidance (NOT "Consider using Replace recovery key")
+  let currentDefaultId = newDefaultId
+  h.client.secretStorage.getKey = async (id) => [(id ?? currentDefaultId), keyInfo]
+  h.crypto.getSecretStorageStatus = async () => ({
+    ready: false,
+    defaultKeyId: currentDefaultId,
+    secretStorageKeyValidityMap: {},
+  })
+  h.crypto.bootstrapSecretStorage = async (opts) => {
+    const generated = await opts.createSecretStorageKey()
+    currentDefaultId = 'another-key-id'
+    h.store.cacheSecretStorageKey(currentDefaultId, keyInfo, generated.privateKey)
+  }
+  const resetResult = await h.setup.resetLostRecoveryKey({
+    confirmIrreversibleReset: true,
+    showNewRecoveryKey: async () => true,
+  })
+  assert.equal(resetResult.diagnostic.state, 'new_key_installed_old_secrets_preserved')
+  assert.ok(resetResult.warnings.some((w) => /Resetting again or replacing the current recovery key cannot decrypt those older secrets/i.test(w)))
+  assert.equal(resetResult.warnings.some((w) => /Consider using "Replace recovery key"/i.test(w)), false)
+  assert.equal(resetKeyBackupCalls, 0)
+  assert.equal(deleteKeyBackupCalls, 0)
+})
+
+test('MatrixSecuritySetupDialog displays Protected by previous key and wires onOpenRecovery cleanly', () => {
+  const dialogSrc = fs.readFileSync(path.resolve('src/components/MatrixSecuritySetupDialog.tsx'), 'utf8')
+  const appSrc = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8')
+  assert.match(dialogSrc, /Protected by previous key/)
+  assert.match(dialogSrc, /Open recovery \(previous key\)/)
+  assert.match(dialogSrc, /!hasOrphanedSecrets && <button[^>]*>[\s\S]*Restore or finish setup/)
+  assert.match(dialogSrc, /onOpenRecovery/)
+  assert.match(appSrc, /onOpenRecovery=\{\(\) => \{[\s\S]*setShowSecuritySetup\(false\)[\s\S]*setShowVerificationDialog\(false\)[\s\S]*setRecoveryModalTab\('recovery_key'\)[\s\S]*setShowKeyRecovery\(true\)/)
+})

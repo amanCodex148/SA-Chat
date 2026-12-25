@@ -180,6 +180,7 @@ export default function App() {
   const [showVerificationDialog, setShowVerificationDialog] = useState(false)
   const [showSecuritySetup, setShowSecuritySetup] = useState(false)
   const [verificationBusy, setVerificationBusy] = useState(false)
+  const [verificationActionError, setVerificationActionError] = useState<string | null>(null)
   const [securitySetupBusy, setSecuritySetupBusy] = useState(false)
   const [securitySetupStatus, setSecuritySetupStatus] = useState<SecuritySetupStatus | null>(null)
   const [tabRole, setTabRole] = useState<TabLeadershipRole>('leader')
@@ -1734,11 +1735,17 @@ export default function App() {
     if (!window.isSecureContext) { notify('Device verification requires a secure browser context such as HTTPS or localhost. Insecure LAN test mode cannot verify identity.'); return }
     if (syncStatus !== 'connected') { notify('Wait for SA Chat to reconnect before verifying a device.'); return }
     setVerificationBusy(true)
+    setVerificationActionError(null)
     try {
       await action(service)
       setVerificationSnapshot(service.getSnapshot())
       setShowVerificationDialog(true)
-    } catch (error) { service.reportActionError(error); notify(humanError(error)) }
+    } catch (error) {
+      service.reportActionError(error)
+      const message = humanError(error)
+      setVerificationActionError(message)
+      notify(message)
+    }
     finally { setVerificationBusy(false) }
   }
 
@@ -3238,7 +3245,9 @@ export default function App() {
       }}
       connected={syncStatus === 'connected'}
       busy={verificationBusy}
-      onClose={() => { setShowVerificationDialog(false); setVerificationInitialTab(undefined); setSelectedVerificationContactId(null) }}
+      actionError={verificationActionError}
+      onDismissActionError={() => setVerificationActionError(null)}
+      onClose={() => { setShowVerificationDialog(false); setVerificationInitialTab(undefined); setSelectedVerificationContactId(null); setVerificationActionError(null) }}
       onRefresh={() => { const service = verificationServiceRef.current; if (service) void service.refreshDevices(); void refreshSecuritySetupStatus() }}
       onOpenSecuritySetup={() => { setShowVerificationDialog(false); setShowSecuritySetup(true); void refreshSecuritySetupStatus() }}
       onRequestOwn={() => void runVerificationAction((service) => service.requestOwnUserVerification())}

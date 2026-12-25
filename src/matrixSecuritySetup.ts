@@ -389,8 +389,21 @@ export class MatrixSecuritySetup {
       }
 
       status = await this.getStatus()
-      if (!status.crossSigningReady || !status.secretStorageReady) {
-        throw new Error('Setup did not reach Matrix-ready state. Existing keys were preserved; review the status and retry or restore with your existing recovery key.')
+      const missingRemoteParts: string[] = []
+      if (!status.crossSigningReady) missingRemoteParts.push('cross-signing keys')
+      if (!status.secretStorageKeyExists) missingRemoteParts.push('default Secret Storage key')
+      if (!status.secretStorageReady) missingRemoteParts.push('Secret Storage readiness')
+      if (
+        status.secretStorageKeyExists
+        && !status.crossSigningSecretsUnderDefaultKey
+        && (status.crossSigningSecretsUnderAnyKey || !status.crossSigningInSecretStorage)
+      ) {
+        missingRemoteParts.push('cross-signing secrets under the default Secret Storage key')
+      }
+      if (missingRemoteParts.length > 0) {
+        throw new Error(
+          `Setup did not finish persisting ${missingRemoteParts.join(', ')} to the homeserver. Existing keys were preserved; review the status and retry or restore with your existing recovery key.`,
+        )
       }
       return status
     } finally {

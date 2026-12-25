@@ -755,15 +755,18 @@ export class MatrixKeyBackupService {
     try {
       const inspection = await inspectSecretStorageState(this.client).catch(() => null)
       const defaultKeyId = inspection?.defaultKeyId ?? null
-      // Only repair m.megolm_backup.v1 when the exact active default key is cached and
-      // doing so will not silently drop a PBKDF2 passphrase key ID.
-      if (!defaultKeyId || !this.keyStore.hasCachedKey(defaultKeyId)) return
-      if (inspection && inspection.activePassphraseKeyIds.length > 0) return
+      // Only repair m.megolm_backup.v1 when live Secret Storage inspection succeeded,
+      // the exact active default key is cached, no PBKDF2 passphrase key ID exists,
+      // and no existing entry under another Secret Storage key ID would be overwritten.
+      if (!inspection || !defaultKeyId || !this.keyStore.hasCachedKey(defaultKeyId)) return
+      if (inspection.activePassphraseKeyIds.length > 0) return
+      const existingBackupKeyIds = inspection.secretKeyIds['m.megolm_backup.v1'] ?? []
+      if (existingBackupKeyIds.some((keyId) => keyId !== defaultKeyId)) return
       let bin = ''
       for (let i = 0; i < rawBackupKey.length; i += 1) {
         bin += String.fromCharCode(rawBackupKey[i]!)
       }
-      await this.client.secretStorage.store('m.megolm_backup.v1', btoa(bin))
+      await this.client.secretStorage.store('m.megolm_backup.v1', btoa(bin), [defaultKeyId])
     } catch {
       // Best-effort Secret Storage repair; backup decryption already succeeded locally.
     }

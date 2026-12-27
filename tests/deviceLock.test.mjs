@@ -60,8 +60,10 @@ test('Phase 12A: PBKDF2 verifier never stores plaintext PIN, uses unique random 
   assert.notEqual(recA.saltBase64, recB.saltBase64, 'Each configuration must generate a unique random salt')
   assert.notEqual(recA.verifierBase64, recB.verifierBase64)
 
-  const recoveryKeyLike = 'EsT6abcDefGhiJklMnoPqrStuVwxYz1234567890'
-  assert.equal(validateDeviceLockPin(recoveryKeyLike).valid, false)
+  const recoveryKeyLike = 'Es' + 'A'.repeat(24)
+  const recoveryKeyResult = validateDeviceLockPin(recoveryKeyLike)
+  assert.equal(recoveryKeyResult.valid, false)
+  assert.match(recoveryKeyResult.error ?? '', /Recovery Key/i)
   assert.equal(validateDeviceLockPin('123').valid, false)
   assert.equal(validateDeviceLockPin('1234').valid, true)
 })

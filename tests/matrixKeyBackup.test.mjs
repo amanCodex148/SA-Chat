@@ -534,7 +534,12 @@ test('MatrixKeyBackupService deduplicates concurrent restores via single-flight 
 
 test('restoreWithRecoveryKey recovers via direct room-key backup decryption key when m.megolm_backup.v1 is missing from Secret Storage', async () => {
   const secretStorageKey = createRandomKeyMaterial()
-  const directBackupKey = createRandomKeyMaterial()
+  const directKeyPair = crypto.generateKeyPairSync('x25519')
+  const directPrivateJwk = directKeyPair.privateKey.export({ format: 'jwk' })
+  const directPublicJwk = directKeyPair.publicKey.export({ format: 'jwk' })
+  const directRaw = new Uint8Array(Buffer.from(directPrivateJwk.d, 'base64url'))
+  const directBackupKey = { raw: directRaw, encoded: encodeRecoveryKey(directRaw) }
+  const directPublicKeyBase64 = Buffer.from(directPublicJwk.x, 'base64url').toString('base64').replace(/=+$/g, '')
   const wrongBackupKey = createRandomKeyMaterial()
   const keyInfo = { algorithm: 'm.secret_storage.v1.aes-hmac-sha2', iv: 'iv-d', mac: 'mac-d' }
   const harness = createFakeSecretStorageClient({
@@ -550,11 +555,22 @@ test('restoreWithRecoveryKey recovers via direct room-key backup decryption key 
       ['m.cross_signing.self_signing', ['key-default']],
       ['m.cross_signing.user_signing', ['key-default']],
     ]),
-    backupInfo: { version: '1', count: 9 },
+    backupInfo: {
+      version: '1',
+      count: 9,
+      algorithm: 'm.megolm_backup.v1.curve25519-aes-sha2',
+      auth_data: { public_key: directPublicKeyBase64 },
+    },
     backupTrusted: true,
     backupMatchesKey: false,
     expectedBackupKeyRaw: directBackupKey.raw,
   })
+  let storeBackupKeyCalls = 0
+  const origStoreBackupKey = harness.client.getCrypto().storeSessionBackupPrivateKey
+  harness.client.getCrypto().storeSessionBackupPrivateKey = async (...args) => {
+    storeBackupKeyCalls += 1
+    return await origStoreBackupKey(...args)
+  }
 
   const svc = new MatrixKeyBackupService(harness.client, userId, { keyStore: harness.keyStore })
 
@@ -565,25 +581,28 @@ test('restoreWithRecoveryKey recovers via direct room-key backup decryption key 
   assert.equal(initialSnap.serverSessionCount, 9)
   assert.equal(initialSnap.backupSecretStored, false)
 
-  // Wrong key must be rejected with actionable guidance and must NEVER reset the backup
+  // Wrong key must be rejected BEFORE storeSessionBackupPrivateKey() is ever called
   await assert.rejects(
     () => svc.restoreWithRecoveryKey(wrongBackupKey.encoded),
     /does not match|missing the backup decryption key/i,
   )
+  assert.equal(storeBackupKeyCalls, 0, 'invalid key must NEVER be written into Rust Crypto storage')
   assert.equal(harness.state.resetBackupCalls, 0)
   assert.equal(harness.state.restoreCalls, 0)
 
-  // Secret Storage key unlocks Secret Storage, discovers m.megolm_backup.v1 is missing, and gives clear error
+  // Secret Storage key unlocks Secret Storage, discovers m.megolm_backup.v1 is missing, and NEVER calls storeSessionBackupPrivateKey
   await assert.rejects(
     () => svc.restoreWithRecoveryKey(secretStorageKey.encoded),
     /decryption key \(m\.megolm_backup\.v1\) is missing from Secret Storage/i,
   )
+  assert.equal(storeBackupKeyCalls, 0, 'Secret Storage key must NEVER be written as backup decryption key')
   assert.equal(harness.state.resetBackupCalls, 0)
 
-  // Direct room-key backup decryption key succeeds, heals m.megolm_backup.v1 in Secret Storage, and restores keys!
+  // Valid direct X25519 room-key backup decryption key passes pre-validation, heals m.megolm_backup.v1, and restores keys!
   const result = await svc.restoreWithRecoveryKey(directBackupKey.encoded)
   assert.equal(result.stage, 'done')
   assert.equal(result.importedKeys, 3)
+  assert.equal(storeBackupKeyCalls, 1)
   assert.equal(harness.state.resetBackupCalls, 0)
   assert.equal(harness.state.restoreCalls, 1)
   assert.equal(harness.storedSecrets.has('m.megolm_backup.v1'), true)
@@ -760,5 +779,99 @@ test('P3.1-3: addPassphraseToExistingSecretStorage redacts secret-bearing detail
       assert.equal(/[\r\n\t]/.test(msg), false)
       return true
     },
+  )
+})
+
+test('P0: restoreWithRecoveryKey reports undecrypted historical events even when all backup keys are imported', async () => {
+  const ssKey = createRandomKeyMaterial()
+  const keyInfo = { algorithm: 'm.secret_storage.v1.aes-hmac-sha2', iv: 'iv-u', mac: 'mac-u' }
+  const harness = createFakeSecretStorageClient({
+    initialKeys: new Map([['key-default', { raw: ssKey.raw, info: keyInfo }]]),
+    secrets: new Map([['m.megolm_backup.v1', 'backup-secret']]),
+    secretKeyMap: new Map([['m.megolm_backup.v1', ['key-default']]]),
+    backupInfo: { version: '1', count: 18 },
+    backupTrusted: true,
+    backupMatchesKey: true,
+  })
+  const crypto = harness.client.getCrypto()
+  crypto.restoreKeyBackup = async () => ({ total: 18, imported: 18 })
+  const stuckEvent = {
+    isDecryptionFailure: () => true,
+    getContent: () => ({ body: "Unable to decrypt: DecryptionError: The sender's device has not sent us the keys for this message." }),
+  }
+  harness.client.decryptEventIfNeeded = async () => undefined
+  harness.client.getRooms = () => [{
+    decryptAllEvents: async () => undefined,
+    getLiveTimeline: () => ({ getEvents: () => [stuckEvent] }),
+  }]
+
+  const svc = new MatrixKeyBackupService(harness.client, userId, { keyStore: harness.keyStore })
+  const result = await svc.restoreWithRecoveryKey(ssKey.encoded)
+  assert.equal(result.importedKeys, 18)
+  assert.equal(result.totalKeys, 18)
+  assert.equal(result.decryptedRoomsCount, 0)
+  assert.equal(result.undecryptedEventsCount, 1)
+  assert.equal(result.failedDecryptionRoomsCount, 1)
+  assert.match(result.message, /1 historical message\(s\) across 1 room\(s\) still could not be decrypted/i)
+})
+
+test('P0: restoreWithRecoveryKey rejects if homeserver backup version changes mid-recovery', async () => {
+  const ssKey = createRandomKeyMaterial()
+  const keyInfo = { algorithm: 'm.secret_storage.v1.aes-hmac-sha2', iv: 'iv-v', mac: 'mac-v' }
+  const harness = createFakeSecretStorageClient({
+    initialKeys: new Map([['key-default', { raw: ssKey.raw, info: keyInfo }]]),
+    secrets: new Map([['m.megolm_backup.v1', 'backup-secret']]),
+    secretKeyMap: new Map([['m.megolm_backup.v1', ['key-default']]]),
+    backupInfo: { version: '1', count: 5 },
+    backupTrusted: true,
+    backupMatchesKey: true,
+  })
+  const crypto = harness.client.getCrypto()
+  crypto.checkKeyBackupAndEnable = async () => ({
+    backupInfo: { version: '2', count: 5 },
+    trustInfo: { trusted: true, matchesDecryptionKey: true },
+  })
+
+  const svc = new MatrixKeyBackupService(harness.client, userId, { keyStore: harness.keyStore })
+  await assert.rejects(
+    () => svc.restoreWithRecoveryKey(ssKey.encoded),
+    /backup version changed during recovery \(from v1 to v2\)/i,
+  )
+})
+
+test('P0-2: matchesKeyBackupPublicKey validates real X25519 keypairs and fails closed on mismatch or bad algorithm', async () => {
+  const { matchesKeyBackupPublicKey } = await import('../src/matrixKeyBackup.ts')
+  const pair = crypto.generateKeyPairSync('x25519')
+  const privRaw = new Uint8Array(Buffer.from(pair.privateKey.export({ format: 'jwk' }).d, 'base64url'))
+  const pubBase64 = Buffer.from(pair.publicKey.export({ format: 'jwk' }).x, 'base64url').toString('base64')
+  const wrongRaw = new Uint8Array(crypto.randomBytes(32))
+
+  assert.equal(
+    await matchesKeyBackupPublicKey(privRaw, {
+      algorithm: 'm.megolm_backup.v1.curve25519-aes-sha2',
+      auth_data: { public_key: pubBase64 },
+    }),
+    true,
+  )
+  assert.equal(
+    await matchesKeyBackupPublicKey(wrongRaw, {
+      algorithm: 'm.megolm_backup.v1.curve25519-aes-sha2',
+      auth_data: { public_key: pubBase64 },
+    }),
+    false,
+  )
+  assert.equal(
+    await matchesKeyBackupPublicKey(privRaw, {
+      algorithm: 'm.megolm_backup.v1.unknown',
+      auth_data: { public_key: pubBase64 },
+    }),
+    false,
+  )
+  assert.equal(
+    await matchesKeyBackupPublicKey(privRaw, {
+      algorithm: 'm.megolm_backup.v1.curve25519-aes-sha2',
+      auth_data: {},
+    }),
+    false,
   )
 })

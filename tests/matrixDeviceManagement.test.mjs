@@ -238,3 +238,26 @@ test('P1-4: revokeMatrixDevice fails closed on omitted allowCurrentDevice and re
   )
   assert.equal(deleteCalls, 1)
 })
+
+test('P1: revokeMatrixDevice treats already-removed device (M_NOT_FOUND / 404) as completed', async () => {
+  let refreshed = false
+  const fakeClient = {
+    deleteDevice: async () => {
+      const err = new Error('Device not found')
+      err.errcode = 'M_NOT_FOUND'
+      err.httpStatus = 404
+      throw err
+    },
+    getCrypto: () => ({
+      getUserDeviceInfo: async () => { refreshed = true; return new Map() },
+    }),
+  }
+  await revokeMatrixDevice(
+    fakeClient,
+    '@alice:example.test',
+    'OLD_REMOVED_DEVICE',
+    async () => 'password',
+    { targetUserId: '@alice:example.test', currentDeviceId: 'DEV_CURRENT' },
+  )
+  assert.equal(refreshed, true)
+})

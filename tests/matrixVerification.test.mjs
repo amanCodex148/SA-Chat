@@ -229,7 +229,8 @@ test('specific-device verification requires ready cross-signing and targets an a
 })
 
 test('DM verification requires a joined encrypted room and another user', async (t) => {
-  const { service, requests } = createHarness({ room: makeRoom() })
+  const { service, crypto, requests } = createHarness({ room: makeRoom() })
+  crypto.identityExists = true
   t.after(() => service.dispose())
   await service.requestVerificationDM(peerUserId, '!dm:example.test')
   assert.deepEqual(requests.dm, { userId: peerUserId, roomId: '!dm:example.test' })
@@ -1623,4 +1624,509 @@ test('getRoomSecuritySummary: multiple historical requests use most recent flow'
   assert.equal(summary.failedDeviceCount, 0)
   const peer = summary.members.find((m) => m.userId === peerUserId)
   assert.equal(peer.devices[0].status, 'unverified')
+})
+
+test('P0-3: evaluateDeviceTrustState applies identical rules to current and remote devices and never upgrades local-only trust', async () => {
+  const { evaluateDeviceTrustState, deviceTrustFromState } = await import('../src/matrixVerification.ts')
+
+  assert.equal(evaluateDeviceTrustState(null), 'unknown')
+  assert.equal(evaluateDeviceTrustState({ blocked: true, crossSigningVerified: true, localVerified: true }), 'blocked')
+  assert.equal(evaluateDeviceTrustState({ blocked: false, crossSigningVerified: true, localVerified: false }), 'verified_cross_signed')
+  assert.equal(evaluateDeviceTrustState({ blocked: false, crossSigningVerified: false, localVerified: true }), 'verified_local_only')
+  assert.equal(evaluateDeviceTrustState({ blocked: false, crossSigningVerified: false, localVerified: false }), 'unverified')
+
+  assert.equal(deviceTrustFromState('verified_cross_signed'), 'verified')
+  assert.equal(deviceTrustFromState('verified_local_only'), 'unverified')
+  assert.equal(deviceTrustFromState('unverified'), 'unverified')
+  assert.equal(deviceTrustFromState('blocked'), 'blocked')
+  assert.equal(deviceTrustFromState('unknown'), 'unknown')
+})
+
+test('P0-3: remote device with localVerified=true only is classified as verified_local_only (never cross-signed verified)', async () => {
+  const { crypto } = makeCrypto()
+  crypto.getDeviceVerificationStatus = async (_userId, deviceId) => ({
+    blocked: false,
+    localVerified: true,
+    crossSigningVerified: false,
+    signedByOwner: false,
+    isVerified: () => true,
+  })
+  const room = {
+    roomId: '!dm:example.test',
+    name: 'Bob',
+    hasEncryptionStateEvent: () => true,
+    getMyMembership: () => 'join',
+    getMember: (id) => ({ userId: id, name: id === ownUserId ? 'Alice' : 'Bob', membership: 'join' }),
+    getJoinedMembers: () => [
+      { userId: ownUserId, name: 'Alice', membership: 'join' },
+      { userId: peerUserId, name: 'Bob', membership: 'join' },
+    ],
+  }
+  const client = new FakeClient(crypto, room)
+  const service = new MatrixVerificationService(client, ownUserId, ownDeviceId, {
+    isSecureContext: () => true,
+    onSnapshot: () => {},
+  })
+  service.start()
+  service.setObservedUsers([ownUserId, peerUserId])
+  await service.refreshDevices()
+
+  const snap = service.getSnapshot()
+  const ownDevice = snap.users.find((u) => u.userId === ownUserId)?.devices.find((d) => d.deviceId === ownDeviceId)
+  const peerDevice = snap.users.find((u) => u.userId === peerUserId)?.devices.find((d) => d.deviceId === 'DEVICE_B')
+  assert.equal(ownDevice?.trustState, 'verified_local_only')
+  assert.equal(ownDevice?.trust, 'unverified')
+  assert.equal(peerDevice?.trustState, 'verified_local_only')
+  assert.equal(peerDevice?.trust, 'unverified')
+
+  const summary = service.getRoomSecuritySummary('!dm:example.test')
+  assert.equal(summary?.overallStatus, 'unverified')
+  assert.equal(summary?.verifiedDeviceCount, 0)
+  assert.equal(summary?.localOnlyVerifiedDeviceCount, 3)
+  service.dispose()
+})
+
+test('P0-3: onKeysChanged / onTrustChanged / onDevicesUpdated do not cancel pending forced trust refresh', async () => {
+  const { crypto } = makeCrypto()
+  const forceCalls = []
+  const origGetUserDeviceInfo = crypto.getUserDeviceInfo
+  crypto.getUserDeviceInfo = async (userIds, force) => {
+    forceCalls.push(Boolean(force))
+    return origGetUserDeviceInfo(userIds, force)
+  }
+  const client = new FakeClient(crypto)
+  const service = new MatrixVerificationService(client, ownUserId, ownDeviceId, {
+    isSecureContext: () => true,
+    onSnapshot: () => {},
+  })
+  service.start()
+  await service.refreshDevices()
+  forceCalls.length = 0
+
+  // Trigger a scheduled forced trust refresh (short delay for test determinism)
+  service.scheduleTrustRefresh(60)
+  // Fire cache events before the forced refresh fires — must NOT cancel it
+  client.emit(CryptoEvent.KeysChanged)
+  client.emit(CryptoEvent.UserTrustStatusChanged, ownUserId)
+  client.emit(CryptoEvent.DevicesUpdated, [ownUserId])
+
+  await new Promise((resolve) => setTimeout(resolve, 140))
+  assert.ok(forceCalls.includes(true), 'pending forced /keys/query trust refresh must still execute after cache events')
+  service.dispose()
+})
+
+test('BUG-001: requestVerificationDM refreshes peer cross-signing identity and devices before calling SDK', async () => {
+  const { crypto } = makeCrypto()
+  const callOrder = []
+  crypto.userHasCrossSigningKeys = async (uid, force) => {
+    callOrder.push(`userHasCrossSigningKeys:${uid}:${Boolean(force)}`)
+    return true
+  }
+  crypto.getUserDeviceInfo = async (uids, force) => {
+    callOrder.push(`getUserDeviceInfo:${uids.join(',')}:${Boolean(force)}`)
+    return new Map(uids.map((id) => [id, new Map([['DEV_B', { deviceId: 'DEV_B' }]])]))
+  }
+  crypto.getUserVerificationStatus = async (uid) => {
+    callOrder.push(`getUserVerificationStatus:${uid}`)
+    return {
+      known: true,
+      isVerified: () => false,
+      isCrossSigningVerified: () => false,
+      wasCrossSigningVerified: () => false,
+      needsUserApproval: false,
+    }
+  }
+  crypto.requestVerificationDM = async (uid, rid) => {
+    callOrder.push(`requestVerificationDM:${uid}:${rid}`)
+    return new FakeRequest({ otherUserId: uid, roomId: rid })
+  }
+
+  const room = makeRoom()
+  const client = new FakeClient(crypto, room)
+  const service = new MatrixVerificationService(client, ownUserId, ownDeviceId, {
+    isSecureContext: () => true,
+    onSnapshot: () => {},
+  })
+  service.start()
+  await service.refreshDevices()
+  callOrder.length = 0
+
+  await service.requestVerificationDM(peerUserId, '!dm:example.test')
+  assert.deepEqual(callOrder, [
+    `userHasCrossSigningKeys:${peerUserId}:true`,
+    `getUserDeviceInfo:${peerUserId}:true`,
+    `getUserVerificationStatus:${peerUserId}`,
+    `requestVerificationDM:${peerUserId}:!dm:example.test`,
+  ])
+  service.dispose()
+})
+
+test('BUG-001: requestVerificationDM rejects peer without published cross-signing keys without calling SDK', async () => {
+  const { crypto } = makeCrypto()
+  let sdkCalled = false
+  crypto.userHasCrossSigningKeys = async () => false
+  crypto.requestVerificationDM = async () => {
+    sdkCalled = true
+    return new FakeRequest({ otherUserId: peerUserId, roomId: '!dm:example.test' })
+  }
+
+  const client = new FakeClient(crypto, makeRoom())
+  const service = new MatrixVerificationService(client, ownUserId, ownDeviceId, {
+    isSecureContext: () => true,
+    onSnapshot: () => {},
+  })
+  service.start()
+
+  await assert.rejects(
+    () => service.requestVerificationDM(peerUserId, '!dm:example.test'),
+    /has not set up Matrix cross-signing/i,
+  )
+  assert.equal(sdkCalled, false)
+  service.dispose()
+})
+
+test('BUG-001: requestVerificationDM aborts cleanly when identity refresh or device refresh fails', async () => {
+  const { crypto } = makeCrypto()
+  let sdkCalled = false
+  crypto.requestVerificationDM = async () => {
+    sdkCalled = true
+    return new FakeRequest({ otherUserId: peerUserId, roomId: '!dm:example.test' })
+  }
+  const client = new FakeClient(crypto, makeRoom())
+  const service = new MatrixVerificationService(client, ownUserId, ownDeviceId, {
+    isSecureContext: () => true,
+    onSnapshot: () => {},
+  })
+  service.start()
+
+  // Identity refresh failure
+  crypto.userHasCrossSigningKeys = async () => { throw new Error('network timeout') }
+  await assert.rejects(
+    () => service.requestVerificationDM(peerUserId, '!dm:example.test'),
+    /Could not check this person’s cross-signing identity/i,
+  )
+  assert.equal(sdkCalled, false)
+
+  // Device refresh failure
+  crypto.userHasCrossSigningKeys = async () => true
+  crypto.getUserDeviceInfo = async () => { throw new Error('503 unavailable') }
+  await assert.rejects(
+    () => service.requestVerificationDM(peerUserId, '!dm:example.test'),
+    /Could not load this person’s active device list/i,
+  )
+  assert.equal(sdkCalled, false)
+  service.dispose()
+})
+
+test('BUG-001: requestVerificationDM translates residual unknown userId and rejects invalid IDs', async () => {
+  const { crypto } = makeCrypto()
+  crypto.userHasCrossSigningKeys = async () => true
+  crypto.requestVerificationDM = async (uid) => { throw new Error(`unknown userId ${uid}`) }
+  const client = new FakeClient(crypto, makeRoom())
+  const service = new MatrixVerificationService(client, ownUserId, ownDeviceId, {
+    isSecureContext: () => true,
+    onSnapshot: () => {},
+  })
+  service.start()
+
+  await assert.rejects(
+    () => service.requestVerificationDM('invalid-user', '!dm:example.test'),
+    /valid Matrix user ID/i,
+  )
+  await assert.rejects(
+    () => service.requestVerificationDM(peerUserId, 'invalid-room'),
+    /valid encrypted room/i,
+  )
+  await assert.rejects(
+    () => service.requestVerificationDM(peerUserId, '!dm:example.test'),
+    /cross-signing identity is not available on this device yet/i,
+  )
+  service.dispose()
+})
+
+test('BUG-001: concurrent duplicate requestVerificationDM calls deduplicate without extra refreshes', async () => {
+  const { crypto } = makeCrypto()
+  let identityCalls = 0
+  let releasePeerIdentity
+  const baseUserHasCrossSigningKeys = crypto.userHasCrossSigningKeys
+  crypto.userHasCrossSigningKeys = async (uid) => {
+    if (uid !== peerUserId) return baseUserHasCrossSigningKeys(uid)
+    identityCalls += 1
+    await new Promise((resolve) => { releasePeerIdentity = resolve })
+    return true
+  }
+  const client = new FakeClient(crypto, makeRoom())
+  const service = new MatrixVerificationService(client, ownUserId, ownDeviceId, {
+    isSecureContext: () => true,
+    onSnapshot: () => {},
+  })
+  service.start()
+  await service.refreshDevices()
+
+  const first = service.requestVerificationDM(peerUserId, '!dm:example.test')
+  await assert.rejects(
+    () => service.requestVerificationDM(peerUserId, '!dm:example.test'),
+    /already in progress/i,
+  )
+  releasePeerIdentity()
+  await first
+  assert.equal(identityCalls, 1)
+  service.dispose()
+})
+
+test('P0-3 matrix: blocked device overrides crossSigningVerified and localVerified and clears stale verified state on refresh', async () => {
+  const { crypto } = makeCrypto()
+  let peerBlocked = false
+  crypto.getDeviceVerificationStatus = async (_userId, deviceId) => ({
+    blocked: deviceId === 'DEVICE_B' && peerBlocked,
+    localVerified: true,
+    crossSigningVerified: true,
+    signedByOwner: true,
+    isVerified: () => !(deviceId === 'DEVICE_B' && peerBlocked),
+  })
+  const room = makeRoom()
+  const client = new FakeClient(crypto, room)
+  const service = new MatrixVerificationService(client, ownUserId, ownDeviceId, {
+    isSecureContext: () => true,
+    onSnapshot: () => {},
+  })
+  service.start()
+  service.setObservedUsers([ownUserId, peerUserId])
+  await service.refreshDevices()
+
+  // Initially cross-signed verified
+  let snap = service.getSnapshot()
+  let peerDev = snap.users.find((u) => u.userId === peerUserId)?.devices.find((d) => d.deviceId === 'DEVICE_B')
+  assert.equal(peerDev?.trustState, 'verified_cross_signed')
+  assert.equal(peerDev?.trust, 'verified')
+  assert.equal(service.getRoomSecuritySummary('!dm:example.test')?.overallStatus, 'verified')
+
+  // Simulate SDK block (LocalTrust.BlackListed) followed by explicit refreshDevices()
+  peerBlocked = true
+  await service.refreshDevices({ forceDownload: true })
+
+  snap = service.getSnapshot()
+  peerDev = snap.users.find((u) => u.userId === peerUserId)?.devices.find((d) => d.deviceId === 'DEVICE_B')
+  assert.equal(peerDev?.trustState, 'blocked')
+  assert.equal(peerDev?.trust, 'blocked')
+  const summary = service.getRoomSecuritySummary('!dm:example.test')
+  assert.equal(summary?.overallStatus, 'warning')
+  assert.equal(summary?.blockedDeviceCount, 1)
+  assert.equal(summary?.verifiedDeviceCount, 2)
+  assert.equal(summary?.members.find((m) => m.userId === peerUserId)?.devices[0]?.status, 'blocked')
+  service.dispose()
+})
+
+test('P0-3 matrix: locked cross-signing does not downgrade an independently verified cross-signed device', async () => {
+  const { crypto } = makeCrypto()
+  crypto.crossSigningReady = false // cross-signing locked / private keys not cached
+  crypto.secretStorageReady = true
+  crypto.identityExists = true
+  crypto.getDeviceVerificationStatus = async () => ({
+    blocked: false,
+    localVerified: false,
+    crossSigningVerified: true,
+    signedByOwner: true,
+    isVerified: () => true,
+  })
+  const room = makeRoom()
+  const client = new FakeClient(crypto, room)
+  const service = new MatrixVerificationService(client, ownUserId, ownDeviceId, {
+    isSecureContext: () => true,
+    onSnapshot: () => {},
+  })
+  service.start()
+  service.setObservedUsers([ownUserId, peerUserId])
+  await service.refreshDevices()
+
+  const snap = service.getSnapshot()
+  assert.equal(snap.crossSigningReady, false)
+  const ownDev = snap.users.find((u) => u.userId === ownUserId)?.devices.find((d) => d.deviceId === ownDeviceId)
+  const peerDev = snap.users.find((u) => u.userId === peerUserId)?.devices.find((d) => d.deviceId === 'DEVICE_B')
+  assert.equal(ownDev?.trustState, 'verified_cross_signed')
+  assert.equal(peerDev?.trustState, 'verified_cross_signed')
+  assert.equal(service.getRoomSecuritySummary('!dm:example.test')?.overallStatus, 'verified')
+  service.dispose()
+})
+
+test('P0-3 matrix: network failure during trust refresh never reports verified state', async () => {
+  const { crypto } = makeCrypto()
+  crypto.getUserDeviceInfo = async () => { throw new Error('network unreachable') }
+  crypto.getUserVerificationStatus = async () => { throw new Error('network unreachable') }
+  const room = makeRoom()
+  const client = new FakeClient(crypto, room)
+  const service = new MatrixVerificationService(client, ownUserId, ownDeviceId, {
+    isSecureContext: () => true,
+    onSnapshot: () => {},
+  })
+  service.start()
+  service.setObservedUsers([ownUserId, peerUserId])
+  await service.refreshDevices()
+
+  const summary = service.getRoomSecuritySummary('!dm:example.test')
+  assert.equal(summary?.overallStatus, 'unknown')
+  assert.equal(summary?.verifiedDeviceCount, 0)
+  service.dispose()
+})
+
+test('P0-3 matrix: DeviceVerificationDialog renders distinct labels for Cross-signed, Locally verified, Blocked, and Unknown', () => {
+  const dialogSrc = fs.readFileSync(
+    path.join(process.cwd(), 'src/components/DeviceVerificationDialog.tsx'),
+    'utf8',
+  )
+  assert.match(dialogSrc, /'Cross-signed'/)
+  assert.match(dialogSrc, /'Locally verified'/)
+  assert.match(dialogSrc, /'Blocked on this device'/)
+  assert.match(dialogSrc, /'Status unavailable'/)
+  assert.match(dialogSrc, /'Verified \(cross-signed\)'/)
+  assert.match(dialogSrc, /verified_local_only/)
+})
+
+test('P0-3 matrix: delayed trust propagation transitions unverified -> verified_cross_signed via forced refresh without duplicate requests', async () => {
+  const { crypto } = makeCrypto()
+  let remoteSigned = false
+  let forceRefreshCount = 0
+  const baseGetDevices = crypto.getUserDeviceInfo
+  crypto.getUserDeviceInfo = async (userIds, force) => {
+    if (force) forceRefreshCount += 1
+    return baseGetDevices(userIds, force)
+  }
+  crypto.getDeviceVerificationStatus = async (_userId, deviceId) => ({
+    blocked: false,
+    localVerified: deviceId === ownDeviceId,
+    crossSigningVerified: deviceId === ownDeviceId || (deviceId === 'DEVICE_B' && remoteSigned),
+    signedByOwner: remoteSigned,
+    isVerified: () => deviceId === ownDeviceId || (deviceId === 'DEVICE_B' && remoteSigned),
+  })
+  const room = makeRoom()
+  const client = new FakeClient(crypto, room)
+  const service = new MatrixVerificationService(client, ownUserId, ownDeviceId, {
+    isSecureContext: () => true,
+    onSnapshot: () => {},
+  })
+  service.start()
+  service.setObservedUsers([ownUserId, peerUserId])
+  await service.refreshDevices()
+
+  // Before remote signature propagates: peer is unverified
+  let peerDev = service.getSnapshot().users.find((u) => u.userId === peerUserId)?.devices.find((d) => d.deviceId === 'DEVICE_B')
+  assert.equal(peerDev?.trustState, 'unverified')
+
+  forceRefreshCount = 0
+  service.scheduleTrustRefresh(80)
+  // Cache events arrive early before remote signature propagates
+  client.emit(CryptoEvent.KeysChanged)
+  client.emit(CryptoEvent.UserTrustStatusChanged, peerUserId)
+  // Still unverified before authoritative refresh
+  peerDev = service.getSnapshot().users.find((u) => u.userId === peerUserId)?.devices.find((d) => d.deviceId === 'DEVICE_B')
+  assert.equal(peerDev?.trustState, 'unverified')
+
+  // Remote signature lands before the scheduled forced refresh runs
+  remoteSigned = true
+  await new Promise((r) => setTimeout(r, 150))
+
+  peerDev = service.getSnapshot().users.find((u) => u.userId === peerUserId)?.devices.find((d) => d.deviceId === 'DEVICE_B')
+  assert.equal(peerDev?.trustState, 'verified_cross_signed')
+  assert.equal(forceRefreshCount, 1, 'exactly one authoritative forced refresh must execute')
+  service.dispose()
+})
+
+test('P0-3 block/unblock: calls SDK setDeviceBlocked then refreshes local trust, clearing stale verified state and not auto-promoting on unblock', async () => {
+  const { crypto } = makeCrypto()
+  const callOrder = []
+  let blocked = false
+  crypto.setDeviceBlocked = async (uid, did, value) => {
+    callOrder.push(`setDeviceBlocked:${uid}:${did}:${value}`)
+    blocked = value
+  }
+  const baseGetDevices = crypto.getUserDeviceInfo
+  crypto.getUserDeviceInfo = async (userIds, force) => {
+    callOrder.push(`getUserDeviceInfo:${userIds.join(',')}:${Boolean(force)}`)
+    return baseGetDevices(userIds, force)
+  }
+  crypto.getDeviceVerificationStatus = async (_uid, did) => ({
+    blocked: did === 'DEVICE_B' && blocked,
+    localVerified: false,
+    crossSigningVerified: did === 'DEVICE_B' ? !blocked && false : true,
+    signedByOwner: false,
+    isVerified: () => did !== 'DEVICE_B',
+  })
+
+  const client = new FakeClient(crypto, makeRoom())
+  const service = new MatrixVerificationService(client, ownUserId, ownDeviceId, {
+    isSecureContext: () => true,
+    onSnapshot: () => {},
+  })
+  service.start()
+  service.setObservedUsers([ownUserId, peerUserId])
+  await service.refreshDevices()
+  callOrder.length = 0
+
+  await service.setDeviceBlocked(peerUserId, 'DEVICE_B', true)
+  assert.equal(callOrder[0], `setDeviceBlocked:${peerUserId}:DEVICE_B:true`)
+  assert.ok(callOrder.slice(1).some((c) => c.startsWith('getUserDeviceInfo:')))
+  let peerDev = service.getSnapshot().users.find((u) => u.userId === peerUserId)?.devices.find((d) => d.deviceId === 'DEVICE_B')
+  assert.equal(peerDev?.trustState, 'blocked')
+  assert.equal(peerDev?.trust, 'blocked')
+
+  callOrder.length = 0
+  await service.setDeviceBlocked(peerUserId, 'DEVICE_B', false)
+  assert.equal(callOrder[0], `setDeviceBlocked:${peerUserId}:DEVICE_B:false`)
+  assert.ok(callOrder.slice(1).some((c) => c.startsWith('getUserDeviceInfo:')))
+  peerDev = service.getSnapshot().users.find((u) => u.userId === peerUserId)?.devices.find((d) => d.deviceId === 'DEVICE_B')
+  assert.equal(peerDev?.trustState, 'unverified')
+  assert.equal(peerDev?.trust, 'unverified')
+  service.dispose()
+})
+
+test('P0-3 block/unblock: validates IDs, blocks active self-block, rejects duplicates, and surfaces mutation/refresh failures distinctly', async () => {
+  const { crypto } = makeCrypto()
+  let blockedState = false
+  let releaseMutation
+  crypto.setDeviceBlocked = async (_uid, _did, value) => {
+    blockedState = value
+  }
+  crypto.getDeviceVerificationStatus = async (_uid, did) => ({
+    blocked: did === 'DEVICE_B' && blockedState,
+    localVerified: false,
+    crossSigningVerified: true,
+    signedByOwner: true,
+    isVerified: () => !(did === 'DEVICE_B' && blockedState),
+  })
+  const client = new FakeClient(crypto, makeRoom())
+  const service = new MatrixVerificationService(client, ownUserId, ownDeviceId, {
+    isSecureContext: () => true,
+    onSnapshot: () => {},
+  })
+  service.start()
+  service.setObservedUsers([ownUserId, peerUserId])
+  await service.refreshDevices()
+
+  await assert.rejects(() => service.setDeviceBlocked('bad-user', 'DEVICE_B', true), /valid Matrix user ID/i)
+  await assert.rejects(() => service.setDeviceBlocked(peerUserId, '   ', true), /valid Matrix device ID/i)
+  await assert.rejects(() => service.setDeviceBlocked(ownUserId, ownDeviceId, true), /active device cannot be blocked/i)
+
+  // SDK mutation failure does not flip UI state to blocked
+  crypto.setDeviceBlocked = async () => { throw new Error('Unknown device') }
+  await assert.rejects(() => service.setDeviceBlocked(peerUserId, 'DEVICE_B', true), /Unknown device/i)
+  let peerDev = service.getSnapshot().users.find((u) => u.userId === peerUserId)?.devices.find((d) => d.deviceId === 'DEVICE_B')
+  assert.equal(peerDev?.trustState, 'verified_cross_signed')
+
+  // Concurrent duplicate rejected
+  crypto.setDeviceBlocked = async () => {
+    await new Promise((resolve) => { releaseMutation = resolve })
+  }
+  const first = service.setDeviceBlocked(peerUserId, 'DEVICE_B', true)
+  await assert.rejects(() => service.setDeviceBlocked(peerUserId, 'DEVICE_B', true), /already in progress/i)
+  releaseMutation()
+  await first
+
+  // Refresh failure reported distinctly after mutation succeeds
+  crypto.setDeviceBlocked = async () => { blockedState = true }
+  crypto.getUserDeviceInfo = async () => { throw new Error('IDB read error') }
+  await assert.rejects(
+    () => service.setDeviceBlocked(peerUserId, 'DEVICE_B', true),
+    /blocked locally, but refreshing trust status failed/i,
+  )
+  service.dispose()
 })

@@ -19,6 +19,63 @@ import {
   type PassphraseMigrationResult,
 } from './matrixSecretStorage.ts'
 
+const X25519_PKCS8_PREFIX = new Uint8Array([
+  0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+  0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20,
+])
+
+function normalizeBase64Unpadded(value: string): string {
+  return value.trim().replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/g, '')
+}
+
+function constantTimeStringEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  }
+  return diff === 0
+}
+
+/**
+ * Validate a raw 32-byte X25519 Megolm backup decryption key against `info.auth_data.public_key`
+ * BEFORE calling `crypto.storeSessionBackupPrivateKey()`, upholding the `matrix-js-sdk@45.2.0` contract.
+ * Never persists unverified key material into Rust Crypto storage.
+ */
+export async function matchesKeyBackupPublicKey(
+  candidatePrivateKey: Uint8Array,
+  info: Pick<KeyBackupInfo, 'algorithm' | 'auth_data'>,
+): Promise<boolean> {
+  if (info.algorithm !== 'm.megolm_backup.v1.curve25519-aes-sha2') return false
+  const expectedRaw = (info.auth_data as { public_key?: unknown } | undefined)?.public_key
+  if (typeof expectedRaw !== 'string' || !expectedRaw.trim()) return false
+  if (candidatePrivateKey.byteLength !== 32) return false
+  if (!globalThis.crypto?.subtle) return false
+
+  const pkcs8 = new Uint8Array(48)
+  try {
+    pkcs8.set(X25519_PKCS8_PREFIX, 0)
+    pkcs8.set(candidatePrivateKey, 16)
+    const key = await globalThis.crypto.subtle.importKey(
+      'pkcs8',
+      pkcs8,
+      { name: 'X25519' },
+      true,
+      ['deriveBits'],
+    )
+    const jwk = await globalThis.crypto.subtle.exportKey('jwk', key)
+    if (typeof jwk.x !== 'string' || !jwk.x) return false
+    return constantTimeStringEqual(
+      normalizeBase64Unpadded(jwk.x),
+      normalizeBase64Unpadded(expectedRaw),
+    )
+  } catch {
+    return false
+  } finally {
+    pkcs8.fill(0)
+  }
+}
+
 export type KeyBackupState =
   | 'not_configured'
   | 'setting_up'
@@ -66,6 +123,8 @@ export type RecoveryProgress = {
   importedKeys?: number
   failedKeys?: number
   decryptedRoomsCount?: number
+  undecryptedEventsCount?: number
+  failedDecryptionRoomsCount?: number
   completedAt?: number
   message?: string
   error?: string
@@ -671,23 +730,20 @@ export class MatrixKeyBackupService {
             await crypto.loadSessionBackupPrivateKeyFromSecretStorage()
             return
           }
-          // Secret Storage unlocked, but m.megolm_backup.v1 is missing or encrypted under another key: check direct backup key.
-          if (typeof crypto.storeSessionBackupPrivateKey === 'function') {
-            await crypto.storeSessionBackupPrivateKey(decoded, info.version)
-            const trust = await crypto.isKeyBackupTrusted(info)
-            if (trust.matchesDecryptionKey) {
-              await this.healBackupSecretInStorage(decoded)
-              return
-            }
-          }
+          // Do NOT treat Secret Storage key bytes as Megolm backup decryption key bytes.
           throw new Error(
             `Secret Storage unlocked, but backup v${info.version} decryption key (m.megolm_backup.v1) is missing from Secret Storage. Import the backup recovery key directly or verify from another trusted device.`,
           )
         }
 
-        // Key did not match Secret Storage: test whether it is the direct Room-Key Backup Decryption Key.
+        // Key did not match Secret Storage: validate against the server backup's public key
+        // BEFORE calling storeSessionBackupPrivateKey() so invalid keys are never persisted.
+        const matchesBackup = await matchesKeyBackupPublicKey(decoded, info)
+        if (!matchesBackup) {
+          throw new Error('That recovery key does not match this account’s Secret Storage or server key backup.')
+        }
         if (typeof crypto.storeSessionBackupPrivateKey !== 'function') {
-          throw new Error('That recovery key does not match this account’s Secret Storage key.')
+          throw new Error('This device does not support importing a direct backup decryption key.')
         }
         await crypto.storeSessionBackupPrivateKey(decoded, info.version)
         const trust = await crypto.isKeyBackupTrusted(info)
@@ -833,6 +889,9 @@ export class MatrixKeyBackupService {
         if (!info?.version) {
           throw new Error('No encrypted message-key backup is available on the homeserver.')
         }
+        if (info.version !== initialInfo.version) {
+          throw new Error(`The homeserver key backup version changed during recovery (from v${initialInfo.version} to v${info.version}). Refresh backup status and retry.`)
+        }
         const trust = checked?.trustInfo ?? await crypto.isKeyBackupTrusted(info)
         if (!trust.trusted) {
           throw new Error('This homeserver key backup is not signed by a trusted device or cross-signing identity. SA Chat will not restore an untrusted backup.')
@@ -896,12 +955,37 @@ export class MatrixKeyBackupService {
 
         const rooms = typeof this.client.getRooms === 'function' ? this.client.getRooms() : []
         let decryptedRoomsCount = 0
+        let undecryptedEventsCount = 0
+        let failedDecryptionRoomsCount = 0
         await Promise.all(rooms.map(async (room) => {
           try {
             await room.decryptAllEvents()
-            decryptedRoomsCount += 1
+            const timelineEvents = typeof room.getLiveTimeline === 'function'
+              ? room.getLiveTimeline().getEvents()
+              : []
+            let roomUndecrypted = 0
+            for (const event of timelineEvents) {
+              const stillFailed = () =>
+                Boolean(event?.isDecryptionFailure?.())
+                || (typeof event?.getContent === 'function'
+                  && typeof event.getContent()?.body === 'string'
+                  && event.getContent().body.includes('Unable to decrypt: DecryptionError'))
+              if (!stillFailed()) continue
+              if (typeof this.client.decryptEventIfNeeded === 'function') {
+                await this.client.decryptEventIfNeeded(event, { emit: true } as never).catch(() => undefined)
+              }
+              if (stillFailed()) {
+                roomUndecrypted += 1
+              }
+            }
+            if (roomUndecrypted > 0) {
+              undecryptedEventsCount += roomUndecrypted
+              failedDecryptionRoomsCount += 1
+            } else {
+              decryptedRoomsCount += 1
+            }
           } catch {
-            // Leave undecrypted rooms uncounted.
+            failedDecryptionRoomsCount += 1
           }
         }))
 
@@ -911,18 +995,32 @@ export class MatrixKeyBackupService {
         this.snapshot = { ...this.snapshot, lastRecoveredAt: Date.now(), lastSyncedAt: Date.now() }
         await this.refreshStatus({ forceServerCheck: true })
 
+        const failedKeys = Math.max(0, restoreResult.total - restoreResult.imported)
+        let message: string
+        if (undecryptedEventsCount > 0) {
+          message = restoreResult.imported > 0
+            ? `Imported ${restoreResult.imported} of ${restoreResult.total} room keys, but ${undecryptedEventsCount} historical message(s) across ${failedDecryptionRoomsCount} room(s) still could not be decrypted. Some sender keys may not be present in this backup.`
+            : `Backup access verified, but ${undecryptedEventsCount} historical message(s) across ${failedDecryptionRoomsCount} room(s) still could not be decrypted. Some sender keys may not be present in this backup.`
+        } else if (restoreResult.total > 0 && restoreResult.imported === 0) {
+          message = `Backup contained ${restoreResult.total} key(s), but none could be imported into this device.`
+        } else if (restoreResult.imported > 0) {
+          message = `Restored ${restoreResult.imported} of ${restoreResult.total} room keys and decrypted ${decryptedRoomsCount} room(s).`
+        } else {
+          message = 'Verified backup access. No additional room keys were needed from backup.'
+        }
+
         const finalState: RecoveryProgress = {
           active: false,
           method,
           stage: 'done',
           totalKeys: restoreResult.total,
           importedKeys: restoreResult.imported,
-          failedKeys: Math.max(0, restoreResult.total - restoreResult.imported),
+          failedKeys,
           decryptedRoomsCount,
+          undecryptedEventsCount,
+          failedDecryptionRoomsCount,
           completedAt: Date.now(),
-          message: restoreResult.imported > 0
-            ? `Restored ${restoreResult.imported} of ${restoreResult.total} room keys across ${decryptedRoomsCount} room(s).`
-            : 'Verified backup access. No additional room keys were needed from backup.',
+          message,
         }
         this.updateRecovery(finalState)
         return finalState

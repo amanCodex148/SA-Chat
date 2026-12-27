@@ -60,6 +60,12 @@ services:
       SYNAPSE_RC_LOGIN_BURST: ${SYNAPSE_RC_LOGIN_BURST:-5}
       SYNAPSE_RC_MESSAGE_PER_SECOND: ${SYNAPSE_RC_MESSAGE_PER_SECOND:-0.5}
       SYNAPSE_RC_MESSAGE_BURST: ${SYNAPSE_RC_MESSAGE_BURST:-20}
+      SYGNAL_WHITELIST_IP: ${SYGNAL_STATIC_IP:-172.30.250.10}
+    extra_hosts:
+      - "sygnal:${SYGNAL_STATIC_IP:-172.30.250.10}"
+    networks:
+      - default
+      - push_net
     volumes:
       - synapse_data:/data
       - ./ops/matrix/homeserver.yaml:/config/homeserver.yaml:ro
@@ -187,6 +193,10 @@ services:
       SYGNAL_APP_ID: ${SYGNAL_APP_ID:-chat.sa.webpush}
       SYGNAL_VAPID_CONTACT_EMAIL: ${SYGNAL_VAPID_CONTACT_EMAIL:-notifications@sa-chat.local}
       SYGNAL_PUBLIC_NOTIFY_URL: ${SYGNAL_PUBLIC_NOTIFY_URL:-http://sygnal:5000/_matrix/push/v1/notify}
+    networks:
+      default: {}
+      push_net:
+        ipv4_address: ${SYGNAL_STATIC_IP:-172.30.250.10}
     volumes:
       - sygnal_data:/data
       - sygnal_public:/public
@@ -236,6 +246,13 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
+networks:
+  push_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: ${SYGNAL_SUBNET:-172.30.250.0/28}
 volumes:
   postgres_data:
   redis_data:

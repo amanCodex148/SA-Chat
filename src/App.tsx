@@ -63,7 +63,10 @@ import { ImageViewerModal, type ViewerImageItem } from './components/ImageViewer
 import { NotificationSettingsSection } from './components/NotificationSettingsSection'
 import { extractClipboardImageFiles, readImageDimensions, revokePendingPastedImages, type PendingPastedImage } from './clipboardImagePaste'
 import {
+  awaitServiceWorkerRegistration,
   DEFAULT_PUSH_APP_ID,
+  DEFAULT_SW_READY_TIMEOUT_MS,
+  formatServiceWorkerError,
   isLocalOnlyOrigin,
   loadPushGatewayConfig,
   loadStoredWebPushMeta,
@@ -72,6 +75,7 @@ import {
   unregisterPushersForRevokedDevice,
   type PushGatewayConfig,
   type PushSubscriptionStatus,
+  type ServiceWorkerReadinessResult,
 } from './webPush'
 import { InvitationsView } from './components/InvitationsView'
 import {
@@ -282,6 +286,8 @@ export default function App() {
   const pushGatewayConfigRef = useRef<PushGatewayConfig>(pushGatewayConfig)
   pushGatewayConfigRef.current = pushGatewayConfig
   const swRegistrationRef = useRef<ServiceWorkerRegistration | null>(null)
+  const swRegistrationErrorRef = useRef<string | null>(null)
+  const pushToggleInFlightRef = useRef(false)
   const pendingOpenRoomRef = useRef<string | null>(null)
   const openRoomRef = useRef<((room: sdk.Room) => Promise<void>) | null>(null)
   const roomsRef = useRef<sdk.Room[]>(rooms)
@@ -444,17 +450,32 @@ export default function App() {
     })
   }, [])
 
+  const resolveActiveSwRegistration = useCallback(async (timeoutMs = DEFAULT_SW_READY_TIMEOUT_MS): Promise<ServiceWorkerReadinessResult> => {
+    const result = await awaitServiceWorkerRegistration({
+      serviceWorker: typeof navigator !== 'undefined' && 'serviceWorker' in navigator ? navigator.serviceWorker : null,
+      cachedRegistration: swRegistrationRef.current,
+      registrationError: swRegistrationErrorRef.current,
+      timeoutMs,
+    })
+    if (result.ok) {
+      swRegistrationRef.current = result.registration
+      swRegistrationErrorRef.current = null
+    }
+    return result
+  }, [])
+
   const postToServiceWorker = useCallback(async (message: Record<string, unknown>) => {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return
+    if (swRegistrationErrorRef.current) return
     try {
-      const reg = swRegistrationRef.current ?? (await navigator.serviceWorker.ready)
-      swRegistrationRef.current = reg
-      const worker = reg.active ?? navigator.serviceWorker.controller
+      const readiness = await resolveActiveSwRegistration()
+      if (!readiness.ok) return
+      const worker = readiness.registration.active ?? navigator.serviceWorker.controller
       worker?.postMessage(message)
     } catch {
       // Ignore unavailable service worker runtime
     }
-  }, [])
+  }, [resolveActiveSwRegistration])
 
   const syncServiceWorkerPrefs = useCallback((prefs: NotificationPreferences, userId?: string | null) => {
     void postToServiceWorker({
@@ -470,16 +491,9 @@ export default function App() {
   }, [postToServiceWorker])
 
   const getActiveSwRegistration = useCallback(async (): Promise<ServiceWorkerRegistration | null> => {
-    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null
-    if (swRegistrationRef.current) return swRegistrationRef.current
-    try {
-      const reg = await navigator.serviceWorker.ready
-      swRegistrationRef.current = reg
-      return reg
-    } catch {
-      return null
-    }
-  }, [])
+    const readiness = await resolveActiveSwRegistration()
+    return readiness.ok ? readiness.registration : null
+  }, [resolveActiveSwRegistration])
 
   useEffect(() => {
     syncServiceWorkerPrefs(notificationPrefs, session?.userId)
@@ -505,15 +519,28 @@ export default function App() {
       }
     })
 
-    if (!('serviceWorker' in navigator)) return
+    if (!('serviceWorker' in navigator)) {
+      swRegistrationErrorRef.current = 'Service Workers are not supported in this browser.'
+      return
+    }
     let cancelled = false
     void navigator.serviceWorker.register('/sw.js', { scope: '/' })
       .then((reg) => {
         if (cancelled) return
         swRegistrationRef.current = reg
+        swRegistrationErrorRef.current = null
         syncServiceWorkerPrefs(notificationPrefsRef.current, sessionRef.current?.userId)
       })
-      .catch(() => undefined)
+      .catch((error: unknown) => {
+        if (cancelled) return
+        const formatted = formatServiceWorkerError(error)
+        const detail = `Service Worker registration failed (${formatted}). Verify this origin uses a trusted HTTPS certificate.`
+        swRegistrationRef.current = null
+        swRegistrationErrorRef.current = detail
+        setPushStatus('error')
+        setPushDetail(detail)
+        console.warn('[SA Chat] Service Worker registration failed:', formatted)
+      })
 
     const onSwMessage = (event: MessageEvent) => {
       const data = event.data && typeof event.data === 'object' ? event.data as Record<string, unknown> : null
@@ -1963,52 +1990,67 @@ export default function App() {
   }
 
   async function handleToggleBackgroundPush(enabled: boolean) {
+    if (pushToggleInFlightRef.current) return
+    pushToggleInFlightRef.current = true
     const activeClient = client ?? socketClient.current
     const currentSession = sessionRef.current
-    const reg = await getActiveSwRegistration()
-    if (!enabled) {
-      updateNotificationPrefs((prev) => ({ ...prev, backgroundPushEnabled: false }))
-      setPushBusy(true)
-      try {
+    setPushBusy(true)
+    try {
+      if (!enabled) {
+        updateNotificationPrefs((prev) => ({ ...prev, backgroundPushEnabled: false }))
+        const swReadiness = await resolveActiveSwRegistration()
         await unregisterDeviceWebPush({
           client: activeClient,
           session: currentSession,
           appId: pushGatewayConfig.appId,
-          registration: reg,
+          registration: swReadiness.ok ? swReadiness.registration : null,
         })
         setPushStatus(pushGatewayConfig.enabled ? 'not_subscribed' : 'gateway_unconfigured')
         setPushDetail('Background push unregistered for this device.')
-      } finally {
-        setPushBusy(false)
+        return
       }
-      return
-    }
 
-    const perm = await requestNotificationPermissionFromUser()
-    if (perm !== 'granted') {
-      updateNotificationPrefs((prev) => ({ ...prev, backgroundPushEnabled: false }))
-      setPushStatus(perm === 'denied' ? 'permission_denied' : perm === 'unsupported' ? 'unsupported' : 'permission_required')
-      return
-    }
-    if (!activeClient || !currentSession) {
-      setPushDetail('Sign in and wait for Matrix connection before enabling Web Push.')
-      return
-    }
-    setPushBusy(true)
-    setPushStatus('subscribing')
-    try {
+      const perm = await requestNotificationPermissionFromUser()
+      if (perm !== 'granted') {
+        updateNotificationPrefs((prev) => ({ ...prev, backgroundPushEnabled: false }))
+        setPushStatus(perm === 'denied' ? 'permission_denied' : perm === 'unsupported' ? 'unsupported' : 'permission_required')
+        if (perm === 'unsupported') {
+          setPushDetail('Browser notification permission is unavailable in this environment.')
+        }
+        return
+      }
+      if (!activeClient || !currentSession) {
+        setPushDetail('Sign in and wait for Matrix connection before enabling Web Push.')
+        return
+      }
+
+      setPushStatus('subscribing')
+      setPushDetail('')
+      const swReadiness = await resolveActiveSwRegistration()
+      if (!swReadiness.ok) {
+        setPushStatus(swReadiness.reason === 'unsupported' ? 'unsupported' : 'error')
+        setPushDetail(swReadiness.detail)
+        updateNotificationPrefs((prev) => ({ ...prev, backgroundPushEnabled: false }))
+        return
+      }
+
       const result = await registerDeviceWebPush({
         client: activeClient,
         session: currentSession,
         deviceDisplayName: inferDevicePlatformLabel(),
         gateway: pushGatewayConfig,
-        registration: reg,
+        registration: swReadiness.registration,
         permission: perm,
       })
       setPushStatus(result.status)
       setPushDetail(result.detail)
       updateNotificationPrefs((prev) => ({ ...prev, backgroundPushEnabled: result.status === 'subscribed', desktopEnabled: true }))
+    } catch (error) {
+      setPushStatus('error')
+      setPushDetail(`Push subscription failed (${formatServiceWorkerError(error)}).`)
+      updateNotificationPrefs((prev) => ({ ...prev, backgroundPushEnabled: false }))
     } finally {
+      pushToggleInFlightRef.current = false
       setPushBusy(false)
     }
   }
@@ -2049,6 +2091,7 @@ export default function App() {
 
   useEffect(() => {
     if (!client || !session || syncStatus !== 'connected' || tabRole !== 'leader') return
+    if (pushToggleInFlightRef.current) return
     const storedMeta = loadStoredWebPushMeta(session)
     if (storedMeta && pushStatus === 'not_subscribed') {
       setPushStatus('subscribed')
@@ -2060,19 +2103,24 @@ export default function App() {
     if (pushSyncedKeyRef.current === key) return
     pushSyncedKeyRef.current = key
     void (async () => {
-      const reg = await getActiveSwRegistration()
+      const swReadiness = await resolveActiveSwRegistration()
+      if (!swReadiness.ok) {
+        setPushStatus(swReadiness.reason === 'unsupported' ? 'unsupported' : 'error')
+        setPushDetail(swReadiness.detail)
+        return
+      }
       const res = await registerDeviceWebPush({
         client,
         session,
         deviceDisplayName: inferDevicePlatformLabel(),
         gateway: pushGatewayConfig,
-        registration: reg,
+        registration: swReadiness.registration,
         permission: browserNotificationPermission,
       })
       setPushStatus(res.status)
       setPushDetail(res.detail)
     })()
-  }, [browserNotificationPermission, client, getActiveSwRegistration, notificationPrefs.backgroundPushEnabled, pushGatewayConfig, pushStatus, session, sessionIdentityKey, syncStatus, tabRole])
+  }, [browserNotificationPermission, client, notificationPrefs.backgroundPushEnabled, pushGatewayConfig, pushStatus, resolveActiveSwRegistration, session, sessionIdentityKey, syncStatus, tabRole])
 
   async function handleAcceptInvitation(roomId: string) {
     if (!client || invitationBusyRoomId) return

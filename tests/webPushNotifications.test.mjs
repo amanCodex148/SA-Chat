@@ -10,10 +10,12 @@ import {
   isRoomActivelyFocused,
 } from '../src/matrixNotifications.ts'
 import {
+  awaitServiceWorkerRegistration,
   buildMatrixPusherRequest,
   DEFAULT_INTERNAL_SYGNAL_URL,
   DEFAULT_PUSH_APP_ID,
   deviceProfileTag,
+  formatServiceWorkerError,
   loadPushGatewayConfig,
   loadStoredWebPushMeta,
   pusherBelongsToDevice,
@@ -496,4 +498,156 @@ test('P1-3: unregisterDeviceWebPush does not count failed removePusher calls and
     registration: { pushManager: { getSubscription: async () => null } },
   })
   assert.equal(second, 0)
+})
+
+test('Phase 10D.2: awaitServiceWorkerRegistration handles success, rejection, timeout, missing active worker, and error sanitization', async () => {
+  // 1. Successful active registration (both cached and via ready)
+  const activeReg = { active: { state: 'activated' }, pushManager: {} }
+  const okCached = await awaitServiceWorkerRegistration({
+    serviceWorker: { ready: new Promise(() => {}) },
+    cachedRegistration: activeReg,
+  })
+  assert.equal(okCached.ok, true)
+  assert.equal(okCached.registration, activeReg)
+
+  const okReady = await awaitServiceWorkerRegistration({
+    serviceWorker: { ready: Promise.resolve(activeReg) },
+    timeoutMs: 200,
+  })
+  assert.equal(okReady.ok, true)
+  assert.equal(okReady.registration, activeReg)
+
+  // 2. Registration rejection (recorded error and rejected ready promise)
+  const regErr = await awaitServiceWorkerRegistration({
+    serviceWorker: { ready: new Promise(() => {}) },
+    registrationError: 'Service Worker registration failed (SecurityError: An SSL certificate error occurred when fetching the script.).',
+    timeoutMs: 50,
+  })
+  assert.equal(regErr.ok, false)
+  assert.equal(regErr.reason, 'registration_failed')
+  assert.match(regErr.detail, /SecurityError/)
+
+  const rejectedReady = await awaitServiceWorkerRegistration({
+    serviceWorker: { ready: Promise.reject(new DOMException('An SSL certificate error occurred when fetching the script.', 'SecurityError')) },
+    timeoutMs: 200,
+  })
+  assert.equal(rejectedReady.ok, false)
+  assert.equal(rejectedReady.reason, 'registration_failed')
+  assert.match(rejectedReady.detail, /SecurityError/)
+
+  // 3. Readiness timeout
+  const timedOut = await awaitServiceWorkerRegistration({
+    serviceWorker: { ready: new Promise(() => {}) },
+    timeoutMs: 30,
+  })
+  assert.equal(timedOut.ok, false)
+  assert.equal(timedOut.reason, 'timeout')
+  assert.match(timedOut.detail, /did not become ready/i)
+
+  // 4. Missing active worker
+  const missingActive = await awaitServiceWorkerRegistration({
+    serviceWorker: { ready: Promise.resolve({ active: null, pushManager: {} }) },
+    timeoutMs: 200,
+  })
+  assert.equal(missingActive.ok, false)
+  assert.equal(missingActive.reason, 'missing_active')
+
+  // 5. Unsupported environment
+  const unsupported = await awaitServiceWorkerRegistration({ serviceWorker: null })
+  assert.equal(unsupported.ok, false)
+  assert.equal(unsupported.reason, 'unsupported')
+
+  // 6. Error formatting strips URL query parameters
+  const formatted = formatServiceWorkerError(
+    new DOMException('Fetch failed for https://localhost:9443/sw.js?token=secret123', 'SecurityError'),
+  )
+  assert.match(formatted, /^SecurityError:/)
+  assert.doesNotMatch(formatted, /secret123/)
+})
+
+test('Phase 10D.2: registerDeviceWebPush cleans up on partial failure and handles pusher registration failure without saving meta', async () => {
+  const storage = createMemoryStorage()
+  const keyBytes = new Uint8Array(65)
+  keyBytes[0] = 4
+  for (let i = 1; i < keyBytes.length; i += 1) keyBytes[i] = i
+  const vapidPublicKey = uint8ArrayToUrlBase64(keyBytes)
+  const gateway = {
+    enabled: true,
+    appId: DEFAULT_PUSH_APP_ID,
+    vapidPublicKey,
+    gatewayNotifyUrl: DEFAULT_INTERNAL_SYGNAL_URL,
+    source: 'runtime-config',
+  }
+  const session = { homeserver: 'https://hs.test', userId: '@alice:test', deviceId: 'DEV_PARTIAL' }
+
+  // Partial failure: browser subscription returns untrusted endpoint -> must unsubscribe & never call setPusher
+  let unsubCount = 0
+  let setPusherCalled = false
+  const badEndpointRes = await registerDeviceWebPush({
+    client: {
+      getPushers: async () => ({ pushers: [] }),
+      setPusher: async () => { setPusherCalled = true; return {} },
+      removePusher: async () => ({}),
+    },
+    session,
+    deviceDisplayName: 'Edge',
+    gateway,
+    registration: {
+      pushManager: {
+        getSubscription: async () => null,
+        subscribe: async () => ({
+          options: { applicationServerKey: urlBase64ToUint8Array(vapidPublicKey) },
+          toJSON: () => ({ endpoint: 'https://untrusted.example.com/push', keys: { p256dh: 'k1', auth: 'a1' } }),
+          unsubscribe: async () => { unsubCount += 1; return true },
+        }),
+      },
+    },
+    storage,
+    permission: 'granted',
+  })
+  assert.equal(badEndpointRes.status, 'error')
+  assert.equal(unsubCount, 1)
+  assert.equal(setPusherCalled, false)
+  assert.equal(loadStoredWebPushMeta(session, storage), null)
+
+  // Pusher registration failure -> returns error and never stores metadata
+  const pusherFailRes = await registerDeviceWebPush({
+    client: {
+      getPushers: async () => ({ pushers: [] }),
+      setPusher: async () => { throw new Error('synapse 502') },
+      removePusher: async () => ({}),
+    },
+    session,
+    deviceDisplayName: 'Edge',
+    gateway,
+    registration: {
+      pushManager: {
+        getSubscription: async () => null,
+        subscribe: async () => ({
+          options: { applicationServerKey: urlBase64ToUint8Array(vapidPublicKey) },
+          toJSON: () => ({ endpoint: 'https://fcm.googleapis.com/fcm/send/ok', keys: { p256dh: 'k2', auth: 'a2' } }),
+          unsubscribe: async () => true,
+        }),
+      },
+    },
+    storage,
+    permission: 'granted',
+  })
+  assert.equal(pusherFailRes.status, 'error')
+  assert.match(pusherFailRes.detail, /synapse 502/i)
+  assert.equal(loadStoredWebPushMeta(session, storage), null)
+})
+
+test('Phase 10D.2: App.tsx guards Service Worker registration, single-flight toggle, and finally pushBusy reset', () => {
+  const appSource = fs.readFileSync(path.join(rootDir, 'src/App.tsx'), 'utf8')
+  const regIdx = appSource.indexOf("navigator.serviceWorker.register('/sw.js'")
+  assert.ok(regIdx > -1, 'expected serviceWorker.register call')
+  const regBlock = appSource.slice(regIdx, regIdx + 700)
+  assert.doesNotMatch(regBlock, /\.catch\(\(\) => undefined\)/)
+  assert.match(regBlock, /formatServiceWorkerError\(error\)/)
+  assert.match(regBlock, /swRegistrationErrorRef\.current = detail/)
+  assert.match(appSource, /if \(pushToggleInFlightRef\.current\) return/)
+  assert.match(appSource, /pushToggleInFlightRef\.current = true/)
+  assert.match(appSource, /setPushBusy\(true\)[\s\S]*?await resolveActiveSwRegistration\(\)/)
+  assert.match(appSource, /finally \{\s*pushToggleInFlightRef\.current = false\s*setPushBusy\(false\)\s*\}/)
 })

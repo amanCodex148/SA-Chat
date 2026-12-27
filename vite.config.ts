@@ -35,9 +35,9 @@ export default defineConfig({
         secure: false,
       },
     },
-    allowedHosts: [
-      'classifieds-two-perfume-aquarium.z1.trycloudflare.com',
-      'recommendation-beaches-polls-lying.trycloudflare.com',
-    ],
+    allowedHosts: (process.env.VITE_ALLOWED_HOSTS ?? '')
+      .split(',')
+      .map((host) => host.trim())
+      .filter(Boolean),
   },
 })

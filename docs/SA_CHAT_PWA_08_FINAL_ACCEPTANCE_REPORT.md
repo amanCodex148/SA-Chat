@@ -129,5 +129,5 @@ The preserved rollback image should remain available under the existing rollback
 
 ---
 
-**Report status:** Final; uncommitted.  
-**No additional deployment, configuration changes, commits, or pushes were performed as part of this final assessment.**
+**Report status:** Final; published in PR #15.
+**This PR publishes the final acceptance documentation only. No additional production deployment or configuration changes were performed.**

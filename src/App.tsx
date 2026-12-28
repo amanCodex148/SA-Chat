@@ -61,6 +61,13 @@ import { handleComposerKeyDown } from './composerInput'
 import { AnchoredEmojiPicker } from './components/AnchoredEmojiPicker'
 import { ImageViewerModal, type ViewerImageItem } from './components/ImageViewerModal'
 import { NotificationSettingsSection } from './components/NotificationSettingsSection'
+import { InstallAppSection } from './components/InstallAppSection'
+import { PwaUpdateNotice } from './components/PwaUpdateNotice'
+import {
+  createPwaUpdateController,
+  type PwaUpdateController,
+  type PwaUpdateState,
+} from './pwaUpdate'
 import {
   DeviceLockSettingsSection,
   DeviceLockSetupModal,
@@ -191,6 +198,13 @@ export default function App() {
   const [pushStatus, setPushStatus] = useState<PushSubscriptionStatus>('not_subscribed')
   const [pushDetail, setPushDetail] = useState('')
   const [pushBusy, setPushBusy] = useState(false)
+  const [pwaUpdateState, setPwaUpdateState] = useState<PwaUpdateState>({
+    status: 'idle',
+    hasWaitingWorker: false,
+    isUpdating: false,
+    errorMessage: '',
+  })
+  const pwaUpdateControllerRef = useRef<PwaUpdateController | null>(null)
   const [deviceLockRecord, setDeviceLockRecord] = useState<DeviceLockRecord | null>(() => {
     const initial = savedSession()
     return initial ? loadDeviceLockRecord(initial.homeserver, initial.userId) : null
@@ -567,12 +581,20 @@ export default function App() {
       return
     }
     let cancelled = false
+    let unsubscribeUpdate: (() => void) | null = null
     void navigator.serviceWorker.register('/sw.js', { scope: '/' })
       .then((reg) => {
         if (cancelled) return
         swRegistrationRef.current = reg
         swRegistrationErrorRef.current = null
         syncServiceWorkerPrefs(notificationPrefsRef.current, sessionRef.current?.userId)
+        pwaUpdateControllerRef.current?.dispose()
+        const updateController = createPwaUpdateController({ registration: reg })
+        pwaUpdateControllerRef.current = updateController
+        setPwaUpdateState(updateController.getState())
+        unsubscribeUpdate = updateController.subscribe((next) => {
+          if (!cancelled) setPwaUpdateState(next)
+        })
       })
       .catch((error: unknown) => {
         if (cancelled) return
@@ -681,6 +703,9 @@ export default function App() {
     navigator.serviceWorker.addEventListener('message', onSwMessage)
     return () => {
       cancelled = true
+      unsubscribeUpdate?.()
+      pwaUpdateControllerRef.current?.dispose()
+      pwaUpdateControllerRef.current = null
       navigator.serviceWorker.removeEventListener('message', onSwMessage)
     }
   }, [syncServiceWorkerPrefs])
@@ -3147,17 +3172,29 @@ export default function App() {
     await logout()
   }
 
-  if (!session) return <AuthScreen busy={busy} error={dialogError} testModeEnabled={insecureTestMode} canEnableTestMode={!window.isSecureContext && isInsecureLanTestModeSupported() && isPrivateLanHost()} onEnableTestMode={() => { if (isInsecureLanTestModeEnabled()) { clearInsecureLanTestMode(); setInsecureTestMode(false); setDialogError(''); return }; const enabled = enableInsecureLanTestMode(); setInsecureTestMode(enabled); setDialogError(enabled ? '' : 'Testing mode could not be enabled for this address.') }} onSubmit={authenticate}/>
+  const pwaUpdateNotice = (
+    <PwaUpdateNotice
+      state={pwaUpdateState}
+      onUpdateNow={() => { pwaUpdateControllerRef.current?.activateUpdate() }}
+      onLater={() => { pwaUpdateControllerRef.current?.dismissUpdate() }}
+      onRetry={() => { pwaUpdateControllerRef.current?.retryUpdate() }}
+    />
+  )
+
+  if (!session) return <><AuthScreen busy={busy} error={dialogError} testModeEnabled={insecureTestMode} canEnableTestMode={!window.isSecureContext && isInsecureLanTestModeSupported() && isPrivateLanHost()} onEnableTestMode={() => { if (isInsecureLanTestModeEnabled()) { clearInsecureLanTestMode(); setInsecureTestMode(false); setDialogError(''); return }; const enabled = enableInsecureLanTestMode(); setInsecureTestMode(enabled); setDialogError(enabled ? '' : 'Testing mode could not be enabled for this address.') }} onSubmit={authenticate}/>{pwaUpdateNotice}</>
   if (isDeviceLocked) {
     return (
-      <DeviceUnlockScreen
-        userId={session.userId}
-        deviceId={session.deviceId}
-        busy={deviceLockBusy}
-        error={deviceLockError}
-        onUnlock={handleUnlockDevice}
-        onForgotPinRevokeSignOut={() => void handleHardLogoutClearingLock()}
-      />
+      <>
+        <DeviceUnlockScreen
+          userId={session.userId}
+          deviceId={session.deviceId}
+          busy={deviceLockBusy}
+          error={deviceLockError}
+          onUnlock={handleUnlockDevice}
+          onForgotPinRevokeSignOut={() => void handleHardLogoutClearingLock()}
+        />
+        {pwaUpdateNotice}
+      </>
     )
   }
   if (!authReady) {
@@ -3566,6 +3603,7 @@ export default function App() {
           onTestNotification={() => void handleTestOsNotification()}
           onUnmuteAll={() => updateNotificationPrefs((prev) => ({ ...prev, mutedRoomIds: [] }))}
         />
+        <InstallAppSection />
         <div className="chat-settings-section"><h3>Quick reactions</h3><p className="reaction-settings-help">Choose up to 8 emoji to show in the reaction menu. Your choices and recent reactions stay in this browser.</p><div className="reaction-settings-list">{quickReactionEmojis.map((emoji,index)=><span className="reaction-setting-item" key={`${emoji}-${index}`}><button type="button" title="Replace emoji" onClick={()=>{setReactionSearch('');setReactionEditSlot(index)}}>{emoji}</button><button type="button" aria-label={`Remove ${emoji}`} onClick={()=>setQuickReactionEmojis((items)=>items.filter((_,itemIndex)=>itemIndex!==index))}><X size={12}/></button></span>)}</div><div className="reaction-settings-actions"><button type="button" className="chat-header-action" disabled={quickReactionEmojis.length>=8} onClick={()=>{setReactionSearch('');setReactionEditSlot(-1)}}><Plus size={13}/> Add emoji</button><button type="button" className="chat-header-action" onClick={()=>setQuickReactionEmojis(defaultQuickReactionEmojis)}>Reset defaults</button></div>{reactionEditSlot!==null&&<ReactionEmojiChooser recent={recentReactionEmojis} query={reactionSearch} onQueryChange={setReactionSearch} onChoose={chooseQuickReactionEmoji} onClose={()=>setReactionEditSlot(null)} label="Choose a quick reaction"/>}</div>
       </>}
     />}
@@ -3593,6 +3631,7 @@ export default function App() {
       onLockDevice={() => { setShowLeaveDeviceModal(false); triggerDeviceLock() }}
       onHardSignOut={() => void handleHardLogoutClearingLock()}
     />
+    {pwaUpdateNotice}
     {showVerificationDialog && <DeviceVerificationDialog
       open={showVerificationDialog}
       snapshot={verificationSnapshot}

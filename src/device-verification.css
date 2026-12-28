@@ -388,3 +388,119 @@
   color: #8fd18b;
   border: 1px solid #2e592e;
 }
+
+/* PWA-03: Native PWA Installation Section */
+.pwa-install-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid #2b3428;
+  background: #0f140e;
+  color: #cfe0ca;
+}
+
+.pwa-install-status > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pwa-install-status strong {
+  font-size: 13px;
+  color: #e4ebe2;
+}
+
+.pwa-install-status small {
+  font-size: 12px;
+  line-height: 1.4;
+  color: #a7b4a4;
+}
+
+.pwa-install-muted {
+  color: #a1a1aa;
+  border-color: #262925;
+}
+
+.pwa-ios-steps {
+  margin: 10px 0 0;
+  padding: 10px 12px 10px 28px;
+  border-radius: 10px;
+  border: 1px solid #2b3428;
+  background: #0f140e;
+  color: #d4dfd1;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+/* PWA-04: Safe Application Update Notice */
+.pwa-update-notice {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 90;
+  max-width: 360px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid #2f4630;
+  background: rgba(11, 16, 10, 0.96);
+  color: #e4ebe2;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+}
+
+.pwa-update-error {
+  border-color: #6b3d3a;
+  background: rgba(24, 13, 12, 0.96);
+}
+
+.pwa-update-copy {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+
+.pwa-update-copy > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pwa-update-copy strong {
+  font-size: 13px;
+  color: #f0f5ee;
+}
+
+.pwa-update-copy small {
+  font-size: 12px;
+  line-height: 1.4;
+  color: #b4c2b1;
+}
+
+.pwa-update-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.pwa-update-btn-primary {
+  border-color: #4f7a59;
+  background: #263b27;
+  color: #f4f4f5;
+}
+
+.pwa-update-btn-primary:hover:not(:disabled) {
+  background: #304c31;
+}
+
+@media (max-width: 640px) {
+  .pwa-update-notice {
+    left: 12px;
+    right: 12px;
+    bottom: 72px;
+    max-width: none;
+  }
+}

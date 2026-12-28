@@ -201,7 +201,8 @@ async function askOpenClientsToResolvePush(roomId, eventId) {
 }
 
 self.addEventListener('install', () => {
-  self.skipWaiting()
+  // First installation activates automatically per spec; subsequent updates
+  // stay in the waiting state until the user explicitly sends SA_CHAT_ACTIVATE_UPDATE.
 })
 
 self.addEventListener('activate', (event) => {
@@ -231,7 +232,22 @@ self.addEventListener('message', (event) => {
     }
   }
 
-  if (data.type === 'SA_CHAT_SKIP_WAITING') {
+  if (data.type === 'SA_CHAT_ACTIVATE_UPDATE') {
+    const source = event.source
+    const isSameOriginWindow = (() => {
+      if (!source || typeof source !== 'object') return false
+      if (source.type !== 'window') return false
+      if (typeof source.url !== 'string' || !source.url) return false
+      try {
+        return new URL(source.url).origin === self.location.origin
+      } catch {
+        return false
+      }
+    })()
+    if (!isSameOriginWindow) {
+      reply({ ok: false, reason: 'unauthorized_source' })
+      return
+    }
     self.skipWaiting()
     reply({ ok: true })
     return

@@ -642,7 +642,7 @@ test('Phase 10D.2: App.tsx guards Service Worker registration, single-flight tog
   const appSource = fs.readFileSync(path.join(rootDir, 'src/App.tsx'), 'utf8')
   const regIdx = appSource.indexOf("navigator.serviceWorker.register('/sw.js'")
   assert.ok(regIdx > -1, 'expected serviceWorker.register call')
-  const regBlock = appSource.slice(regIdx, regIdx + 700)
+  const regBlock = appSource.slice(regIdx, regIdx + 1200)
   assert.doesNotMatch(regBlock, /\.catch\(\(\) => undefined\)/)
   assert.match(regBlock, /formatServiceWorkerError\(error\)/)
   assert.match(regBlock, /swRegistrationErrorRef\.current = detail/)

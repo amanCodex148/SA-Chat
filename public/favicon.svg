@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="SA Chat">
+  <defs>
+    <radialGradient id="favGlow" cx="50%" cy="30%" r="72%">
+      <stop offset="0%" stop-color="#223623" />
+      <stop offset="100%" stop-color="#070a07" />
+    </radialGradient>
+    <linearGradient id="favAccent" x1="18%" y1="10%" x2="84%" y2="90%">
+      <stop offset="0%" stop-color="#c3d7bb" />
+      <stop offset="100%" stop-color="#87ab7c" />
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="64" height="64" rx="14" fill="url(#favGlow)" />
+  <rect x="1.5" y="1.5" width="61" height="61" rx="12.5" fill="none" stroke="#354e34" stroke-width="1.5" />
+  <path
+    d="M42.5 22.5
+       C42.5 17.5 38 14.5 32 14.5
+       C25.5 14.5 20.8 17.8 20.8 23
+       C20.8 28.4 25.6 30.7 32 32.2
+       C38.4 33.7 43.2 36.1 43.2 41.8
+       C43.2 47.4 38.2 50.5 31.5 50.5
+       C25 50.5 20.5 47.4 20 42.6"
+    fill="none"
+    stroke="url(#favAccent)"
+    stroke-width="7.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

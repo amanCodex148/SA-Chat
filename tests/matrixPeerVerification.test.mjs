@@ -184,7 +184,7 @@ test('BUG-001: requestVerificationDM handles network/API failure during device d
   try {
     await assert.rejects(
       () => service.requestVerificationDM('@bob:localhost', '!dm:localhost'),
-      /Could not load this person’s device keys/i,
+      /Could not load this person’s (device keys|active device list)/i,
     )
     assert.equal(calls.some((c) => c.op === 'requestVerificationDM'), false)
   } finally {

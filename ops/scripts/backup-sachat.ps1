@@ -1,13 +1,14 @@
 <#
 .SYNOPSIS
   Controlled, non-destructive backup of SA Chat durable data (PowerShell 5.1+ compatible).
-  Backs up sa_chat Postgres, synapse Postgres, synapse_data, sa_files, and non-secret config.
-  Generates manifest.json with SHA-256 checksums and file sizes. Never prints secrets.
+  Requires explicit environment separation: legacy `sachat` vs standalone production `sachat-prod`.
+  Never silently targets production for legacy or vice versa. Never prints secrets.
 #>
 [CmdletBinding()]
 param(
-    [string]$BackupRoot = $(if ($env:SA_CHAT_BACKUP_DIR) { $env:SA_CHAT_BACKUP_DIR } else { ".\backups" }),
+    [string]$BackupRoot = "",
     [string]$OffsiteDestination = $(if ($env:SA_CHAT_OFFSITE_BACKUP_DIR) { $env:SA_CHAT_OFFSITE_BACKUP_DIR } else { "" }),
+    [string]$ProjectName = $(if ($env:SA_CHAT_COMPOSE_PROJECT) { $env:SA_CHAT_COMPOSE_PROJECT } else { "" }),
     [switch]$Prod,
     [switch]$ApplyRetention,
     [int]$KeepDaily = 7,
@@ -17,11 +18,42 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$composeArgs = @("-f", "docker-compose.yml")
 if ($Prod) {
-    $composeArgs += @("-f", "docker-compose.prod.yml")
+    if ([string]::IsNullOrWhiteSpace($ProjectName)) {
+        throw "Production backup requires explicit -ProjectName sachat-prod (or SA_CHAT_COMPOSE_PROJECT=sachat-prod)."
+    }
+    if ($ProjectName -eq "sachat" -or $ProjectName -eq "sachat-staging") {
+        throw "Refusing to run -Prod backup against non-production project '$ProjectName'."
+    }
+    if ([string]::IsNullOrWhiteSpace($BackupRoot)) {
+        $BackupRoot = if ($env:SA_CHAT_BACKUP_DIR) { $env:SA_CHAT_BACKUP_DIR } else { ".\backups\sachat-prod" }
+    }
+    $composeArgs = @("-p", $ProjectName, "--env-file", ".env.prod", "-f", "docker-compose.prod.yml")
+    $envProdMap = @{}
+    if (Test-Path ".env.prod") {
+        Get-Content ".env.prod" | ForEach-Object {
+            if ($_ -match '^\s*(SYNAPSE_DB_USER|SYNAPSE_DB_NAME)\s*=\s*(.+?)\s*$') {
+                $envProdMap[$matches[1]] = $matches[2].Trim('"', "'")
+            }
+        }
+    }
+    $synapseDbUser = if ($env:SYNAPSE_DB_USER) { $env:SYNAPSE_DB_USER } elseif ($envProdMap.ContainsKey("SYNAPSE_DB_USER")) { $envProdMap["SYNAPSE_DB_USER"] } else { "synapse_prod" }
+    $synapseDbName = if ($env:SYNAPSE_DB_NAME) { $env:SYNAPSE_DB_NAME } elseif ($envProdMap.ContainsKey("SYNAPSE_DB_NAME")) { $envProdMap["SYNAPSE_DB_NAME"] } else { "synapse_prod" }
+    $volPrefix = "sachat_prod"
 } else {
-    $composeArgs += @("-f", "docker-compose.dev.yml")
+    if ([string]::IsNullOrWhiteSpace($ProjectName)) {
+        throw "Legacy backup requires explicit -ProjectName sachat (or SA_CHAT_COMPOSE_PROJECT=sachat)."
+    }
+    if ($ProjectName -eq "sachat-prod") {
+        throw "Refusing to run legacy backup against production project 'sachat-prod'; pass -Prod."
+    }
+    if ([string]::IsNullOrWhiteSpace($BackupRoot)) {
+        $BackupRoot = if ($env:SA_CHAT_BACKUP_DIR) { $env:SA_CHAT_BACKUP_DIR } else { ".\backups\sachat" }
+    }
+    $composeArgs = @("-p", $ProjectName, "-f", "docker-compose.yml", "-f", "docker-compose.dev.yml")
+    $synapseDbUser = "synapse"
+    $synapseDbName = "synapse"
+    $volPrefix = $ProjectName
 }
 
 $timestampUtc = (Get-Date).ToUniversalTime()
@@ -38,7 +70,6 @@ if (Test-Path $runDir) {
 }
 New-Item -ItemType Directory -Path $runDir -Force | Out-Null
 
-# Restrictive ACL on backup directory (current user + Administrators only on Windows).
 try {
     $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
     icacls $runDir /inheritance:r /grant:r "${currentUser}:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F" | Out-Null
@@ -58,7 +89,6 @@ function Invoke-VerifiedDump([string]$Service, [string]$DbUser, [string]$DbName,
     if (-not (Test-Path $outPath) -or (Get-Item $outPath).Length -le 0) {
         throw "Backup artifact $OutFile is missing or empty"
     }
-    # Verify custom-format archive readability via pg_restore --list.
     $verifyProc = Start-Process -FilePath "docker" -ArgumentList (@("compose") + $composeArgs + @("exec", "-T", $Service, "pg_restore", "--list")) -NoNewWindow -Wait -PassThru -RedirectStandardInput $outPath -RedirectStandardOutput ([System.IO.Path]::GetTempFileName())
     if ($verifyProc.ExitCode -ne 0) {
         throw "pg_restore --list verification failed for $OutFile"
@@ -98,16 +128,22 @@ function Invoke-VolumeTar([string]$VolumeName, [string]$OutFile, [string]$SubPat
 }
 
 try {
-    Write-Host "Starting SA Chat backup $backupId ..."
-    # Coordinated capture of Synapse DB + Synapse media store, then SA Chat DB + sa_files.
-    Invoke-VerifiedDump -Service "matrix-postgres" -DbUser "synapse" -DbName "synapse" -OutFile "synapse.pgdump"
-    Invoke-VolumeTar -VolumeName "sachat_synapse_data" -OutFile "synapse_data.tar.gz"
-    Invoke-VerifiedDump -Service "postgres" -DbUser "sa_chat" -DbName "sa_chat" -OutFile "sa_chat.pgdump"
-    Invoke-VolumeTar -VolumeName "sachat_sa_files" -OutFile "sa_files.tar.gz"
+    Write-Host "Starting SA Chat backup $backupId (project=$ProjectName, prod=$($Prod.IsPresent)) ..."
+    Invoke-VerifiedDump -Service "matrix-postgres" -DbUser $synapseDbUser -DbName $synapseDbName -OutFile "synapse.pgdump"
+    Invoke-VolumeTar -VolumeName "${volPrefix}_synapse_data" -OutFile "synapse_data.tar.gz"
+    Invoke-VolumeTar -VolumeName "${volPrefix}_sygnal_data" -OutFile "sygnal_data.tar.gz"
+    Invoke-VolumeTar -VolumeName "${volPrefix}_sygnal_public" -OutFile "sygnal_public.tar.gz"
+    Invoke-VolumeTar -VolumeName "${volPrefix}_caddy_data" -OutFile "caddy_data.tar.gz"
+    Invoke-VolumeTar -VolumeName "${volPrefix}_caddy_config" -OutFile "caddy_config.tar.gz"
 
-    # Non-secret operational configuration snapshot (explicitly excludes .env).
+    if (-not $Prod) {
+        Invoke-VerifiedDump -Service "postgres" -DbUser "sa_chat" -DbName "sa_chat" -OutFile "sa_chat.pgdump"
+        Invoke-VolumeTar -VolumeName "${volPrefix}_sa_files" -OutFile "sa_files.tar.gz"
+    }
+
+    # Non-secret operational configuration snapshot (explicitly excludes .env and .env.prod).
     $cfgPath = Join-Path $runDir "config_snapshot.tar.gz"
-    tar -czf $cfgPath docker-compose.yml docker-compose.dev.yml docker-compose.prod.yml .env.example nginx.conf ops/caddy/Caddyfile ops/caddy/Caddyfile.prod ops/matrix/homeserver.yaml ops/nginx/nginx.conf backend/alembic.ini
+    tar -czf $cfgPath docker-compose.yml docker-compose.dev.yml docker-compose.staging.yml docker-compose.prod.yml .env.example .env.prod.example nginx.conf ops/nginx/nginx.conf ops/nginx/prod.conf ops/caddy/Caddyfile ops/caddy/Caddyfile.staging ops/caddy/Caddyfile.prod ops/matrix/homeserver.yaml ops/matrix/homeserver.prod.yaml ops/matrix/entrypoint.sh ops/sygnal/entrypoint.sh backend/alembic.ini
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $cfgPath) -or (Get-Item $cfgPath).Length -le 0) {
         throw "Non-secret config snapshot failed"
     }
@@ -122,6 +158,8 @@ try {
 
     $manifest = [ordered]@{
         backup_id = $backupId
+        project_name = $ProjectName
+        environment = $(if ($Prod) { "production" } else { "legacy" })
         created_at_utc = $timestampUtc.ToString("o")
         status = "complete"
         consistency_note = "synapse.pgdump and synapse_data.tar.gz captured sequentially in same window; stop writers for zero-skew snapshot."
@@ -140,7 +178,7 @@ try {
         Copy-Item -Path (Join-Path $runDir "*") -Destination $offsiteRunDir -Force
         Write-Host "Replicated backup to off-host destination: $offsiteRunDir"
     } else {
-        Write-Host "Local backup complete (no off-host destination configured; copy $runDir off-host for disaster recovery)."
+        Write-Host "Local backup complete at $runDir (copy off-host for disaster recovery)."
     }
 
     if ($ApplyRetention) {

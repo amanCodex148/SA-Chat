@@ -81,6 +81,7 @@ type Props = {
     options?: { targetUserId?: string; allowCurrentDevice?: boolean },
   ) => Promise<void>
   onRevokeOtherDevices?: (requestPassword: (errorMessage?: string) => Promise<string | null>) => Promise<string[]>
+  onSetDeviceBlocked?: (userId: string, deviceId: string, blocked: boolean) => Promise<void>
   onAccept: (id: string) => void
   onReject: (id: string) => void
   onStartSas: (id: string) => void
@@ -106,25 +107,30 @@ function phaseLabel(flow: VerificationFlowView) {
 }
 
 function deviceTrustLabel(device: DeviceView) {
-  if (device.trust === 'verified') return 'Verified'
+  if (device.trustState === 'verified_cross_signed' || device.trust === 'verified') return 'Cross-signed'
+  if (device.trustState === 'verified_local_only') return 'Locally verified'
   if (device.trust === 'blocked') return 'Blocked on this device'
   if (device.trust === 'unverified') return 'Not verified'
   return 'Status unavailable'
 }
 
 function deviceTrustDetail(device: DeviceView) {
-  if (device.trust !== 'verified') {
-    if (device.isCurrent && !device.crossSigningVerified) return 'This session is not cross-signed yet'
-    return device.signedByOwner ? 'Signed by account; verification not established' : 'No trusted signature recorded'
+  if (device.trustState === 'verified_cross_signed' || device.trust === 'verified') {
+    return 'Verified through cross-signing'
   }
-  if (device.crossSigningVerified) return 'Verified through cross-signing'
-  if (device.locallyVerified) return 'Verified locally on this device'
-  return 'Verified by Matrix Crypto'
+  if (device.trustState === 'verified_local_only') {
+    return device.isCurrent
+      ? 'Local session trust only; not cross-signed yet'
+      : 'Locally verified only; not cross-signed'
+  }
+  if (device.isCurrent && !device.crossSigningVerified) return 'This session is not cross-signed yet'
+  return device.signedByOwner ? 'Signed by account; verification not established' : 'No trusted signature recorded'
 }
 
 function roomDeviceStatusLabel(status: RoomDeviceTrustStatus) {
   switch (status) {
-    case 'verified': return 'Verified'
+    case 'verified': return 'Verified (cross-signed)'
+    case 'verified_local_only': return 'Locally verified'
     case 'unverified': return 'Unverified'
     case 'pending': return 'Verification pending'
     case 'failed': return 'Verification failed'
@@ -137,7 +143,7 @@ export function DeviceVerificationDialog(props: Props) {
   const {
     open, snapshot, roomSecuritySummary, securitySetupStatus, sessionSummary, ownUserId, peerUserId, peerRoomId, availableContacts = [], initialTab, onSelectContact, connected, busy, actionError, onDismissActionError,
     onClose, onRefresh, onOpenSecuritySetup, onOpenRecovery, onRequestOwn, onRequestDevice, onRequestPeer,
-    onRenameDevice, onRevokeDevice, onRevokeOtherDevices,
+    onRenameDevice, onRevokeDevice, onRevokeOtherDevices, onSetDeviceBlocked,
     onAccept, onReject, onStartSas, onConfirmSas, onMismatchSas, onCancel, onDismiss,
   } = props
   const [editingDeviceId, setEditingDeviceId] = useState<string | null>(null)
@@ -156,6 +162,7 @@ export function DeviceVerificationDialog(props: Props) {
   const [editingRemoteKey, setEditingRemoteKey] = useState<string | null>(null)
   const [remoteAliasInput, setRemoteAliasInput] = useState('')
   const [confirmHideDevice, setConfirmHideDevice] = useState<DeviceView | null>(null)
+  const [confirmBlockDevice, setConfirmBlockDevice] = useState<DeviceView | null>(null)
   const [localActionBusy, setLocalActionBusy] = useState(false)
   const pendingPrompt = useRef<PendingDialogPrompt | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
@@ -177,6 +184,7 @@ export function DeviceVerificationDialog(props: Props) {
       setOpenMenu(null)
       setEditingRemoteKey(null)
       setConfirmHideDevice(null)
+      setConfirmBlockDevice(null)
       setShowHiddenDevicesManager(false)
       setConfirmSelfRevokeAck(false)
       setConfirmRevokeId(null)
@@ -360,6 +368,28 @@ export function DeviceVerificationDialog(props: Props) {
       setDeviceActionNotice(`Saved local alias "${savedAlias}" for ${device.deviceId}. Original Matrix name and verification status were not altered.`)
     } catch (error) {
       setDeviceActionError(error instanceof Error ? error.message : 'Could not save the local device alias.')
+    }
+  }
+
+  async function handleSetDeviceBlocked(device: DeviceView, blocked: boolean) {
+    if (!onSetDeviceBlocked || actionLockRef.current) return
+    actionLockRef.current = true
+    setLocalActionBusy(true)
+    setDeviceActionError('')
+    setDeviceActionNotice('')
+    try {
+      await onSetDeviceBlocked(device.userId, device.deviceId, blocked)
+      setConfirmBlockDevice(null)
+      setDeviceActionNotice(
+        blocked
+          ? `Blocked ${device.deviceId} on this device only. Future room keys from this browser will not be shared with it.`
+          : `Unblocked ${device.deviceId} on this device.`,
+      )
+    } catch (error) {
+      setDeviceActionError(error instanceof Error ? error.message : 'Could not update local block status for this device.')
+    } finally {
+      actionLockRef.current = false
+      setLocalActionBusy(false)
     }
   }
 
@@ -618,7 +648,7 @@ export function DeviceVerificationDialog(props: Props) {
             <button type="button" className="chat-header-action" disabled={isDialogBusy} onClick={() => { setEditingDeviceId(null); setDeviceNameInput('') }}>Cancel</button>
           </form>}
           {confirmRevokeId === ownCardKey && <div className="verification-device-revoke-confirm" role="alert">
-            <span>{device.isCurrent ? 'Revoke this active browser session? You will be signed out immediately and local encryption keys on this device will be erased.' : 'Revoke this device? Its access and refresh tokens will be invalidated on the homeserver immediately.'}</span>
+            <span>{device.isCurrent ? 'Revoke this active browser session? You will be signed out immediately and local encryption keys on this device will be erased. This does not delete your chat history.' : 'Permanently revoke this device on the homeserver? Its access and refresh tokens will be invalidated immediately. This does not delete your chat history.'}</span>
             {device.isCurrent && (
               <label className="verification-self-revoke-ack">
                 <input type="checkbox" checked={confirmSelfRevokeAck} onChange={(event) => setConfirmSelfRevokeAck(event.target.checked)}/>
@@ -675,7 +705,9 @@ export function DeviceVerificationDialog(props: Props) {
             <div>
               <span>Device trust summary</span>
               <strong>
-                {roomSecuritySummary.verifiedDeviceCount} verified · {roomSecuritySummary.unverifiedDeviceCount} unverified
+                {roomSecuritySummary.verifiedDeviceCount} cross-signed
+                {roomSecuritySummary.localOnlyVerifiedDeviceCount > 0 ? ` · ${roomSecuritySummary.localOnlyVerifiedDeviceCount} locally verified` : ''}
+                {` · ${roomSecuritySummary.unverifiedDeviceCount} unverified`}
                 {roomSecuritySummary.pendingDeviceCount > 0 ? ` · ${roomSecuritySummary.pendingDeviceCount} pending` : ''}
                 {roomSecuritySummary.failedDeviceCount > 0 ? ` · ${roomSecuritySummary.failedDeviceCount} failed` : ''}
                 {roomSecuritySummary.blockedDeviceCount > 0 ? ` · ${roomSecuritySummary.blockedDeviceCount} blocked` : ''}
@@ -698,7 +730,7 @@ export function DeviceVerificationDialog(props: Props) {
                       </div>
                     </div>
                     {member.devices.map((device) => (
-                      <div key={`${device.userId}:${device.deviceId}`} className={`verification-device-row verification-trust-${device.status === 'pending' || device.status === 'failed' ? 'unverified' : device.status}`}>
+                      <div key={`${device.userId}:${device.deviceId}`} className={`verification-device-row verification-trust-${device.status === 'pending' || device.status === 'failed' || device.status === 'verified_local_only' ? 'unverified' : device.status}`}>
                         <span className="verification-device-icon"><Smartphone size={14}/></span>
                         <span className="verification-device-copy">
                           <strong>{device.displayName || (device.isCurrent ? 'This device' : 'Matrix device')}</strong>
@@ -840,6 +872,18 @@ export function DeviceVerificationDialog(props: Props) {
                         Local alias saved only on this browser for your account ({ownUserId}). Original Matrix device: <code>{device.displayName || 'Matrix device'}</code> ({device.deviceId}).
                       </p>
                     </form>
+                  )}
+
+                  {!isOwn && confirmBlockDevice?.userId === device.userId && confirmBlockDevice?.deviceId === device.deviceId && (
+                    <div className="verification-device-revoke-confirm" role="alert">
+                      <span>
+                        Block <strong>{resolved.primaryName}</strong> (<code>{device.deviceId}</code>) on this device? Blocked devices do not receive future room keys sent from this browser. This only updates local trust on this device; it does not revoke or delete the device on the homeserver.
+                      </span>
+                      <div className="verification-flow-actions">
+                        <button type="button" className="auth-submit danger-submit" disabled={isDialogBusy || !secure || !connected} onClick={() => void handleSetDeviceBlocked(device, true)}>{isDialogBusy ? 'Blocking…' : 'Block on this device'}</button>
+                        <button type="button" className="chat-header-action" disabled={isDialogBusy} onClick={() => setConfirmBlockDevice(null)}>Cancel</button>
+                      </div>
+                    </div>
                   )}
 
                   {!isOwn && confirmHideDevice?.userId === device.userId && confirmHideDevice?.deviceId === device.deviceId && (
@@ -1005,6 +1049,40 @@ export function DeviceVerificationDialog(props: Props) {
                     <RotateCcw size={14}/> Restore original name
                   </button>
                 )}
+                {onSetDeviceBlocked && (
+                  openMenu.device.trust === 'blocked' ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="device-more-item"
+                      disabled={!secure || !connected || isDialogBusy}
+                      onClick={() => {
+                        const { device } = openMenu
+                        closeDeviceMenu(false)
+                        void handleSetDeviceBlocked(device, false)
+                      }}
+                    >
+                      <Shield size={14}/> Unblock on this device
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="device-more-item is-danger"
+                      disabled={!secure || !connected || isDialogBusy}
+                      onClick={() => {
+                        const { device } = openMenu
+                        closeDeviceMenu(false)
+                        setDeviceActionError('')
+                        setEditingRemoteKey(null)
+                        setConfirmHideDevice(null)
+                        setConfirmBlockDevice(device)
+                      }}
+                    >
+                      <ShieldAlert size={14}/> Block on this device
+                    </button>
+                  )
+                )}
                 <button
                   type="button"
                   role="menuitem"
@@ -1014,6 +1092,7 @@ export function DeviceVerificationDialog(props: Props) {
                     closeDeviceMenu(false)
                     setDeviceActionError('')
                     setEditingRemoteKey(null)
+                    setConfirmBlockDevice(null)
                     setConfirmHideDevice(device)
                   }}
                 >

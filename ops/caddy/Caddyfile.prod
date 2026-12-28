@@ -1,23 +1,35 @@
+# SA Chat — Production Caddyfile (Cloudflare Origin CA TLS + strict proxy IP trust)
+# Requires a Cloudflare Origin CA certificate and private key mounted read-only at:
+#   /etc/caddy/certs/origin.crt
+#   /etc/caddy/certs/origin.key
+# Cloudflare Tunnel (sachat-wsl) must connect with:
+#   originServerName: sachat.me
+#   noTLSVerify: false
+# Never disable TLS verification as a workaround.
+
 {
+	default_sni {$SA_CHAT_DOMAIN}
 	https_port 8443
 	http_port 8080
 	auto_https disable_redirects
 	servers {
 		protocols h1 h2
-	}
-}
-
-http://{$SA_CHAT_DOMAIN} {
-	redir https://{host}{uri} 308
-	header {
-		X-Content-Type-Options "nosniff"
-		Referrer-Policy "no-referrer"
-		X-Frame-Options "DENY"
+		# Trust ONLY the explicit cloudflared/Docker bridge hop; never trust arbitrary RFC1918 ranges.
+		trusted_proxies static {$CADDY_TRUSTED_PROXIES:172.30.252.1}
+		client_ip_headers CF-Connecting-IP
 	}
 }
 
 https://{$SA_CHAT_DOMAIN} {
-	reverse_proxy web:8080
+	tls /etc/caddy/certs/origin.crt /etc/caddy/certs/origin.key
+
+	reverse_proxy web:8080 {
+		header_up X-Real-IP {client_ip}
+		header_up X-Forwarded-For {client_ip}
+		header_up X-Forwarded-Proto https
+		header_up X-Forwarded-Host {host}
+	}
+
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		?X-Content-Type-Options "nosniff"

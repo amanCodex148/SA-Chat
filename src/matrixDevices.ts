@@ -149,11 +149,18 @@ export async function revokeMatrixDevice(
     options.currentDeviceId ?? '',
     options.allowCurrentDevice === true,
   )
-  await executeWithPasswordUia(
-    userId,
-    (auth) => client.deleteDevice(targetDeviceId, auth ?? undefined),
-    requestPassword,
-  )
+  try {
+    await executeWithPasswordUia(
+      userId,
+      (auth) => client.deleteDevice(targetDeviceId, auth ?? undefined),
+      requestPassword,
+    )
+  } catch (error) {
+    const candidate = error as { errcode?: unknown; httpStatus?: unknown; data?: { errcode?: unknown } }
+    const errcode = candidate?.errcode ?? candidate?.data?.errcode
+    const alreadyRemoved = errcode === 'M_NOT_FOUND' || candidate?.httpStatus === 404
+    if (!alreadyRemoved) throw error
+  }
   const crypto = client.getCrypto?.()
   if (crypto) {
     await crypto.getUserDeviceInfo([userId], true).catch(() => undefined)

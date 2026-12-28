@@ -245,7 +245,7 @@ function installFakeScheduledDb({ messages = [], keys = [['default', { key: 'wra
   return { msgMap, keyMap, isClosed: () => closed }
 }
 
-test('signOutMatrix stops sync, logs out current device, clears auth and scheduled data, notifies peer tabs, and preserves crypto stores and remembered device', async () => {
+test('signOutMatrix stops sync, logs out current device, invalidates revoked device ID, preserves crypto stores, and reports missing backup warning', async () => {
   const { sessionMap, localMap } = setupBrowserEnv()
   localMap.setItem(LEGACY_DEVICE_KEY, 'SAWEB_TAB1')
   const db = installFakeScheduledDb({
@@ -280,8 +280,12 @@ test('signOutMatrix stops sync, logs out current device, clears auth and schedul
 
   assert.equal(result.serverLoggedOut, true)
   assert.equal(result.storesCleared, false)
+  assert.equal(result.cryptoStorePreserved, true)
+  assert.equal(result.deviceIdentityCleared, true)
+  assert.equal(result.hasVerifiedBackup, false)
   assert.equal(result.scheduledClearedCount, 1)
-  assert.deepEqual(result.warnings, [])
+  assert.equal(result.warnings.length, 1)
+  assert.match(result.warnings[0], /No verified encrypted key backup/i)
   assert.equal(client.clientRunning, false)
   assert.equal(client.listenerCount('sync'), 0)
   assert.equal(events[0], 'logout:true')
@@ -290,9 +294,9 @@ test('signOutMatrix stops sync, logs out current device, clears auth and schedul
   assert.equal(getSavedSession(), null)
   assert.equal(sessionMap.getItem(SESSION_STORAGE_KEY), null)
   assert.equal(localMap.getItem(REMEMBERED_SESSION_STORAGE_KEY), null)
-  assert.equal(sessionMap.getItem(TAB_DEVICE_KEY), 'SAWEB_TAB1')
-  assert.equal(localMap.getItem(LEGACY_DEVICE_KEY), 'SAWEB_TAB1')
-  assert.equal(getRememberedDeviceIdForUser('https://chat.example.test', '@alice:example.test', localMap), 'SAWEB_TAB1')
+  assert.equal(sessionMap.getItem(TAB_DEVICE_KEY), null)
+  assert.equal(localMap.getItem(LEGACY_DEVICE_KEY), null)
+  assert.equal(getRememberedDeviceIdForUser('https://chat.example.test', '@alice:example.test', localMap), null)
   assert.equal(db.msgMap.has('m1'), false)
   assert.equal(db.msgMap.has('m2'), true)
   assert.equal(db.keyMap.size, 1, 'encryption key remains while another user has a scheduled message')
@@ -348,7 +352,7 @@ test('signOutMatrix cleans auth session and user scheduled data on server logout
   peerChannel.close()
 })
 
-test('signOutMatrix preserves scheduled messages when clearScheduledMessages is false while preserving E2EE state', async () => {
+test('signOutMatrix preserves scheduled messages when clearScheduledMessages is false while preserving crypto store and clearing revoked device ID', async () => {
   const { sessionMap, localMap } = setupBrowserEnv()
   const db = installFakeScheduledDb({
     messages: [{ id: 'keep-alice', userId: '@alice:example.test', iv: [], ciphertext: [] }],
@@ -367,11 +371,13 @@ test('signOutMatrix preserves scheduled messages when clearScheduledMessages is 
 
   assert.equal(result.serverLoggedOut, true)
   assert.equal(result.storesCleared, false)
+  assert.equal(result.cryptoStorePreserved, true)
+  assert.equal(result.deviceIdentityCleared, true)
   assert.equal(result.scheduledClearedCount, 0)
   assert.equal(events.some((event) => event.startsWith('clearStores:')), false)
   assert.equal(getSavedSession(), null)
   assert.equal(sessionMap.getItem(SESSION_STORAGE_KEY), null)
-  assert.equal(getRememberedDeviceIdForUser('https://chat.example.test', '@alice:example.test', localMap), 'SAWEB_KEEP_SCHED')
+  assert.equal(getRememberedDeviceIdForUser('https://chat.example.test', '@alice:example.test', localMap), null)
   assert.equal(db.msgMap.has('keep-alice'), true)
 })
 
@@ -1213,7 +1219,7 @@ test('P0-1: cross-tab ordinary logout propagates preserveCryptoStore: true while
 
   await signOutMatrix(fakeClient, session, { coordinator: tabACoordinator, reason: 'Signed out cleanly.' })
   assert.equal(clearStoresCalls, 0)
-  assert.equal(getRememberedDeviceIdForUser(session.homeserver, session.userId, localMap), 'SAWEB_TABTEST')
+  assert.equal(getRememberedDeviceIdForUser(session.homeserver, session.userId, localMap), null)
   assert.equal(received.length, 1)
   assert.equal(received[0].reason, 'Signed out cleanly.')
   assert.equal(received[0].preserveCryptoStore, true)
@@ -1646,4 +1652,116 @@ test('P3.1-2: storage-lease refresh lock renews during slow operations longer th
   assert.equal(JSON.parse(sharedStorage.getItem(lockKey)).tabId, 'tab-b')
   tabA.dispose()
   tabB.dispose()
+})
+
+test('P0-1: startWithWebLocks prevents double leadership under simultaneous start and handles rapid release/dispose', async () => {
+  const session = {
+    homeserver: 'https://chat.example.test',
+    userId: '@alice:example.test',
+    deviceId: 'SAWEB_RACE_LOCK',
+  }
+  const hub = createFakeBroadcastHub()
+  // Strict Web Lock simulation matching Chromium's atomic ifAvailable behavior
+  const activeLocks = new Set()
+  const waiters = new Map()
+  const locks = {
+    async request(name, options, callback) {
+      if (options?.ifAvailable && activeLocks.has(name)) {
+        return await callback(null)
+      }
+      if (activeLocks.has(name)) {
+        await new Promise((resolve, reject) => {
+          const list = waiters.get(name) ?? []
+          const entry = { resolve, reject }
+          const onAbort = () => {
+            const idx = list.indexOf(entry)
+            if (idx >= 0) list.splice(idx, 1)
+            reject(new DOMException('Lock request aborted', 'AbortError'))
+          }
+          if (options?.signal?.aborted) return onAbort()
+          options?.signal?.addEventListener('abort', onAbort, { once: true })
+          list.push({
+            resolve: () => {
+              options?.signal?.removeEventListener('abort', onAbort)
+              resolve()
+            },
+            reject,
+          })
+          waiters.set(name, list)
+        })
+      }
+      activeLocks.add(name)
+      try {
+        return await callback({ name, mode: options?.mode ?? 'exclusive' })
+      } finally {
+        activeLocks.delete(name)
+        const next = waiters.get(name)?.shift()
+        if (next) next.resolve()
+      }
+    },
+  }
+
+  const tab1 = new MatrixTabCoordinator(session, {}, { locks, createChannel: hub, localStorage: null, tabId: 'tab-1' })
+  const tab2 = new MatrixTabCoordinator(session, {}, { locks, createChannel: hub, localStorage: null, tabId: 'tab-2' })
+
+  const [role1, role2] = await Promise.all([tab1.start(), tab2.start()])
+  assert.equal([role1, role2].filter((r) => r === 'leader').length, 1, 'exactly one tab must acquire leadership')
+  assert.equal([role1, role2].filter((r) => r === 'standby').length, 1, 'second tab must enter standby')
+
+  const leader = role1 === 'leader' ? tab1 : tab2
+  const standby = role1 === 'leader' ? tab2 : tab1
+
+  leader.release()
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  assert.equal(standby.currentRole, 'leader', 'standby must promote deterministically after leader releases')
+
+  // Rapid dispose/start safety: wait one turn for async Web Lock release, or verify promotion
+  standby.dispose()
+  await new Promise((resolve) => setImmediate(resolve))
+  const tab3 = new MatrixTabCoordinator(session, {}, { locks, createChannel: hub, localStorage: null, tabId: 'tab-3' })
+  const role3 = await tab3.start()
+  assert.equal(role3, 'leader')
+  tab3.release()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(await tab3.start(), 'leader')
+  tab3.dispose()
+  tab1.dispose()
+  tab2.dispose()
+})
+
+test('P0-4: explicit sign-out with verified backup suppresses warning and forces fresh device ID on next login', async () => {
+  const { sessionMap, localMap } = setupBrowserEnv()
+  const session = {
+    userId: '@alice:example.test',
+    deviceId: 'SAWEB_OLD_REVOKED',
+    accessToken: 'tok-old',
+    refreshToken: 'ref-old',
+    homeserver: 'https://chat.example.test',
+    rememberMe: true,
+  }
+  saveSession(session)
+
+  const { client } = createFakeClient({ deviceId: 'SAWEB_OLD_REVOKED' })
+  client.getCrypto = () => ({
+    getKeyBackupInfo: async () => ({ version: '3', algorithm: 'm.megolm_backup.v1.curve25519-aes-sha2', auth_data: {} }),
+    isKeyBackupTrusted: async () => ({ trusted: true, matchesDecryptionKey: true }),
+  })
+
+  const result = await signOutMatrix(client, session, { clearScheduledMessages: false })
+  assert.equal(result.serverLoggedOut, true)
+  assert.equal(result.hasVerifiedBackup, true)
+  assert.equal(result.deviceIdentityCleared, true)
+  assert.equal(result.cryptoStorePreserved, true)
+  assert.deepEqual(result.warnings, [])
+  assert.equal(getRememberedDeviceIdForUser(session.homeserver, session.userId, localMap), null)
+
+  const nextDeviceId = await resolveLoginDeviceId({
+    homeserver: session.homeserver,
+    usernameOrUserId: session.userId,
+    reuseRememberedDevice: true,
+    tabStorage: sessionMap,
+    sharedStorage: localMap,
+    locks: null,
+  })
+  assert.notEqual(nextDeviceId, 'SAWEB_OLD_REVOKED', 'next login must generate a fresh device ID after revocation')
 })

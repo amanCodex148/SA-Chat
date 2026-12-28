@@ -636,9 +636,9 @@ test('encrypted attachments support integrity verification, upload cancel/timeou
     /SHA-256 mismatch/i,
   )
 
-  // Oversized file guard rejects > 100 MB cleanly before arrayBuffer()
-  const hugeFile = { name: 'huge.bin', size: 101 * 1024 * 1024, type: 'application/octet-stream', arrayBuffer: () => assert.fail('must not allocate arrayBuffer for oversized file') }
-  await assert.rejects(sendEncryptedFile(client, room, hugeFile), /smaller than 100 MB/i)
+  // Oversized file guard rejects > 90 MB cleanly before arrayBuffer()
+  const hugeFile = { name: 'huge.bin', size: 91 * 1024 * 1024, type: 'application/octet-stream', arrayBuffer: () => assert.fail('must not allocate arrayBuffer for oversized file') }
+  await assert.rejects(sendEncryptedFile(client, room, hugeFile), /smaller than 90 MB/i)
 
   // Concurrent identical download deduplicates to a single fetch & decrypt
   let sharedFetchCount = 0

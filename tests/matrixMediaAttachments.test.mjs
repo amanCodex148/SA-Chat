@@ -25,8 +25,8 @@ test('validateEncryptedAttachmentFile accepts supported files and rejects empty,
 
   assert.throws(() => validateEncryptedAttachmentFile({ name: 'empty.txt', size: 0, type: 'text/plain' }), /Empty files/)
   assert.throws(
-    () => validateEncryptedAttachmentFile({ name: 'huge.bin', size: 100 * 1024 * 1024 + 1, type: 'application/octet-stream' }),
-    /smaller than 100 MB/,
+    () => validateEncryptedAttachmentFile({ name: 'huge.bin', size: 90 * 1024 * 1024 + 1, type: 'application/octet-stream' }),
+    /smaller than 90 MB/,
   )
   for (const bad of [
     { name: 'malware.exe', size: 14, type: 'application/x-msdownload' },

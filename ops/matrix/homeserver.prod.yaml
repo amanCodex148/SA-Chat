@@ -1,0 +1,96 @@
+# SA Chat — Production Matrix Synapse Configuration Template (sachat.me)
+# Closed federation initially: client resource only, no federation listener resource, no trusted key servers.
+# Mounted read-only at /config/homeserver.yaml; entrypoint writes runtime config to /data/homeserver.yaml.
+# server_name is IMMUTABLE once the production PostgreSQL database is initialized.
+
+server_name: sachat.me
+public_baseurl: "https://sachat.me/"
+report_stats: false
+pid_file: /data/homeserver.pid
+
+listeners:
+  - port: 8008
+    tls: false
+    type: http
+    x_forwarded: true
+    bind_addresses: ["0.0.0.0"]
+    resources:
+      - names: [client]
+        compress: false
+
+database:
+  name: psycopg2
+  args:
+    user: synapse_prod
+    database: synapse_prod
+    host: matrix-postgres
+    port: 5432
+    cp_min: 5
+    cp_max: 10
+
+media_store_path: /data/media_store
+# 90 MB plaintext client cap + encryption/framing overhead stays under Cloudflare/Nginx 100 MB ceiling.
+max_upload_size: 98M
+signing_key_path: /data/sachat.me.signing.key
+registration_shared_secret_path: /data/registration_shared_secret
+
+# Session & token lifecycle policy (Synapse v1.166.0).
+refreshable_access_token_lifetime: 5m
+nonrefreshable_access_token_lifetime: 24h
+refresh_token_lifetime: 30d
+session_lifetime: 90d
+
+# Authentication & messaging rate limits.
+rc_login:
+  address:
+    per_second: 0.17
+    burst_count: 5
+  account:
+    per_second: 0.17
+    burst_count: 5
+  failed_attempts:
+    per_second: 0.1
+    burst_count: 5
+
+rc_message:
+  per_second: 0.5
+  burst_count: 20
+
+rc_registration:
+  per_second: 0.1
+  burst_count: 5
+
+rc_registration_token_validity:
+  per_second: 0.1
+  burst_count: 5
+
+enable_registration: true
+enable_registration_without_verification: false
+registration_requires_token: true
+enable_3pid_lookup: false
+url_preview_enabled: false
+
+push:
+  enabled: true
+  include_content: false
+  group_unread_count_by_room: true
+
+# Strict private-IP blocking; runtime entrypoint whitelists only the dedicated production Sygnal IP.
+federation_ip_range_blacklist:
+  - "127.0.0.0/8"
+  - "10.0.0.0/8"
+  - "172.16.0.0/12"
+  - "192.168.0.0/16"
+  - "100.64.0.0/10"
+  - "169.254.0.0/16"
+  - "::1/128"
+  - "fe80::/10"
+  - "fc00::/7"
+
+user_directory:
+  enabled: true
+  search_all_users: true
+  prefer_local_users: true
+
+# Closed federation default: no external key servers or federation ACLs configured.
+trusted_key_servers: []

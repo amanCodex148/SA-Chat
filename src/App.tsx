@@ -61,9 +61,32 @@ import { handleComposerKeyDown } from './composerInput'
 import { AnchoredEmojiPicker } from './components/AnchoredEmojiPicker'
 import { ImageViewerModal, type ViewerImageItem } from './components/ImageViewerModal'
 import { NotificationSettingsSection } from './components/NotificationSettingsSection'
+import {
+  DeviceLockSettingsSection,
+  DeviceLockSetupModal,
+  DeviceUnlockScreen,
+  LeaveDeviceModal,
+} from './components/DeviceLockUI'
+import {
+  autoLockTimeoutToMs,
+  clearDeviceLockRecord,
+  configureDeviceLock,
+  createDeviceLockChannel,
+  deviceLockAccountKey,
+  deviceLockStorageKey,
+  loadDeviceLockRecord,
+  setDeviceLockState,
+  updateDeviceLockTimeout,
+  verifyAndUnlockDeviceLock,
+  type AutoLockTimeoutOption,
+  type DeviceLockRecord,
+} from './deviceLock'
 import { extractClipboardImageFiles, readImageDimensions, revokePendingPastedImages, type PendingPastedImage } from './clipboardImagePaste'
 import {
+  awaitServiceWorkerRegistration,
   DEFAULT_PUSH_APP_ID,
+  DEFAULT_SW_READY_TIMEOUT_MS,
+  formatServiceWorkerError,
   isLocalOnlyOrigin,
   loadPushGatewayConfig,
   loadStoredWebPushMeta,
@@ -72,6 +95,7 @@ import {
   unregisterPushersForRevokedDevice,
   type PushGatewayConfig,
   type PushSubscriptionStatus,
+  type ServiceWorkerReadinessResult,
 } from './webPush'
 import { InvitationsView } from './components/InvitationsView'
 import {
@@ -167,6 +191,28 @@ export default function App() {
   const [pushStatus, setPushStatus] = useState<PushSubscriptionStatus>('not_subscribed')
   const [pushDetail, setPushDetail] = useState('')
   const [pushBusy, setPushBusy] = useState(false)
+  const [deviceLockRecord, setDeviceLockRecord] = useState<DeviceLockRecord | null>(() => {
+    const initial = savedSession()
+    return initial ? loadDeviceLockRecord(initial.homeserver, initial.userId) : null
+  })
+  const [tabDeviceLocked, setTabDeviceLocked] = useState<boolean>(() => {
+    const initial = savedSession()
+    if (!initial) return false
+    try {
+      if (sessionStorage.getItem(`sa-chat.tab-locked.${deviceLockAccountKey(initial.homeserver, initial.userId)}`) === '1') return true
+    } catch {}
+    const rec = loadDeviceLockRecord(initial.homeserver, initial.userId)
+    return Boolean(rec?.enabled && rec.locked)
+  })
+  const [deviceLockBusy, setDeviceLockBusy] = useState(false)
+  const [deviceLockError, setDeviceLockError] = useState('')
+  const [showLockSetupModal, setShowLockSetupModal] = useState(false)
+  const [lockSetupMode, setLockSetupMode] = useState<'enable' | 'change'>('enable')
+  const [lockAfterSetupSave, setLockAfterSetupSave] = useState(false)
+  const [showLeaveDeviceModal, setShowLeaveDeviceModal] = useState(false)
+  const lockTabIdRef = useRef<string>(`tab-${Math.random().toString(36).slice(2, 10)}`)
+  const lockChannelRef = useRef<{ post: (msg: { type: 'lock' | 'unlock' | 'activity' | 'config-updated'; accountKey: string; fromTabId: string; lockedAt?: number; unlockedAt?: number; at?: number; updatedAt?: number }) => void; close: () => void } | null>(null)
+  const lastActivityRef = useRef<number>(Date.now())
   const { themeId: loadingThemeId } = useLoadingScreenTheme()
   const [cryptoReady, setCryptoReady] = useState(false)
   const [authReady, setAuthReady] = useState(false)
@@ -283,6 +329,8 @@ export default function App() {
   const pushGatewayConfigRef = useRef<PushGatewayConfig>(pushGatewayConfig)
   pushGatewayConfigRef.current = pushGatewayConfig
   const swRegistrationRef = useRef<ServiceWorkerRegistration | null>(null)
+  const swRegistrationErrorRef = useRef<string | null>(null)
+  const pushToggleInFlightRef = useRef(false)
   const pendingOpenRoomRef = useRef<string | null>(null)
   const openRoomRef = useRef<((room: sdk.Room) => Promise<void>) | null>(null)
   const roomsRef = useRef<sdk.Room[]>(rooms)
@@ -445,17 +493,32 @@ export default function App() {
     })
   }, [])
 
+  const resolveActiveSwRegistration = useCallback(async (timeoutMs = DEFAULT_SW_READY_TIMEOUT_MS): Promise<ServiceWorkerReadinessResult> => {
+    const result = await awaitServiceWorkerRegistration({
+      serviceWorker: typeof navigator !== 'undefined' && 'serviceWorker' in navigator ? navigator.serviceWorker : null,
+      cachedRegistration: swRegistrationRef.current,
+      registrationError: swRegistrationErrorRef.current,
+      timeoutMs,
+    })
+    if (result.ok) {
+      swRegistrationRef.current = result.registration
+      swRegistrationErrorRef.current = null
+    }
+    return result
+  }, [])
+
   const postToServiceWorker = useCallback(async (message: Record<string, unknown>) => {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return
+    if (swRegistrationErrorRef.current) return
     try {
-      const reg = swRegistrationRef.current ?? (await navigator.serviceWorker.ready)
-      swRegistrationRef.current = reg
-      const worker = reg.active ?? navigator.serviceWorker.controller
+      const readiness = await resolveActiveSwRegistration()
+      if (!readiness.ok) return
+      const worker = readiness.registration.active ?? navigator.serviceWorker.controller
       worker?.postMessage(message)
     } catch {
       // Ignore unavailable service worker runtime
     }
-  }, [])
+  }, [resolveActiveSwRegistration])
 
   const syncServiceWorkerPrefs = useCallback((prefs: NotificationPreferences, userId?: string | null) => {
     void postToServiceWorker({
@@ -471,16 +534,9 @@ export default function App() {
   }, [postToServiceWorker])
 
   const getActiveSwRegistration = useCallback(async (): Promise<ServiceWorkerRegistration | null> => {
-    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null
-    if (swRegistrationRef.current) return swRegistrationRef.current
-    try {
-      const reg = await navigator.serviceWorker.ready
-      swRegistrationRef.current = reg
-      return reg
-    } catch {
-      return null
-    }
-  }, [])
+    const readiness = await resolveActiveSwRegistration()
+    return readiness.ok ? readiness.registration : null
+  }, [resolveActiveSwRegistration])
 
   useEffect(() => {
     syncServiceWorkerPrefs(notificationPrefs, session?.userId)
@@ -506,15 +562,28 @@ export default function App() {
       }
     })
 
-    if (!('serviceWorker' in navigator)) return
+    if (!('serviceWorker' in navigator)) {
+      swRegistrationErrorRef.current = 'Service Workers are not supported in this browser.'
+      return
+    }
     let cancelled = false
     void navigator.serviceWorker.register('/sw.js', { scope: '/' })
       .then((reg) => {
         if (cancelled) return
         swRegistrationRef.current = reg
+        swRegistrationErrorRef.current = null
         syncServiceWorkerPrefs(notificationPrefsRef.current, sessionRef.current?.userId)
       })
-      .catch(() => undefined)
+      .catch((error: unknown) => {
+        if (cancelled) return
+        const formatted = formatServiceWorkerError(error)
+        const detail = `Service Worker registration failed (${formatted}). Verify this origin uses a trusted HTTPS certificate.`
+        swRegistrationRef.current = null
+        swRegistrationErrorRef.current = detail
+        setPushStatus('error')
+        setPushDetail(detail)
+        console.warn('[SA Chat] Service Worker registration failed:', formatted)
+      })
 
     const onSwMessage = (event: MessageEvent) => {
       const data = event.data && typeof event.data === 'object' ? event.data as Record<string, unknown> : null
@@ -1983,52 +2052,67 @@ export default function App() {
   }
 
   async function handleToggleBackgroundPush(enabled: boolean) {
+    if (pushToggleInFlightRef.current) return
+    pushToggleInFlightRef.current = true
     const activeClient = client ?? socketClient.current
     const currentSession = sessionRef.current
-    const reg = await getActiveSwRegistration()
-    if (!enabled) {
-      updateNotificationPrefs((prev) => ({ ...prev, backgroundPushEnabled: false }))
-      setPushBusy(true)
-      try {
+    setPushBusy(true)
+    try {
+      if (!enabled) {
+        updateNotificationPrefs((prev) => ({ ...prev, backgroundPushEnabled: false }))
+        const swReadiness = await resolveActiveSwRegistration()
         await unregisterDeviceWebPush({
           client: activeClient,
           session: currentSession,
           appId: pushGatewayConfig.appId,
-          registration: reg,
+          registration: swReadiness.ok ? swReadiness.registration : null,
         })
         setPushStatus(pushGatewayConfig.enabled ? 'not_subscribed' : 'gateway_unconfigured')
         setPushDetail('Background push unregistered for this device.')
-      } finally {
-        setPushBusy(false)
+        return
       }
-      return
-    }
 
-    const perm = await requestNotificationPermissionFromUser()
-    if (perm !== 'granted') {
-      updateNotificationPrefs((prev) => ({ ...prev, backgroundPushEnabled: false }))
-      setPushStatus(perm === 'denied' ? 'permission_denied' : perm === 'unsupported' ? 'unsupported' : 'permission_required')
-      return
-    }
-    if (!activeClient || !currentSession) {
-      setPushDetail('Sign in and wait for Matrix connection before enabling Web Push.')
-      return
-    }
-    setPushBusy(true)
-    setPushStatus('subscribing')
-    try {
+      const perm = await requestNotificationPermissionFromUser()
+      if (perm !== 'granted') {
+        updateNotificationPrefs((prev) => ({ ...prev, backgroundPushEnabled: false }))
+        setPushStatus(perm === 'denied' ? 'permission_denied' : perm === 'unsupported' ? 'unsupported' : 'permission_required')
+        if (perm === 'unsupported') {
+          setPushDetail('Browser notification permission is unavailable in this environment.')
+        }
+        return
+      }
+      if (!activeClient || !currentSession) {
+        setPushDetail('Sign in and wait for Matrix connection before enabling Web Push.')
+        return
+      }
+
+      setPushStatus('subscribing')
+      setPushDetail('')
+      const swReadiness = await resolveActiveSwRegistration()
+      if (!swReadiness.ok) {
+        setPushStatus(swReadiness.reason === 'unsupported' ? 'unsupported' : 'error')
+        setPushDetail(swReadiness.detail)
+        updateNotificationPrefs((prev) => ({ ...prev, backgroundPushEnabled: false }))
+        return
+      }
+
       const result = await registerDeviceWebPush({
         client: activeClient,
         session: currentSession,
         deviceDisplayName: inferDevicePlatformLabel(),
         gateway: pushGatewayConfig,
-        registration: reg,
+        registration: swReadiness.registration,
         permission: perm,
       })
       setPushStatus(result.status)
       setPushDetail(result.detail)
       updateNotificationPrefs((prev) => ({ ...prev, backgroundPushEnabled: result.status === 'subscribed', desktopEnabled: true }))
+    } catch (error) {
+      setPushStatus('error')
+      setPushDetail(`Push subscription failed (${formatServiceWorkerError(error)}).`)
+      updateNotificationPrefs((prev) => ({ ...prev, backgroundPushEnabled: false }))
     } finally {
+      pushToggleInFlightRef.current = false
       setPushBusy(false)
     }
   }
@@ -2069,6 +2153,7 @@ export default function App() {
 
   useEffect(() => {
     if (!client || !session || syncStatus !== 'connected' || tabRole !== 'leader') return
+    if (pushToggleInFlightRef.current) return
     const storedMeta = loadStoredWebPushMeta(session)
     if (storedMeta && pushStatus === 'not_subscribed') {
       setPushStatus('subscribed')
@@ -2080,19 +2165,24 @@ export default function App() {
     if (pushSyncedKeyRef.current === key) return
     pushSyncedKeyRef.current = key
     void (async () => {
-      const reg = await getActiveSwRegistration()
+      const swReadiness = await resolveActiveSwRegistration()
+      if (!swReadiness.ok) {
+        setPushStatus(swReadiness.reason === 'unsupported' ? 'unsupported' : 'error')
+        setPushDetail(swReadiness.detail)
+        return
+      }
       const res = await registerDeviceWebPush({
         client,
         session,
         deviceDisplayName: inferDevicePlatformLabel(),
         gateway: pushGatewayConfig,
-        registration: reg,
+        registration: swReadiness.registration,
         permission: browserNotificationPermission,
       })
       setPushStatus(res.status)
       setPushDetail(res.detail)
     })()
-  }, [browserNotificationPermission, client, getActiveSwRegistration, notificationPrefs.backgroundPushEnabled, pushGatewayConfig, pushStatus, session, sessionIdentityKey, syncStatus, tabRole])
+  }, [browserNotificationPermission, client, notificationPrefs.backgroundPushEnabled, pushGatewayConfig, pushStatus, resolveActiveSwRegistration, session, sessionIdentityKey, syncStatus, tabRole])
 
   async function handleAcceptInvitation(roomId: string) {
     if (!client || invitationBusyRoomId) return
@@ -2828,7 +2918,248 @@ export default function App() {
   const canSend = Boolean(isSecureOrTestContext() && cryptoAvailable && active?.hasEncryptionStateEvent() && peerJoined)
   const visibleMessages = chatSearch.trim() ? messages.filter((message) => `${message.body} ${message.replyTo?.body ?? ''}`.toLowerCase().includes(chatSearch.trim().toLowerCase())) : messages
 
+  const lockAccountKey = session ? deviceLockAccountKey(session.homeserver, session.userId) : ''
+  const isDeviceLocked = Boolean(session && deviceLockRecord?.enabled && (deviceLockRecord.locked || tabDeviceLocked))
+
+  const persistTabLocked = useCallback((homeserver: string, userId: string, locked: boolean) => {
+    setTabDeviceLocked(locked)
+    try {
+      const k = `sa-chat.tab-locked.${deviceLockAccountKey(homeserver, userId)}`
+      if (locked) sessionStorage.setItem(k, '1')
+      else sessionStorage.removeItem(k)
+    } catch {}
+  }, [])
+
+  // Keep account-scoped device lock state synchronized across account switches and sibling tabs.
+  // Locking propagates fail-closed to ALL tabs; unlocking applies ONLY to the tab where the PIN is entered.
+  useEffect(() => {
+    if (!session) {
+      setDeviceLockRecord(null)
+      setTabDeviceLocked(false)
+      setDeviceLockError('')
+      setShowLockSetupModal(false)
+      setShowLeaveDeviceModal(false)
+      return
+    }
+    const loaded = loadDeviceLockRecord(session.homeserver, session.userId)
+    setDeviceLockRecord(loaded)
+    let tabFlag = false
+    try {
+      tabFlag = sessionStorage.getItem(`sa-chat.tab-locked.${deviceLockAccountKey(session.homeserver, session.userId)}`) === '1'
+    } catch {}
+    setTabDeviceLocked(Boolean(loaded?.enabled && (loaded.locked || tabFlag)))
+    setDeviceLockError('')
+    const currentKey = deviceLockAccountKey(session.homeserver, session.userId)
+
+    const channel = createDeviceLockChannel((msg) => {
+      if (msg.accountKey !== currentKey) return
+      if (msg.type === 'activity') {
+        lastActivityRef.current = Math.max(lastActivityRef.current, msg.at)
+        return
+      }
+      if (msg.type === 'lock') {
+        persistTabLocked(session.homeserver, session.userId, true)
+        setDeviceLockRecord(loadDeviceLockRecord(session.homeserver, session.userId))
+        return
+      }
+      if (msg.type === 'unlock') {
+        // Never auto-unlock another tab — only sync metadata (cooldown/config).
+        const latest = loadDeviceLockRecord(session.homeserver, session.userId)
+        setDeviceLockRecord(latest)
+        return
+      }
+      setDeviceLockRecord(loadDeviceLockRecord(session.homeserver, session.userId))
+    })
+    lockChannelRef.current = channel as unknown as typeof lockChannelRef.current
+
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== deviceLockStorageKey(session.homeserver, session.userId)) return
+      const latest = loadDeviceLockRecord(session.homeserver, session.userId)
+      if (latest?.enabled && latest.locked) {
+        persistTabLocked(session.homeserver, session.userId, true)
+      }
+      setDeviceLockRecord(latest)
+    }
+    window.addEventListener('storage', onStorage)
+    return () => {
+      window.removeEventListener('storage', onStorage)
+      channel.close()
+      lockChannelRef.current = null
+    }
+  }, [persistTabLocked, session?.homeserver, session?.userId])
+
+  const triggerDeviceLock = useCallback(() => {
+    const currentSession = sessionRef.current
+    if (!currentSession) return
+    const existing = loadDeviceLockRecord(currentSession.homeserver, currentSession.userId)
+    if (!existing || !existing.enabled) {
+      setLockSetupMode('enable')
+      setLockAfterSetupSave(true)
+      setShowAccount(false)
+      setShowLeaveDeviceModal(false)
+      setShowLockSetupModal(true)
+      return
+    }
+    const updated = setDeviceLockState({
+      homeserver: currentSession.homeserver,
+      userId: currentSession.userId,
+      locked: true,
+    })
+    if (updated) {
+      persistTabLocked(currentSession.homeserver, currentSession.userId, true)
+      setDeviceLockRecord(updated)
+      setDeviceLockError('')
+      setShowAccount(false)
+      setShowLeaveDeviceModal(false)
+      lockChannelRef.current?.post({
+        type: 'lock',
+        accountKey: updated.accountKey,
+        fromTabId: lockTabIdRef.current,
+        lockedAt: updated.lockedAt ?? Date.now(),
+      })
+    }
+  }, [persistTabLocked])
+
+  // Inactivity & immediate visibility auto-lock timer
+  useEffect(() => {
+    if (!session || !deviceLockRecord?.enabled || deviceLockRecord.locked) return
+    const timeoutMs = autoLockTimeoutToMs(deviceLockRecord.autoLockTimeout)
+    if (timeoutMs === null) return
+
+    let lastBroadcast = 0
+    const recordActivity = () => {
+      const now = Date.now()
+      lastActivityRef.current = now
+      if (now - lastBroadcast > 10_000) {
+        lastBroadcast = now
+        lockChannelRef.current?.post({
+          type: 'activity',
+          accountKey: lockAccountKey,
+          fromTabId: lockTabIdRef.current,
+          at: now,
+        })
+      }
+    }
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden' && timeoutMs === 0) {
+        triggerDeviceLock()
+      }
+    }
+
+    const interval = timeoutMs > 0
+      ? window.setInterval(() => {
+          if (Date.now() - lastActivityRef.current >= timeoutMs) {
+            triggerDeviceLock()
+          }
+        }, Math.min(15_000, Math.max(1_000, Math.floor(timeoutMs / 4))))
+      : null
+
+    lastActivityRef.current = Date.now()
+    window.addEventListener('pointerdown', recordActivity, { passive: true })
+    window.addEventListener('keydown', recordActivity, { passive: true })
+    window.addEventListener('focus', recordActivity)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      if (interval !== null) window.clearInterval(interval)
+      window.removeEventListener('pointerdown', recordActivity)
+      window.removeEventListener('keydown', recordActivity)
+      window.removeEventListener('focus', recordActivity)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [deviceLockRecord?.autoLockTimeout, deviceLockRecord?.enabled, deviceLockRecord?.locked, lockAccountKey, session, triggerDeviceLock])
+
+  async function handleUnlockDevice(pin: string) {
+    const currentSession = sessionRef.current
+    if (!currentSession) return
+    setDeviceLockBusy(true)
+    setDeviceLockError('')
+    try {
+      const res = await verifyAndUnlockDeviceLock({
+        homeserver: currentSession.homeserver,
+        userId: currentSession.userId,
+        pin,
+      })
+      if (!res.ok) {
+        setDeviceLockError(res.detail)
+        setDeviceLockRecord(loadDeviceLockRecord(currentSession.homeserver, currentSession.userId))
+        return
+      }
+      lastActivityRef.current = Date.now()
+      persistTabLocked(currentSession.homeserver, currentSession.userId, false)
+      setDeviceLockRecord(res.record)
+      setDeviceLockError('')
+      lockChannelRef.current?.post({
+        type: 'unlock',
+        accountKey: res.record.accountKey,
+        fromTabId: lockTabIdRef.current,
+        unlockedAt: Date.now(),
+      })
+    } finally {
+      setDeviceLockBusy(false)
+    }
+  }
+
+  async function handleSaveLockSetup(pin: string, timeout: AutoLockTimeoutOption, lockNow: boolean) {
+    const currentSession = sessionRef.current
+    if (!currentSession) return
+    setDeviceLockBusy(true)
+    try {
+      let record = await configureDeviceLock({
+        homeserver: currentSession.homeserver,
+        userId: currentSession.userId,
+        pin,
+        autoLockTimeout: timeout,
+      })
+      if (lockNow) {
+        record = setDeviceLockState({
+          homeserver: currentSession.homeserver,
+          userId: currentSession.userId,
+          locked: true,
+        }) ?? record
+        persistTabLocked(currentSession.homeserver, currentSession.userId, true)
+      }
+      setDeviceLockRecord(record)
+      setShowLockSetupModal(false)
+      setLockAfterSetupSave(false)
+      setDeviceLockError('')
+      lockChannelRef.current?.post({
+        type: lockNow ? 'lock' : 'config-updated',
+        accountKey: record.accountKey,
+        fromTabId: lockTabIdRef.current,
+        updatedAt: record.updatedAt,
+      })
+      if (!lockNow) notify('Local device lock updated.')
+    } finally {
+      setDeviceLockBusy(false)
+    }
+  }
+
+  async function handleHardLogoutClearingLock() {
+    const currentSession = sessionRef.current
+    if (currentSession) {
+      persistTabLocked(currentSession.homeserver, currentSession.userId, false)
+      clearDeviceLockRecord(currentSession.homeserver, currentSession.userId)
+      setDeviceLockRecord(null)
+    }
+    setShowLeaveDeviceModal(false)
+    setShowAccount(false)
+    await logout()
+  }
+
   if (!session) return <AuthScreen busy={busy} error={dialogError} testModeEnabled={insecureTestMode} canEnableTestMode={!window.isSecureContext && isInsecureLanTestModeSupported() && isPrivateLanHost()} onEnableTestMode={() => { if (isInsecureLanTestModeEnabled()) { clearInsecureLanTestMode(); setInsecureTestMode(false); setDialogError(''); return }; const enabled = enableInsecureLanTestMode(); setInsecureTestMode(enabled); setDialogError(enabled ? '' : 'Testing mode could not be enabled for this address.') }} onSubmit={authenticate}/>
+  if (isDeviceLocked) {
+    return (
+      <DeviceUnlockScreen
+        userId={session.userId}
+        deviceId={session.deviceId}
+        busy={deviceLockBusy}
+        error={deviceLockError}
+        onUnlock={handleUnlockDevice}
+        onForgotPinRevokeSignOut={() => void handleHardLogoutClearingLock()}
+      />
+    )
+  }
   if (!authReady) {
     return (
       <DynamicLoadingScreen
@@ -3061,7 +3392,7 @@ export default function App() {
 
     {showNewChat && <div className="modal-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowNewChat(false) }}><section className="new-chat-modal" role="dialog" aria-modal="true" aria-labelledby="new-chat-title"><div className="modal-heading"><div><span>NEW ENCRYPTED CONVERSATION</span><h2 id="new-chat-title">Find a person</h2></div><button className="icon-btn" aria-label="Close" onClick={() => setShowNewChat(false)}><X size={17}/></button></div><p>Search with the exact Matrix ID. SA Chat will invite them to a private encrypted room.</p><form className="contact-search-form" onSubmit={findUser}><input required value={query} onChange={(event) => { setQuery(event.target.value); setFoundUsers([]); setDialogError('') }} placeholder="@person:chat.example.com"/><button className="auth-submit" disabled={busy}><Search size={14}/> Search</button></form>{dialogError && <div className="auth-error" role="alert">{dialogError}</div>}{foundUsers.map((contact) => <div className="found-contact" key={contact.user_id}><Avatar name={contact.display_name || contact.user_id}/><div><strong>{contact.display_name || contact.user_id}</strong><small>{contact.user_id}</small></div><button className="auth-submit" disabled={busy} onClick={() => void startChat(contact)}>{busy ? 'Opening…' : 'Start chat'}</button></div>)}<div className="modal-security"><LockKeyhole size={14}/><span>The room is created with Matrix Megolm encryption. The other person must accept the invitation.</span></div></section></div>}
     {emptyRoomToRemove && <div className="modal-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !emptyRoomRemoveBusy) setEmptyRoomToRemove(null) }}><section className="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="remove-empty-room-title"><div className="modal-heading"><div><span>EMPTY ROOM</span><h2 id="remove-empty-room-title">Remove from chats?</h2></div><button type="button" className="icon-btn" aria-label="Cancel" disabled={emptyRoomRemoveBusy} onClick={() => setEmptyRoomToRemove(null)}><X size={17}/></button></div><p><strong>{roomTitle(emptyRoomToRemove, session.userId)}</strong> has no messages. Removing it will leave and forget this room for your account (<code>{session.userId}</code>) only; it will not globally delete the room for anyone else.</p>{emptyRoomRemoveError && <div className="auth-error" role="alert">{emptyRoomRemoveError}</div>}<div className="confirm-actions"><button type="button" className="chat-header-action" disabled={emptyRoomRemoveBusy} onClick={() => setEmptyRoomToRemove(null)}>Cancel</button><button type="button" className="auth-submit danger-submit" disabled={emptyRoomRemoveBusy} onClick={() => void removeEmptyRoom()}>{emptyRoomRemoveBusy ? 'Removing…' : 'Remove from chats'}</button></div></section></div>}
-    {confirmDeleteChat && <div className="modal-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setConfirmDeleteChat(false) }}><section className="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="delete-chat-title"><div className="modal-heading"><div><span>REMOVE CONVERSATION</span><h2 id="delete-chat-title">Delete this chat?</h2></div><button className="icon-btn" aria-label="Cancel" onClick={() => setConfirmDeleteChat(false)}><X size={17}/></button></div><p>This leaves the Matrix room and removes it from your account. It does not delete the other person’s copy or erase the room from the homeserver.</p><div className="confirm-actions"><button type="button" className="chat-header-action" disabled={busy} onClick={() => setConfirmDeleteChat(false)}>Cancel</button><button type="button" className="auth-submit danger-submit" disabled={busy} onClick={() => void removeChat()}>{busy ? 'Removing…' : 'Leave and remove chat'}</button></div></section></div>}    {showAccount && <div className="modal-scrim account-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowAccount(false) }}><section className="account-modal" role="dialog" aria-modal="true" aria-labelledby="account-title"><div className="modal-heading"><div><span>YOUR SA CHAT PROFILE</span><h2 id="account-title">Account</h2></div><div className="account-heading-actions"><OverflowMenu triggerLabel="Account options" menuLabel="Account actions" triggerClassName="account-header-mobile-menu" items={[{ id: 'sessions', label: 'Sessions & devices', icon: <Smartphone size={16}/>, onSelect: () => { setShowAccount(false); setVerificationInitialTab('devices'); setShowVerificationDialog(true); void verificationServiceRef.current?.refreshDevices(); void refreshSecuritySetupStatus() } }, { id: 'recovery', label: 'Encryption & chat recovery', icon: <LockKeyhole size={16}/>, onSelect: () => { setShowAccount(false); setKeyRecoveryStatus(''); setRecoveryModalTab('recovery_key'); setShowKeyRecovery(true) } }, { id: 'notifications', label: 'Notifications', icon: <Bell size={16}/>, onSelect: () => { setShowAccount(false); setShowNotificationSettings(true) } }, { id: 'theme-loading', label: 'Change Loading Screen UI', icon: <Palette size={16}/>, dividerBefore: true, onSelect: () => { setShowAccount(false); setShowLoadingScreenStudio(true) } }, { id: 'theme-app', label: 'Change Theme UI', icon: <Palette size={16}/>, onSelect: () => { setShowAccount(false); setShowAppThemeStudio(true) } }]} /><button className="icon-btn" aria-label="Close account" onClick={() => setShowAccount(false)}><X size={17}/></button></div></div><div className="account-profile"><Avatar name={session.userId}/><strong>{session.userId}</strong><small>Matrix account</small></div><div className="account-session-meta"><div><span>Device ID</span><strong><code>{session.deviceId}</code></strong></div><div><span>Platform</span><strong>{inferDevicePlatformLabel()}</strong></div><div><span>Session mode</span><strong>{session.rememberMe ? 'Remembered on this device' : 'Session-only'}</strong></div>{session.sessionExpiresAt && <div><span>Remembered until</span><strong>{new Date(session.sessionExpiresAt).toLocaleString()}</strong></div>}<div><span>Key backup</span><strong>{backupSnapshot ? labelForKeyBackupState(backupSnapshot.state) : 'Checking…'}</strong></div></div><div className="account-security"><LockKeyhole size={16}/><span><strong>Encrypted chats</strong><small>Device verification requires an explicit SAS comparison. Encrypted chat backup protects history across devices.</small></span></div><button className="auth-submit account-signout" onClick={() => { setShowAccount(false); void logout() }}><LogOut size={15}/> Sign out</button></section></div>}
+    {confirmDeleteChat && <div className="modal-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setConfirmDeleteChat(false) }}><section className="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="delete-chat-title"><div className="modal-heading"><div><span>REMOVE CONVERSATION</span><h2 id="delete-chat-title">Delete this chat?</h2></div><button className="icon-btn" aria-label="Cancel" onClick={() => setConfirmDeleteChat(false)}><X size={17}/></button></div><p>This leaves the Matrix room and removes it from your account. It does not delete the other person’s copy or erase the room from the homeserver.</p><div className="confirm-actions"><button type="button" className="chat-header-action" disabled={busy} onClick={() => setConfirmDeleteChat(false)}>Cancel</button><button type="button" className="auth-submit danger-submit" disabled={busy} onClick={() => void removeChat()}>{busy ? 'Removing…' : 'Leave and remove chat'}</button></div></section></div>}    {showAccount && <div className="modal-scrim account-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowAccount(false) }}><section className="account-modal" role="dialog" aria-modal="true" aria-labelledby="account-title"><div className="modal-heading"><div><span>YOUR SA CHAT PROFILE</span><h2 id="account-title">Account</h2></div><div className="account-heading-actions"><OverflowMenu triggerLabel="Account options" menuLabel="Account actions" triggerClassName="account-header-mobile-menu" items={[{ id: 'sessions', label: 'Sessions & devices', icon: <Smartphone size={16}/>, onSelect: () => { setShowAccount(false); setVerificationInitialTab('devices'); setShowVerificationDialog(true); void verificationServiceRef.current?.refreshDevices(); void refreshSecuritySetupStatus() } }, { id: 'recovery', label: 'Encryption & chat recovery', icon: <LockKeyhole size={16}/>, onSelect: () => { setShowAccount(false); setKeyRecoveryStatus(''); setRecoveryModalTab('recovery_key'); setShowKeyRecovery(true) } }, { id: 'notifications', label: 'Notifications', icon: <Bell size={16}/>, onSelect: () => { setShowAccount(false); setShowNotificationSettings(true) } }, { id: 'theme-loading', label: 'Change Loading Screen UI', icon: <Palette size={16}/>, dividerBefore: true, onSelect: () => { setShowAccount(false); setShowLoadingScreenStudio(true) } }, { id: 'theme-app', label: 'Change Theme UI', icon: <Palette size={16}/>, onSelect: () => { setShowAccount(false); setShowAppThemeStudio(true) } }]} /><button className="icon-btn" aria-label="Close account" onClick={() => setShowAccount(false)}><X size={17}/></button></div></div><div className="account-profile"><Avatar name={session.userId}/><strong>{session.userId}</strong><small>Matrix account</small></div><div className="account-session-meta"><div><span>Device ID</span><strong><code>{session.deviceId}</code></strong></div><div><span>Platform</span><strong>{inferDevicePlatformLabel()}</strong></div><div><span>Session mode</span><strong>{session.rememberMe ? 'Remembered on this device' : 'Session-only'}</strong></div>{session.sessionExpiresAt && <div><span>Remembered until</span><strong>{new Date(session.sessionExpiresAt).toLocaleString()}</strong></div>}<div><span>Key backup</span><strong>{backupSnapshot ? labelForKeyBackupState(backupSnapshot.state) : 'Checking…'}</strong></div></div><div className="account-security"><LockKeyhole size={16}/><span><strong>Encrypted chats</strong><small>Device verification requires an explicit SAS comparison. Encrypted chat backup protects history across devices.</small></span></div><div className="account-session-actions"><button type="button" className="auth-submit" onClick={() => triggerDeviceLock()}><LockKeyhole size={15}/> Lock this device</button><button type="button" className="chat-header-action" onClick={() => { setShowAccount(false); setShowLeaveDeviceModal(true) }}><LogOut size={15}/> Sign out &amp; revoke device</button></div></section></div>}
     {showNotificationSettings && <div className="modal-scrim account-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowNotificationSettings(false) }}><section className="account-modal" role="dialog" aria-modal="true" aria-labelledby="notification-settings-title"><div className="modal-heading"><div><span>NATIVE ALERTS &amp; WEB PUSH</span><h2 id="notification-settings-title">Notifications</h2></div><button type="button" className="icon-btn" aria-label="Close notification settings" onClick={() => setShowNotificationSettings(false)}><X size={17}/></button></div><NotificationSettingsSection prefs={notificationPrefs} permission={browserNotificationPermission} pushStatus={pushStatus} pushDetail={pushDetail} gatewayConfig={pushGatewayConfig} localOnlyOrigin={isLocalOnlyOrigin()} busy={pushBusy} onEnableNotifications={() => void handleEnableNotifications()} onToggleOsNotifications={(enabled) => void handleToggleOsNotifications(enabled)} onToggleBackgroundPush={(enabled) => void handleToggleBackgroundPush(enabled)} onToggleSound={(enabled) => updateNotificationPrefs((prev) => ({ ...prev, soundEnabled: enabled }))} onToggleShowPreview={(enabled) => updateNotificationPrefs((prev) => ({ ...prev, showMessagePreview: enabled }))} onTestNotification={() => void handleTestOsNotification()} onUnmuteAll={() => updateNotificationPrefs((prev) => ({ ...prev, mutedRoomIds: [] }))} /></section></div>}
     {showKeyRecovery && <EncryptionRecoveryModal
       open={showKeyRecovery}
@@ -3187,6 +3518,38 @@ export default function App() {
       settingsSlot={<>
         <div className="chat-settings-section"><h3>Theme</h3><div className="theme-settings-card"><div className="theme-settings-info"><span className="theme-settings-icon" aria-hidden="true"><Palette size={17}/></span><div className="theme-settings-copy"><strong>Change Loading Screen UI</strong><small>Personalize your startup experience.</small></div></div><button type="button" className="chat-header-action" onClick={() => { setShowKeyRecovery(false); setShowLoadingScreenStudio(true) }}>Open Studio</button></div><div className="theme-settings-card"><div className="theme-settings-info"><span className="theme-settings-icon" aria-hidden="true"><Palette size={17}/></span><div className="theme-settings-copy"><strong>Application Theme</strong><small>Personalize the appearance of your entire SA Chat experience.</small></div></div><button type="button" className="chat-header-action" onClick={() => { setShowKeyRecovery(false); setShowAppThemeStudio(true) }}>Change Theme UI</button></div></div>
         <div className="chat-settings-section"><h3>Chat settings</h3><label className="setting-toggle"><span>Typing indicators</span><input type="checkbox" checked={typingEnabled} onChange={(event) => setTypingEnabled(event.target.checked)}/></label><label className="setting-toggle"><span>Press Enter to send</span><input type="checkbox" checked={sendOnEnter} onChange={(event) => setSendOnEnter(event.target.checked)}/></label><label className="setting-toggle"><span>Send read receipts</span><input type="checkbox" checked={readReceiptsEnabled} onChange={(event) => setReadReceiptsEnabled(event.target.checked)}/></label></div>
+        <DeviceLockSettingsSection
+          record={deviceLockRecord}
+          busy={deviceLockBusy}
+          onEnableLock={() => { setLockSetupMode('enable'); setLockAfterSetupSave(false); setShowKeyRecovery(false); setShowLockSetupModal(true) }}
+          onChangePin={() => { setLockSetupMode('change'); setLockAfterSetupSave(false); setShowKeyRecovery(false); setShowLockSetupModal(true) }}
+          onLockNow={() => { setShowKeyRecovery(false); triggerDeviceLock() }}
+          onDisableLock={() => {
+            if (!session) return
+            clearDeviceLockRecord(session.homeserver, session.userId)
+            setDeviceLockRecord(null)
+            lockChannelRef.current?.post({
+              type: 'config-updated',
+              accountKey: lockAccountKey,
+              fromTabId: lockTabIdRef.current,
+              updatedAt: Date.now(),
+            })
+            notify('Local device lock disabled.')
+          }}
+          onChangeTimeout={(timeout) => {
+            if (!session) return
+            const updated = updateDeviceLockTimeout({ homeserver: session.homeserver, userId: session.userId, autoLockTimeout: timeout })
+            if (updated) {
+              setDeviceLockRecord(updated)
+              lockChannelRef.current?.post({
+                type: 'config-updated',
+                accountKey: updated.accountKey,
+                fromTabId: lockTabIdRef.current,
+                updatedAt: updated.updatedAt,
+              })
+            }
+          }}
+        />
         <NotificationSettingsSection
           prefs={notificationPrefs}
           permission={browserNotificationPermission}
@@ -3213,6 +3576,22 @@ export default function App() {
     <AppThemeStudio
       open={showAppThemeStudio}
       onClose={() => setShowAppThemeStudio(false)}
+    />
+    <DeviceLockSetupModal
+      open={showLockSetupModal}
+      mode={lockSetupMode}
+      lockAfterSave={lockAfterSetupSave}
+      busy={deviceLockBusy}
+      initialTimeout={deviceLockRecord?.autoLockTimeout ?? 15}
+      onClose={() => { setShowLockSetupModal(false); setLockAfterSetupSave(false) }}
+      onSave={handleSaveLockSetup}
+    />
+    <LeaveDeviceModal
+      open={showLeaveDeviceModal}
+      busy={busy}
+      onClose={() => setShowLeaveDeviceModal(false)}
+      onLockDevice={() => { setShowLeaveDeviceModal(false); triggerDeviceLock() }}
+      onHardSignOut={() => void handleHardLogoutClearingLock()}
     />
     {showVerificationDialog && <DeviceVerificationDialog
       open={showVerificationDialog}
@@ -3334,6 +3713,20 @@ export default function App() {
             notify(`Signed out ${revokedIds.length} other Matrix device(s).`)
           }
           return revokedIds
+        } finally {
+          setVerificationBusy(false)
+        }
+      }}
+      onSetDeviceBlocked={async (userId, deviceId, blocked) => {
+        const service = verificationServiceRef.current
+        if (!service || !window.isSecureContext || syncStatus !== 'connected') {
+          throw new Error('Wait for a secure, connected Matrix session before blocking or unblocking devices.')
+        }
+        setVerificationBusy(true)
+        try {
+          await service.setDeviceBlocked(userId, deviceId, blocked)
+          setVerificationSnapshot(service.getSnapshot())
+          notify(blocked ? 'Device blocked on this device.' : 'Device unblocked on this device.')
         } finally {
           setVerificationBusy(false)
         }
@@ -3508,5 +3901,5 @@ function AuthScreen({ busy, error, testModeEnabled, canEnableTestMode, onEnableT
   const [showPassword, setShowPassword] = useState(false)
   const secureOrigin = window.isSecureContext
   const canSignIn = secureOrigin || testModeEnabled
-  return <main className="auth-page"><section className="auth-card"><div className="auth-brand"><div className="brand-mark">S</div><div><strong>SA Chat</strong><small>Private conversations</small></div></div><p className="auth-eyebrow">YOUR CONVERSATIONS, YOUR SPACE</p><h1>{register ? 'Create your account' : 'Welcome back'}</h1><p className="auth-description">Use your SA Chat Matrix account. Your encryption keys stay in this browser’s crypto store.</p>{!secureOrigin && <div className="auth-error" role="alert">{testModeEnabled ? 'INSECURE LAN TEST MODE: passwords and sessions are unprotected. Use only a throwaway account on trusted Wi-Fi. Never use sensitive chats.' : canEnableTestMode ? 'This address uses plain HTTP. HTTPS is recommended. For private LAN testing only, explicitly enable the temporary test mode below.' : 'This address uses plain HTTP. HTTPS is required to protect your account and encrypted chats.'}{canEnableTestMode && <button type="button" className="http-test-toggle" onClick={onEnableTestMode}>{testModeEnabled ? 'Disable insecure test mode' : 'Enable private-LAN test mode'}</button>}</div>}<form onSubmit={onSubmit}><input type="hidden" name="mode" value={register ? 'register' : 'login'}/>{register && <label>Display name<input required name="displayName" minLength={1} maxLength={80} placeholder="Alex Morgan"/></label>}<label>{register ? 'Username' : 'Username or Matrix ID'}<input required name="username" autoComplete="username" placeholder={register ? 'alex' : '@alex:chat.example.com'}/></label><label>Password<div className="auth-password-field"><input required name="password" minLength={register ? 12 : 1} maxLength={128} type={showPassword ? 'text' : 'password'} autoComplete={register ? 'new-password' : 'current-password'} placeholder={register ? 'At least 12 characters' : 'Your password'}/><button type="button" className="auth-password-toggle" aria-label={showPassword ? 'Hide password' : 'Show password'} aria-pressed={showPassword} onClick={() => setShowPassword((value) => !value)}>{showPassword ? <EyeOff size={16} aria-hidden="true"/> : <Eye size={16} aria-hidden="true"/>}</button></div></label>{register && <label>Invitation token<input required name="inviteToken" autoComplete="off" placeholder="Ask an SA Chat admin for a token"/></label>}<label className="auth-remember"><input type="checkbox" name="rememberMe" defaultChecked={false}/><span><strong>Remember me on this device</strong><small>Stay signed in on this device and preserve your encrypted chat session between visits.</small></span></label>{error && <div className="auth-error" role="alert">{error}</div>}<button className="auth-submit" disabled={busy || !canSignIn}>{busy ? 'Please wait…' : register ? 'Create account' : 'Sign in'} <Send size={14}/></button></form><div className="auth-switch">{register ? 'Already have an account?' : 'New to SA Chat?'} <button type="button" onClick={() => { setShowPassword(false); setRegister((value) => !value) }}>{register ? 'Sign in' : 'Create account'}</button></div><div className="auth-notice"><LockKeyhole size={15}/><span><strong>Encrypted direct rooms</strong><small>SAS device verification is available, but two-device security testing is incomplete. Do not use this build for sensitive messages.</small></span></div></section><div className="auth-foot">SA Chat <span>·</span> React + TypeScript · Matrix E2EE</div></main>
+  return <main className="auth-page"><section className="auth-card"><div className="auth-brand"><div className="brand-mark">S</div><div><strong>SA Chat</strong><small>Private conversations</small></div></div><p className="auth-eyebrow">YOUR CONVERSATIONS, YOUR SPACE</p><h1>{register ? 'Create your account' : 'Welcome back'}</h1><p className="auth-description">Use your SA Chat Matrix account. Your encryption keys stay in this browser’s crypto store.</p>{!secureOrigin && <div className="auth-error" role="alert">{testModeEnabled ? 'INSECURE LAN TEST MODE: passwords and sessions are unprotected. Use only a throwaway account on trusted Wi-Fi. Never use sensitive chats.' : canEnableTestMode ? 'This address uses plain HTTP. HTTPS is recommended. For private LAN testing only, explicitly enable the temporary test mode below.' : 'This address uses plain HTTP. HTTPS is required to protect your account and encrypted chats.'}{canEnableTestMode && <button type="button" className="http-test-toggle" onClick={onEnableTestMode}>{testModeEnabled ? 'Disable insecure test mode' : 'Enable private-LAN test mode'}</button>}</div>}<form onSubmit={onSubmit}><input type="hidden" name="mode" value={register ? 'register' : 'login'}/>{register && <label>Display name<input required name="displayName" minLength={1} maxLength={80} placeholder="Aman Singh"/></label>}<label>{register ? 'Username' : 'Username or Matrix ID'}<input required name="username" autoComplete="username" placeholder={register ? 'aman' : '@aman:chat.example.com'}/></label><label>Password<div className="auth-password-field"><input required name="password" minLength={register ? 12 : 1} maxLength={128} type={showPassword ? 'text' : 'password'} autoComplete={register ? 'new-password' : 'current-password'} placeholder={register ? 'At least 12 characters' : 'Your password'}/><button type="button" className="auth-password-toggle" aria-label={showPassword ? 'Hide password' : 'Show password'} aria-pressed={showPassword} onClick={() => setShowPassword((value) => !value)}>{showPassword ? <EyeOff size={16} aria-hidden="true"/> : <Eye size={16} aria-hidden="true"/>}</button></div></label>{register && <label>Invitation token<input required name="inviteToken" autoComplete="off" placeholder="Ask an SA Chat admin for a token"/></label>}<label className="auth-remember"><input type="checkbox" name="rememberMe" defaultChecked={false}/><span><strong>Remember me on this device</strong><small>Stay signed in on this device and preserve your encrypted chat session between visits.</small></span></label>{error && <div className="auth-error" role="alert">{error}</div>}<button className="auth-submit" disabled={busy || !canSignIn}>{busy ? 'Please wait…' : register ? 'Create account' : 'Sign in'} <Send size={14}/></button></form><div className="auth-switch">{register ? 'Already have an account?' : 'New to SA Chat?'} <button type="button" onClick={() => { setShowPassword(false); setRegister((value) => !value) }}>{register ? 'Sign in' : 'Create account'}</button></div><div className="auth-notice"><LockKeyhole size={15}/><span><strong>Encrypted direct rooms</strong><small>SAS device verification is available, but two-device security testing is incomplete. Do not use this build for sensitive messages.</small></span></div></section><div className="auth-foot">SA Chat <span>·</span> React + TypeScript · Matrix E2EE</div></main>
 }

@@ -1,6 +1,6 @@
 # SA Chat
 
-A privacy-focused, end-to-end encrypted web messenger built on the Matrix protocol with React, TypeScript, Rust Crypto WASM, and Synapse.
+A privacy-focused, installable Progressive Web App (PWA) for end-to-end encrypted messaging, built on the Matrix protocol with React, TypeScript, Rust Crypto WASM, and Synapse.
 
 ![React](https://img.shields.io/badge/React-19-149eca?logo=react&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178c6?logo=typescript&logoColor=white)
@@ -9,7 +9,7 @@ A privacy-focused, end-to-end encrypted web messenger built on the Matrix protoc
 ![Synapse](https://img.shields.io/badge/Synapse-v1.166.0-2d3748)
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ed?logo=docker&logoColor=white)
 
-[Repository](https://github.com/amanCodex148/SA-Chat) · [Issues](https://github.com/amanCodex148/SA-Chat/issues) · [Architecture Docs](docs/architecture/current-system-architecture.md) · [Remediation Report](docs/engineering/NOTIFICATION_AND_VERIFICATION_REMEDIATION_REPORT.md)
+[Production App (`sachat.me`)](https://sachat.me) · [Repository](https://github.com/amanCodex148/SA-Chat) · [Issues](https://github.com/amanCodex148/SA-Chat/issues) · [Architecture Docs](docs/architecture/current-system-architecture.md) · [Remediation Report](docs/engineering/NOTIFICATION_AND_VERIFICATION_REMEDIATION_REPORT.md) · [PWA-08 Acceptance Report](docs/SA_CHAT_PWA_08_FINAL_ACCEPTANCE_REPORT.md)
 
 SA Chat encrypts message content and file attachments on the client device before anything reaches the homeserver. It pairs Matrix Megolm room encryption with interactive SAS device verification, cross-signing, encrypted key backup, multi-tab coordination, and read-state-aware notifications.
 
@@ -82,13 +82,44 @@ SA Chat encrypts message content and file attachments on the client device befor
 
 ---
 
+## Progressive Web App (PWA) Capabilities
+
+SA Chat ships as an installable, standalone-capable Progressive Web App backed by a single root-scoped Service Worker (`public/sw.js`).
+
+- **Web App Manifest & Branding:** `public/site.webmanifest` defines the `SA Chat` application identity, `display: "standalone"`, `start_url: "/"`, `scope: "/"`, theme/background colors, and icons (`192x192`, `512x512`, `512x512` maskable) alongside `apple-touch-icon.png` (`180x180`), `favicon.svg`, and multi-size `favicon.ico`.
+- **Installability & Standalone Experience:** Integrates Chromium's `beforeinstallprompt` flow via `src/pwaInstall.ts` and `src/components/InstallAppSection.tsx`, detects active standalone display mode (`display-mode: standalone` and `navigator.standalone`), and hides redundant install prompts once installed. iOS/iPadOS receives manual **Add to Home Screen** guidance.
+- **Service Worker Registration & Lifecycle:** Registers one root-scoped Service Worker (`/sw.js`, `Service-Worker-Allowed: /`) served with `Cache-Control: no-cache, no-store, must-revalidate`. New worker versions stay in the `waiting` state instead of automatically calling `skipWaiting()`.
+- **User-Controlled Updates:** When a new version is detected (`src/pwaUpdate.ts`, `src/components/PwaUpdateNotice.tsx`), SA Chat displays a non-blocking **New update available** notice with two actions:
+  - **Update now:** sends `SA_CHAT_ACTIVATE_UPDATE` (accepted by `public/sw.js` **only** from a same-origin window client), waits for `controllerchange`, and reloads the tab once.
+  - **Later:** dismisses the banner while keeping the waiting worker intact so active sessions are never interrupted.
+- **Multi-Tab Update Coordination:** Other open tabs do not forcibly reload when another tab approves an update, preventing unexpected reload loops while preserving `MatrixTabCoordinator` single-leader Web Locks protection.
+- **Strict Separation from Private Matrix / E2EE Data:** `public/sw.js` registers **no `fetch` handler** and does **not** cache Matrix API responses (`/_matrix/*`), media attachments, encryption keys, decrypted messages, or authenticated session data. Its internal `sa-chat-sw-state-v1` cache stores only notification preferences and bounded event-ID deduplication metadata for Web Push.
+
+---
+
+## Installation
+
+### Validated Desktop Experience (Microsoft Edge on Windows)
+As recorded in the [PWA-08 Final Production Acceptance Report](docs/SA_CHAT_PWA_08_FINAL_ACCEPTANCE_REPORT.md), production installation and standalone operation at [https://sachat.me](https://sachat.me) were validated in **Microsoft Edge**:
+
+1. Open [https://sachat.me](https://sachat.me) in Microsoft Edge.
+2. Install via Edge's native **Install SA Chat** address-bar prompt or inside SA Chat under **Settings → Install App**.
+3. Launch SA Chat from the installed standalone app window (without standard browser tabs/address bar).
+
+### Platform Validation Status
+- **Microsoft Edge (Windows):** **Validated** in PWA-08 production acceptance (manifest/icons, installability, standalone launch, active Service Worker, and update prompt behavior).
+- **Google Chrome, Android, iOS/iPadOS, and macOS:** **Not independently validated** in the PWA-08 acceptance report. Do not treat platform support beyond the documented Edge acceptance as verified until dedicated testing is completed.
+
+---
+
 ## Architecture
 
-SA Chat separates client-side cryptography, Matrix homeserver persistence, push delivery, and edge routing:
+SA Chat separates client-side cryptography, Matrix homeserver persistence, push delivery, PWA static delivery, and edge routing:
 
-- **React + TypeScript + Vite (`src/`):** SPA hosting the chat UI, `matrix-js-sdk` client, Rust Crypto WASM engine, Service Worker registration, and multi-tab coordinator.
+- **React + TypeScript + Vite (`src/`):** SPA hosting the chat UI, `matrix-js-sdk` client, Rust Crypto WASM engine, PWA install/update controllers (`src/pwaInstall.ts`, `src/pwaUpdate.ts`), Service Worker registration, and multi-tab coordinator.
 - **Caddy (`caddy`):** TLS termination and outer reverse proxy routing traffic into the web/Nginx edge.
-- **Nginx (`web`):** Serves the compiled Vite static bundle (`dist/`), Service Worker (`public/sw.js` with no-store caching), immutable hashed assets, security headers, and proxies Matrix client requests to Synapse.
+- **Nginx (`web`):** Serves the compiled Vite static bundle (`dist/`), Web App Manifest (`/site.webmanifest` with `application/manifest+json` and `no-cache`), PWA icons and favicons, root-scoped Service Worker (`public/sw.js` with `no-cache, no-store, must-revalidate` and `Service-Worker-Allowed: /`), immutable hashed assets, security headers, and proxies Matrix client requests to Synapse.
+- **Service Worker (`public/sw.js`):** Handles Web Push notifications, bounded event-ID deduplication, and explicit user-approved update activation (`SA_CHAT_ACTIVATE_UPDATE`) with no `fetch` interception or Matrix API caching.
 - **Synapse (`synapse`):** Matrix homeserver handling authentication, registration tokens, room state, sync, device keys, and encrypted media storage.
 - **PostgreSQL (`matrix-postgres`):** Persistent relational storage for Synapse state.
 - **Sygnal (`sygnal`):** Self-hosted Matrix push gateway forwarding `event_id_only` Web Push notifications to browser push services.
@@ -96,10 +127,10 @@ SA Chat separates client-side cryptography, Matrix homeserver persistence, push 
 
 ```mermaid
 flowchart LR
-    Browser["Browser Client<br/>React + TypeScript + Vite<br/>matrix-js-sdk + Rust Crypto WASM<br/>Service Worker + IndexedDB"]
+    Browser["Browser Client (PWA)<br/>React + TypeScript + Vite<br/>matrix-js-sdk + Rust Crypto WASM<br/>Service Worker + IndexedDB"]
     PushSvc["Browser Push Service<br/>(FCM / Autopush / WNS)"]
     Caddy["Caddy<br/>Reverse Proxy / TLS"]
-    Nginx["Nginx (web)<br/>Static Assets + Security Headers<br/>/sw.js + Matrix Proxy"]
+    Nginx["Nginx (web)<br/>Static Bundle + site.webmanifest<br/>PWA Icons + /sw.js (no-store)<br/>Security Headers + Matrix Proxy"]
     Synapse["Synapse<br/>Matrix Homeserver"]
     MatrixDB[("PostgreSQL<br/>(matrix-postgres)")]
     Sygnal["Sygnal<br/>Push Gateway<br/>(event_id_only)"]
@@ -345,12 +376,17 @@ SA-Chat/
 │   ├── scripts/             # Backup, verification, retention, and local stack scripts
 │   └── sygnal/              # Sygnal push gateway entrypoint
 ├── public/
-│   └── sw.js                # Service Worker (Web Push + persistent dedupe)
+│   ├── icons/               # PWA PNG icons (192, 512, maskable, apple-touch) and master SVG
+│   ├── favicon.ico          # Multi-size favicon (16/32/48)
+│   ├── favicon.svg          # Vector favicon
+│   ├── site.webmanifest     # Web App Manifest (standalone identity & icons)
+│   └── sw.js                # Service Worker (Web Push, dedupe, safe update activation)
 ├── src/
 │   ├── assets/fonts/        # Bundled fonts
-│   ├── components/          # UI dialogs, pickers, themes, liquid-glass components
+│   ├── components/          # UI dialogs, pickers, themes, PWA install/update UI
 │   ├── themes/              # Theme definitions and design tokens
 │   ├── App.tsx              # Main application shell and chat UI
+│   ├── deviceLock.ts        # Local PIN lock and dual sign-out helpers
 │   ├── matrixChat.ts        # Matrix client lifecycle, sync, and messaging
 │   ├── matrixDevices.ts     # Own-device rename/revocation helpers
 │   ├── matrixInvitations.ts # Invitation derivation and actions
@@ -359,6 +395,8 @@ SA-Chat/
 │   ├── matrixSecretStorage.ts # Secret Storage key store and unlock flow
 │   ├── matrixSecuritySetup.ts # Cross-signing & security onboarding
 │   ├── matrixVerification.ts # SAS verification state machine & single-flight refresh
+│   ├── pwaInstall.ts        # Chromium install prompt & standalone state controller
+│   ├── pwaUpdate.ts         # User-controlled Service Worker update controller
 │   ├── tabCoordinator.ts    # Multi-tab Web Locks / storage-lease coordination
 │   └── webPush.ts           # Browser push subscription & Matrix pusher management
 ├── tests/                   # Node.js unit, integration, and contract tests
@@ -376,21 +414,35 @@ SA-Chat/
 
 ---
 
+## Documentation
+
+- [System Architecture](docs/architecture/current-system-architecture.md)
+- [Notification & Verification Remediation Report](docs/engineering/NOTIFICATION_AND_VERIFICATION_REMEDIATION_REPORT.md)
+- [PWA-02 Manifest & Branding Report](docs/SA_CHAT_PWA_02_MANIFEST_BRANDING_REPORT.md)
+- [PWA-03 Installation Experience Report](docs/SA_CHAT_PWA_03_INSTALLATION_EXPERIENCE_REPORT.md)
+- [PWA-04 Update Lifecycle Report](docs/SA_CHAT_PWA_04_UPDATE_LIFECYCLE_REPORT.md)
+- [PWA-05 Cross-Platform Test Report](docs/SA_CHAT_PWA_05_CROSS_PLATFORM_TEST_REPORT.md)
+- [PWA-06 Staging Acceptance Report](docs/SA_CHAT_PWA_06_STAGING_ACCEPTANCE_REPORT.md)
+- [PWA-08 Final Production Acceptance Report](docs/SA_CHAT_PWA_08_FINAL_ACCEPTANCE_REPORT.md)
+
+---
+
 ## Roadmap
 
 ### Completed
 - Matrix authentication, invite-token registration, direct rooms, and invitations.
 - Rust Crypto WASM Megolm encryption and encrypted file attachments.
 - SAS device verification, cross-signing status, Secret Storage, key backup/restore, and room security summaries.
-- Device management (own-device rename/revocation, local contact aliases, hiding).
+- Device management (own-device rename/revocation, local contact aliases, hiding) and local device lock.
 - Native OS notifications, Sygnal Web Push integration, persistent deduplication, and read-state suppression.
 - Multi-tab coordination, responsive mobile/tablet/desktop UI polish, and single-flight device refresh storm prevention.
-- Automated frontend/verification/reliability test suites and CI workflows.
+- Progressive Web App (PWA) implementation: Web App Manifest, icons, install experience, user-controlled Service Worker updates, staging validation, and production acceptance on Microsoft Edge ([PWA-08](docs/SA_CHAT_PWA_08_FINAL_ACCEPTANCE_REPORT.md)).
+- Automated frontend/verification/reliability/PWA test suites and CI workflows.
 
 ### Planned / Remaining
-- Complete live two-device Matrix SAS verification sign-off across independent pilot accounts and browsers.
-- Complete responsive visual browser verification across representative phone, tablet, and desktop viewports.
-- Add real UI screenshots and demos to this README.
+- Complete independent live two-device Matrix SAS verification scenarios pending final sign-off.
+- Cross-browser and mobile platform validation (Google Chrome, Android, iOS/iPadOS, and macOS).
+- Complete responsive visual browser verification across representative phone, tablet, and desktop viewports and add approved UI screenshots.
 - Independent third-party security audit and formal threat-model review.
 - Continued hardening of account recovery UX and upstream `matrix-js-sdk` tie-breaking edge cases.
 

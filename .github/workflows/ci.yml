@@ -122,11 +122,12 @@ jobs:
         run: |
           cp .env.example .env
           docker compose config -q
-          docker compose -f docker-compose.yml -f docker-compose.prod.yml config -q
+          docker compose -p sachat-prod --env-file .env.prod.example -f docker-compose.prod.yml config -q
           docker compose -p sachat-staging --env-file .env.staging.example -f docker-compose.yml -f docker-compose.staging.yml config -q
           rm -f .env
 
-      - name: Build API and Web Docker images (prod & staging)
+      - name: Build API and Web Docker images (dev, prod & staging)
         run: |
           docker compose build api web
+          docker compose -p sachat-prod --env-file .env.prod.example -f docker-compose.prod.yml build web
           docker compose -p sachat-staging --env-file .env.staging.example -f docker-compose.yml -f docker-compose.staging.yml build api web

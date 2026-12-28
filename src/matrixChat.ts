@@ -183,6 +183,9 @@ export function deriveSyncTransitionState(
 export type SignOutResult = {
   serverLoggedOut: boolean
   storesCleared: boolean
+  cryptoStorePreserved: boolean
+  deviceIdentityCleared: boolean
+  hasVerifiedBackup: boolean
   scheduledClearedCount: number
   warnings: string[]
 }
@@ -192,8 +195,8 @@ const MIN_REFRESH_INTERVAL_MS = 15 * 1000
 const RECONNECT_REFRESH_BUFFER_MS = 120 * 1000
 const inFlightRefreshes = new WeakMap<sdk.MatrixClient, Promise<MatrixSession>>()
 
-const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024
-const MAX_ENCRYPTED_DOWNLOAD_BYTES = 105 * 1024 * 1024
+const MAX_ATTACHMENT_BYTES = 90 * 1024 * 1024
+const MAX_ENCRYPTED_DOWNLOAD_BYTES = 95 * 1024 * 1024
 const ATTACHMENT_REQUEST_TIMEOUT_MS = 60_000
 const activeAttachmentUploadControllers = new Map<string, { controller: AbortController; abortClientUpload?: () => void }>()
 const inFlightSendTxns = new WeakMap<sdk.MatrixClient, Set<string>>()
@@ -1346,7 +1349,7 @@ export function validateEncryptedAttachmentFile(file: Pick<File, 'name' | 'size'
     throw new Error('Empty files cannot be sent.')
   }
   if (file.size > MAX_ATTACHMENT_BYTES) {
-    throw new Error('Files must be smaller than 100 MB.')
+    throw new Error('Files must be smaller than 90 MB.')
   }
   const lowerName = file.name.trim().toLowerCase()
   const dotIndex = lowerName.lastIndexOf('.')
@@ -1752,6 +1755,22 @@ export async function signOutMatrix(
 ): Promise<SignOutResult> {
   const warnings: string[] = []
   let serverLoggedOut = false
+  let hasVerifiedBackup = false
+
+  // Inspect backup trust BEFORE revoking the device token so we can accurately
+  // report recoverability while never blindly deleting local encrypted history.
+  const crypto = client.getCrypto?.()
+  if (crypto && typeof crypto.getKeyBackupInfo === 'function' && typeof crypto.isKeyBackupTrusted === 'function') {
+    try {
+      const backupInfo = await crypto.getKeyBackupInfo()
+      if (backupInfo?.version) {
+        const trust = await crypto.isKeyBackupTrusted(backupInfo)
+        hasVerifiedBackup = Boolean(trust?.trusted && trust?.matchesDecryptionKey)
+      }
+    } catch {
+      hasVerifiedBackup = false
+    }
+  }
 
   if (!options.skipServerLogout) {
     try {
@@ -1764,11 +1783,20 @@ export async function signOutMatrix(
     }
   }
 
+  // After server-side revocation succeeds, invalidate the revoked device ID and its
+  // remembered-device mapping so the next sign-in always obtains a fresh device identity
+  // with an isolated Rust Crypto store. Keep the old device's IndexedDB crypto store
+  // preserved (never blindly delete it) so local history is not silently destroyed.
+  const deviceIdentityCleared = serverLoggedOut
+  if (serverLoggedOut && !hasVerifiedBackup) {
+    warnings.push('No verified encrypted key backup was confirmed before signing out. The revoked device’s local encrypted store was preserved, and your next sign-in will create a fresh device identity.')
+  }
+
   const cleanup = await clearLocalSessionState(client, session, {
     clearScheduledMessages: options.clearScheduledMessages !== false,
-    clearDeviceId: false,
+    clearDeviceId: deviceIdentityCleared,
     clearCryptoStore: false,
-    clearRememberedDevice: false,
+    clearRememberedDevice: deviceIdentityCleared,
   })
   warnings.push(...cleanup.warnings)
 
@@ -1778,6 +1806,9 @@ export async function signOutMatrix(
   return {
     serverLoggedOut,
     storesCleared: cleanup.storesCleared,
+    cryptoStorePreserved: !cleanup.storesCleared,
+    deviceIdentityCleared,
+    hasVerifiedBackup,
     scheduledClearedCount: cleanup.scheduledClearedCount,
     warnings,
   }

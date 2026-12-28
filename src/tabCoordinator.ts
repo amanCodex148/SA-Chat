@@ -453,9 +453,15 @@ export async function resolveLoginDeviceId(options: {
   if (options.reuseRememberedDevice) {
     const rememberedInfo = getRememberedDeviceInfoForUser(options.homeserver, options.usernameOrUserId, sharedStorage)
     if (rememberedInfo) {
+      let fallbackServerName = 'localhost'
+      try {
+        fallbackServerName = new URL(options.homeserver).hostname || 'localhost'
+      } catch {
+        // Keep localhost fallback only when homeserver URL cannot be parsed.
+      }
       const normalizedUser = options.usernameOrUserId.trim().startsWith('@')
         ? options.usernameOrUserId.trim()
-        : rememberedInfo.userId ?? `@${options.usernameOrUserId.trim()}:localhost`
+        : rememberedInfo.userId ?? `@${options.usernameOrUserId.trim()}:${fallbackServerName}`
       const inUseElsewhere = await isDeviceLockActiveInAnotherTab(
         { homeserver: options.homeserver, userId: normalizedUser, deviceId: rememberedInfo.deviceId },
         options.locks,
@@ -512,6 +518,7 @@ export class MatrixTabCoordinator {
 
   private role: TabLeadershipRole | null = null
   private disposed = false
+  private lifecycleEpoch = 0
   private queuedAbort: AbortController | null = null
   private releaseHeldLock: (() => void) | null = null
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
@@ -724,6 +731,7 @@ export class MatrixTabCoordinator {
    * Release any held leader lock without revoking server credentials, allowing standby tabs to take over.
    */
   release(): void {
+    this.lifecycleEpoch += 1
     this.stopFallbackTimers()
     this.clearOwnStorageLease()
 
@@ -759,45 +767,79 @@ export class MatrixTabCoordinator {
   }
 
   private async startWithWebLocks(): Promise<TabLeadershipRole> {
+    if (this.role === 'leader' && this.releaseHeldLock) {
+      return 'leader'
+    }
     const lockName = `${CLIENT_LOCK_PREFIX}${this.coordinationKey}`
-    const acquired = await this.locks!.request(lockName, { mode: 'exclusive', ifAvailable: true }, (lock) => {
-      if (!lock || this.disposed) return false
-      this.holdLock(lockName)
-      return true
-    })
-    if (this.disposed) return 'standby'
-    if (acquired) {
+    const epoch = ++this.lifecycleEpoch
+    const { promise: resultPromise, resolve: resolveResult } = Promise.withResolvers<TabLeadershipRole>()
+    let settled = false
+    const finish = (role: TabLeadershipRole) => {
+      if (!settled) {
+        settled = true
+        resolveResult(role)
+      }
+    }
+
+    // Acquire and retain the exclusive lock within the SAME navigator.locks.request()
+    // callback so there is zero gap where another tab can also acquire leadership.
+    const lockPromise = this.locks!.request(lockName, { mode: 'exclusive', ifAvailable: true }, (lock) => {
+      if (!lock || this.disposed || this.lifecycleEpoch !== epoch) {
+        finish('standby')
+        return undefined
+      }
+      const { promise: holdPromise, resolve: releaseHold } = Promise.withResolvers<void>()
+      this.releaseHeldLock = releaseHold
       this.setRole('leader')
+      finish('leader')
+      return holdPromise.finally(() => {
+        if (this.releaseHeldLock === releaseHold) {
+          this.releaseHeldLock = null
+        }
+      })
+    })
+    void lockPromise.catch(() => {
+      finish('standby')
+    })
+
+    const role = await resultPromise
+    if (this.disposed || this.lifecycleEpoch !== epoch) {
+      return 'standby'
+    }
+    if (role === 'leader') {
       return 'leader'
     }
 
     this.setRole('standby')
-    this.waitForWebLock(lockName)
+    this.waitForWebLock(lockName, epoch)
     return 'standby'
   }
 
-  private holdLock(lockName: string): void {
+  private waitForWebLock(lockName: string, epoch: number): void {
+    if (this.queuedAbort || this.disposed || this.lifecycleEpoch !== epoch) return
     const controller = new AbortController()
     this.queuedAbort = controller
-    void this.locks!.request(lockName, { mode: 'exclusive', signal: controller.signal }, () => {
-      if (this.disposed) return undefined
-      const { promise, resolve } = Promise.withResolvers<void>()
-      this.releaseHeldLock = resolve
-      return promise
-    }).catch(() => undefined)
-  }
-
-  private waitForWebLock(lockName: string): void {
-    if (this.queuedAbort) return
-    const controller = new AbortController()
-    this.queuedAbort = controller
-    void this.locks!.request(lockName, { mode: 'exclusive', signal: controller.signal }, () => {
-      if (this.disposed) return undefined
+    const lockPromise = this.locks!.request(lockName, { mode: 'exclusive', signal: controller.signal }, () => {
+      if (this.queuedAbort === controller) {
+        this.queuedAbort = null
+      }
+      if (this.disposed || this.lifecycleEpoch !== epoch || controller.signal.aborted) {
+        return undefined
+      }
+      const { promise: holdPromise, resolve: releaseHold } = Promise.withResolvers<void>()
+      this.releaseHeldLock = releaseHold
       this.setRole('leader')
-      const { promise, resolve } = Promise.withResolvers<void>()
-      this.releaseHeldLock = resolve
-      return promise
-    }).catch(() => undefined)
+      return holdPromise.finally(() => {
+        if (this.releaseHeldLock === releaseHold) {
+          this.releaseHeldLock = null
+        }
+      })
+    })
+    void lockPromise.catch(() => {
+      if (this.queuedAbort === controller) {
+        this.queuedAbort = null
+      }
+    })
   }
 
   private startWithStorageLease(): TabLeadershipRole {

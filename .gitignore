@@ -9,6 +9,7 @@ __pycache__/
 .env.*
 !.env.example
 !.env.staging.example
+!.env.prod.example
 backend/var/
 backend/.pytest_cache/
 
@@ -17,12 +18,14 @@ backend/.pytest_cache/
 .env.*
 !.env.example
 !.env.staging.example
+!.env.prod.example
 
 # Private keys and certificates
 *.pem
 *.key
 *.p12
 *.pfx
+ops/caddy/certs/
 
 # Local databases
 *.db

@@ -100,14 +100,56 @@ def test_compose_production_architecture_and_migration_gating():
     assert homeserver_cfg["push"]["enabled"] is True
     assert homeserver_cfg["push"]["include_content"] is False
 
-    # Production override resets internal service host ports and only exposes 80/443 on Caddy.
-    assert prod["services"]["api"]["ports"] == []
-    assert prod["services"]["web"]["ports"] == []
-    assert prod["services"]["synapse"]["ports"] == []
-    assert prod["services"]["caddy"]["ports"] == ["80:8080", "443:8443"]
+    # Standalone production stack (sachat-prod): Matrix-only services, strict isolation, no legacy API/Redis.
+    assert prod["name"] == "sachat-prod"
+    prod_services = prod["services"]
+    assert set(prod_services.keys()) == {"matrix-postgres", "synapse", "sygnal", "web", "caddy"}
+    assert "api" not in prod_services
+    assert "redis" not in prod_services
+    assert "postgres" not in prod_services
 
-    # Caddy production config redirects HTTP->HTTPS and sets HSTS without preload.
+    for svc_name, svc in prod_services.items():
+        assert svc["restart"] == "unless-stopped", svc_name
+        assert svc["read_only"] is True, svc_name
+        assert "ALL" in svc["cap_drop"], svc_name
+        assert "no-new-privileges:true" in svc["security_opt"], svc_name
+        assert "healthcheck" in svc, svc_name
+        assert "mem_limit" in svc and "cpus" in svc and "pids_limit" in svc, svc_name
+        if svc_name != "caddy":
+            assert "ports" not in svc, f"{svc_name} must not expose host ports"
+
+    # Only Caddy publishes loopback-only origin ports (behind Cloudflare Tunnel).
+    caddy_ports = prod_services["caddy"]["ports"]
+    assert len(caddy_ports) == 2
+    assert all(p.startswith("127.0.0.1:") for p in caddy_ports)
+
+    # Isolated production networks and dedicated volumes.
+    assert "prod_internal" in prod["networks"]
+    assert prod["networks"]["prod_push_net"]["internal"] is True
+    for vol in (
+        "sachat_prod_matrix_postgres_data",
+        "sachat_prod_synapse_data",
+        "sachat_prod_sygnal_data",
+        "sachat_prod_sygnal_public",
+        "sachat_prod_caddy_data",
+        "sachat_prod_caddy_config",
+    ):
+        assert vol in prod["volumes"]
+
+    # Production Synapse config enforces closed federation, invite tokens, and contentless push.
+    homeserver_prod = yaml.safe_load((REPO_ROOT / "ops" / "matrix" / "homeserver.prod.yaml").read_text(encoding="utf-8"))
+    assert homeserver_prod["push"]["enabled"] is True
+    assert homeserver_prod["push"]["include_content"] is False
+    assert homeserver_prod["registration_requires_token"] is True
+    assert homeserver_prod["listeners"][0]["resources"][0]["names"] == ["client"]
+
+    # Production Nginx blocks federation, key, admin, and dormant legacy API/WS routes.
+    nginx_prod = (REPO_ROOT / "ops" / "nginx" / "prod.conf").read_text(encoding="utf-8")
+    for blocked in ("/_matrix/federation/", "/_matrix/key/", "/_synapse/", "/api/", "= /ws"):
+        assert blocked in nginx_prod
+
+    # Production Caddyfile uses Origin CA TLS, strict trusted_proxies, and HSTS without preload.
     caddy_prod = (REPO_ROOT / "ops" / "caddy" / "Caddyfile.prod").read_text(encoding="utf-8")
-    assert "redir https://{host}{uri} 308" in caddy_prod
+    assert "trusted_proxies static" in caddy_prod
     assert 'Strict-Transport-Security "max-age=31536000; includeSubDomains"' in caddy_prod
     assert "preload" not in caddy_prod

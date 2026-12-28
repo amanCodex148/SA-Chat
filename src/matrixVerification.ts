@@ -40,7 +40,49 @@ export type VerificationFlowView = {
 
 export type DeviceTrust = 'verified' | 'unverified' | 'blocked' | 'unknown'
 
-export type RoomDeviceTrustStatus = 'verified' | 'unverified' | 'pending' | 'failed' | 'blocked' | 'unknown'
+export type DeviceTrustState =
+  | 'verified_cross_signed'
+  | 'verified_local_only'
+  | 'unverified'
+  | 'blocked'
+  | 'unknown'
+
+export type DeviceVerificationStatusLike = {
+  blocked?: boolean
+  crossSigningVerified?: boolean
+  localVerified?: boolean
+}
+
+/**
+ * Single centralized device trust evaluation used identically for both current and remote devices.
+ * Never upgrades local-only SAS verification to cross-signed trust and never treats incomplete
+ * status as verified.
+ */
+export function evaluateDeviceTrustState(
+  status: DeviceVerificationStatusLike | null | undefined,
+): DeviceTrustState {
+  if (!status) return 'unknown'
+  if (status.blocked) return 'blocked'
+  if (status.crossSigningVerified) return 'verified_cross_signed'
+  if (status.localVerified) return 'verified_local_only'
+  return 'unverified'
+}
+
+export function deviceTrustFromState(trustState: DeviceTrustState): DeviceTrust {
+  switch (trustState) {
+    case 'verified_cross_signed':
+      return 'verified'
+    case 'blocked':
+      return 'blocked'
+    case 'unknown':
+      return 'unknown'
+    case 'verified_local_only':
+    case 'unverified':
+      return 'unverified'
+  }
+}
+
+export type RoomDeviceTrustStatus = 'verified' | 'verified_local_only' | 'unverified' | 'pending' | 'failed' | 'blocked' | 'unknown'
 
 export type RoomDeviceSummary = {
   userId: string
@@ -51,6 +93,7 @@ export type RoomDeviceSummary = {
   lastSeenTs?: number
   isCurrent: boolean
   status: RoomDeviceTrustStatus
+  trustState?: DeviceTrustState
   trustReason: string
   locallyVerified: boolean
   crossSigningVerified: boolean
@@ -76,6 +119,8 @@ export type RoomSecuritySummary = {
   encrypted: boolean
   memberCount: number
   verifiedDeviceCount: number
+  crossSignedDeviceCount: number
+  localOnlyVerifiedDeviceCount: number
   unverifiedDeviceCount: number
   pendingDeviceCount: number
   failedDeviceCount: number
@@ -94,6 +139,7 @@ export type DeviceView = {
   lastSeenTs?: number
   isCurrent: boolean
   trust: DeviceTrust
+  trustState?: DeviceTrustState
   locallyVerified: boolean
   crossSigningVerified: boolean
   signedByOwner: boolean
@@ -268,20 +314,19 @@ export class MatrixVerificationService {
 
   private readonly onDevicesUpdated = (userIds: string[]) => {
     if (this.disposed || !userIds.some((userId) => this.watchedUsers.has(userId))) return
-    this.clearTrustRefreshTimer()
+    // Do NOT cancel a pending forced trust refresh timer; local cache events
+    // must not suppress authoritative /keys/query signature propagation.
     this.scheduleEventRefresh()
   }
 
   private readonly onTrustChanged = (userId: string) => {
     if (this.disposed || !this.watchedUsers.has(userId)) return
-    this.clearTrustRefreshTimer()
     this.logDiagnostic('trust-status-changed', { isOwnUser: userId === this.ownUserId })
     this.scheduleEventRefresh()
   }
 
   private readonly onKeysChanged = () => {
     if (this.disposed) return
-    this.clearTrustRefreshTimer()
     this.logDiagnostic('keys-changed', { listenerAttached: this.attached })
     this.scheduleEventRefresh()
   }
@@ -532,10 +577,7 @@ export class MatrixVerificationService {
           const platform = userId === this.ownUserId ? inferDevicePlatformLabel(displayName, isCurrent) : undefined
           try {
             const status = await this.crypto.getDeviceVerificationStatus(userId, device.deviceId)
-            const blocked = Boolean(status?.blocked)
-            // Rust Crypto always sets localVerified=true for the current device itself,
-            // so require crossSigningVerified before marking the current device verified.
-            const verified = isCurrent ? Boolean(status?.crossSigningVerified) : Boolean(status?.isVerified())
+            const trustState = evaluateDeviceTrustState(status)
             return {
               userId,
               deviceId: device.deviceId,
@@ -544,7 +586,8 @@ export class MatrixVerificationService {
               ...(lastSeenIp ? { lastSeenIp } : {}),
               ...(typeof lastSeenTs === 'number' ? { lastSeenTs } : {}),
               isCurrent,
-              trust: !status ? 'unknown' : blocked ? 'blocked' : verified ? 'verified' : 'unverified',
+              trust: deviceTrustFromState(trustState),
+              trustState,
               locallyVerified: Boolean(status?.localVerified),
               crossSigningVerified: Boolean(status?.crossSigningVerified),
               signedByOwner: Boolean(status?.signedByOwner),
@@ -559,6 +602,7 @@ export class MatrixVerificationService {
               ...(typeof lastSeenTs === 'number' ? { lastSeenTs } : {}),
               isCurrent,
               trust: 'unknown',
+              trustState: 'unknown',
               locallyVerified: false,
               crossSigningVerified: false,
               signedByOwner: false,
@@ -662,12 +706,16 @@ export class MatrixVerificationService {
 
   async requestVerificationDM(userId: string, roomId: string) {
     this.requireSecureTransport()
-    if (userId === this.ownUserId) throw new Error('Use own-device verification for another device on your account.')
     const normalizedUserId = userId.trim()
-    if (!normalizedUserId || !normalizedUserId.startsWith('@') || !normalizedUserId.includes(':')) {
-      throw new Error('Could not verify this person because their Matrix user ID is invalid.')
+    const normalizedRoomId = roomId.trim()
+    if (!normalizedUserId || !/^@[^:\s]+:[^\s]+$/.test(normalizedUserId)) {
+      throw new Error('Choose a valid Matrix user ID to verify.')
     }
-    const reqKey = `dm:${normalizedUserId}:${roomId}`
+    if (!normalizedRoomId || !normalizedRoomId.startsWith('!')) {
+      throw new Error('Choose a valid encrypted room to verify this person.')
+    }
+    if (normalizedUserId === this.ownUserId) throw new Error('Use own-device verification for another device on your account.')
+    const reqKey = `dm:${normalizedUserId}:${normalizedRoomId}`
     if (this.inFlightVerificationRequests.has(reqKey)) {
       throw new Error('A verification request in this conversation is already in progress.')
     }
@@ -684,26 +732,48 @@ export class MatrixVerificationService {
         })
         throw new Error('A verification request with this person is already in progress. Finish or cancel it before starting another.')
       }
-      const room: Room | null = this.client.getRoom(roomId)
+      const room: Room | null = this.client.getRoom(normalizedRoomId)
       if (!room || !room.hasEncryptionStateEvent() || room.getMyMembership() !== 'join' || room.getMember(normalizedUserId)?.membership !== 'join') {
         throw new Error('Verify a person only from an encrypted room that both of you have joined.')
       }
-      let devices: Map<string, Map<string, { deviceId: string; displayName?: string }>>
-      try {
-        devices = await this.crypto.getUserDeviceInfo([normalizedUserId], true)
-      } catch (error) {
-        this.logDiagnostic('peer-device-discovery-error', diagnosticError(error))
-        throw new Error('Could not load this person’s device keys from the homeserver. Check your connection and try again.')
+
+      // Ensure the peer's cross-signing identity and device list are queried/loaded
+      // before calling requestVerificationDM(), because matrix-js-sdk@45.2.0 checks
+      // olmMachine.getIdentity(userId) and throws "unknown userId" if unavailable.
+      let hasIdentity = true
+      if (typeof this.crypto.userHasCrossSigningKeys === 'function') {
+        try {
+          hasIdentity = await this.crypto.userHasCrossSigningKeys(normalizedUserId, true)
+        } catch (error) {
+          this.logDiagnostic('dm-identity-refresh-error', diagnosticError(error))
+          throw new Error('Could not check this person’s cross-signing identity with the homeserver. Check your connection and try again.')
+        }
       }
-      const peerDevices = [...(devices.get(normalizedUserId)?.values() ?? [])]
-      this.logDiagnostic('peer-request-attempt', {
-        peerDeviceCount: peerDevices.length,
-        hasRoomId: Boolean(roomId),
-      })
-      if (peerDevices.length === 0) {
-        this.logDiagnostic('peer-request-error', { reason: 'no-active-peer-device' })
-        throw new Error('No active devices were found for this person. Ask them to sign in and try again.')
+
+      if (typeof this.crypto.getUserDeviceInfo === 'function') {
+        let devices: Map<string, Map<string, { deviceId: string; displayName?: string }>>
+        try {
+          devices = await this.crypto.getUserDeviceInfo([normalizedUserId], true)
+        } catch (error) {
+          this.logDiagnostic('dm-device-refresh-error', diagnosticError(error))
+          throw new Error('Could not load this person’s active device list from the homeserver. Check your connection and try again.')
+        }
+        const peerDevices = [...(devices?.get(normalizedUserId)?.values() ?? [])]
+        this.logDiagnostic('peer-request-attempt', {
+          peerDeviceCount: peerDevices.length,
+          hasRoomId: Boolean(normalizedRoomId),
+        })
+        if (peerDevices.length === 0) {
+          this.logDiagnostic('peer-request-error', { reason: 'no-active-peer-device' })
+          throw new Error('No active devices were found for this person. Ask them to sign in and try again.')
+        }
       }
+
+      if (typeof this.crypto.userHasCrossSigningKeys === 'function' && !hasIdentity) {
+        this.logDiagnostic('peer-request-error', { reason: 'peer-identity-missing' })
+        throw new Error('This person has not set up Matrix cross-signing yet, so DM identity verification cannot start. Ask them to enable Cross-Signing & Recovery first.')
+      }
+
       const status = await this.crypto.getUserVerificationStatus(normalizedUserId)
       if (status.isCrossSigningVerified() && !status.needsUserApproval) {
         throw new Error('This person’s current cross-signing identity is already verified.')
@@ -712,14 +782,16 @@ export class MatrixVerificationService {
         this.logDiagnostic('peer-request-error', { reason: 'peer-identity-missing' })
         throw new Error('This person has not set up cross-signing identity yet, so in-chat identity verification cannot start. Ask them to finish Cross-signing & recovery setup first.')
       }
+
       try {
-        const request = await this.crypto.requestVerificationDM(normalizedUserId, roomId)
+        const request = await this.crypto.requestVerificationDM(normalizedUserId, normalizedRoomId)
         this.logDiagnostic('peer-request-sent', this.requestSummary(request))
         return this.createOutgoing(request)
       } catch (error) {
         this.logDiagnostic('peer-request-error', diagnosticError(error))
-        if (error instanceof Error && /unknown userId/i.test(error.message)) {
-          throw new Error('This person’s cross-signing identity is not available yet. Ask them to finish Cross-signing & recovery setup and try again.')
+        if (error instanceof Error && /unknown userid/i.test(error.message)) {
+          this.logDiagnostic('dm-request-unknown-user', diagnosticError(error))
+          throw new Error('This person’s cross-signing identity is not available on this device yet. Refresh devices or confirm they have enabled Cross-Signing & Recovery, then try again.')
         }
         throw error
       }
@@ -812,6 +884,63 @@ export class MatrixVerificationService {
         await this.refreshDevices()
       }
       return { revokedCurrentDevice }
+    } finally {
+      this.inFlightDeviceActions.delete(flightKey)
+    }
+  }
+
+  /**
+   * Locally block or unblock a Matrix device in Rust Crypto (`LocalTrust.BlackListed` / `Unset`).
+   * Because `matrix-js-sdk@45.2.0` does not emit `UserTrustStatusChanged` or `DevicesUpdated`
+   * after `setDeviceBlocked()`, this method explicitly refreshes local trust state afterwards.
+   * Local blocking prevents sending future room keys to the device; it does NOT revoke it on the server.
+   */
+  async setDeviceBlocked(userId: string, deviceId: string, blocked = true): Promise<void> {
+    this.requireSecureTransport()
+    const normalizedUserId = userId.trim()
+    const normalizedDeviceId = deviceId.trim()
+    if (!normalizedUserId || !/^@[^:\s]+:[^\s]+$/.test(normalizedUserId)) {
+      throw new Error('Choose a valid Matrix user ID.')
+    }
+    if (!normalizedDeviceId) {
+      throw new Error('Choose a valid Matrix device ID.')
+    }
+    if (blocked && normalizedUserId === this.ownUserId && normalizedDeviceId === this.ownDeviceId.trim()) {
+      throw new Error('This active device cannot be blocked locally. Use Sign out or manage it from another device.')
+    }
+    const flightKey = `block:${normalizedUserId}:${normalizedDeviceId}`
+    if (this.inFlightDeviceActions.has(flightKey)) {
+      throw new Error('A block/unblock request is already in progress for this device.')
+    }
+    if (typeof this.crypto.setDeviceBlocked !== 'function') {
+      throw new Error('This Matrix SDK build does not support local device blocking.')
+    }
+
+    this.inFlightDeviceActions.add(flightKey)
+    try {
+      await this.crypto.setDeviceBlocked(normalizedUserId, normalizedDeviceId, blocked)
+      this.logDiagnostic(blocked ? 'device-blocked-local' : 'device-unblocked-local', {
+        targetIsOwnUser: normalizedUserId === this.ownUserId,
+      })
+
+      try {
+        await this.refreshDevices({ forceDownload: false })
+      } catch (refreshError) {
+        this.logDiagnostic('device-block-refresh-error', diagnosticError(refreshError))
+        throw new Error(
+          blocked
+            ? 'Device was blocked locally, but refreshing trust status failed. Refresh manually to confirm.'
+            : 'Device was unblocked locally, but refreshing trust status failed. Refresh manually to confirm.',
+        )
+      }
+      const userEntry = this.users.find((u) => u.userId === normalizedUserId)
+      if (userEntry?.loadState === 'error') {
+        throw new Error(
+          blocked
+            ? 'Device was blocked locally, but refreshing trust status failed. Refresh manually to confirm.'
+            : 'Device was unblocked locally, but refreshing trust status failed. Refresh manually to confirm.',
+        )
+      }
     } finally {
       this.inFlightDeviceActions.delete(flightKey)
     }
@@ -1035,6 +1164,7 @@ export class MatrixVerificationService {
     const usersById = new Map(this.users.map((u) => [u.userId, u]))
 
     let verifiedDeviceCount = 0
+    let localOnlyVerifiedDeviceCount = 0
     let unverifiedDeviceCount = 0
     let pendingDeviceCount = 0
     let failedDeviceCount = 0
@@ -1086,27 +1216,37 @@ export class MatrixVerificationService {
             ? latestExactFlow
             : undefined
 
+        const resolvedTrustState = device.trustState ?? evaluateDeviceTrustState(
+          device.trust === 'unknown'
+            ? null
+            : {
+                blocked: device.trust === 'blocked',
+                crossSigningVerified: device.crossSigningVerified,
+                localVerified: device.locallyVerified,
+              },
+        )
         let status: RoomDeviceTrustStatus
         let trustReason: string
-        if (device.trust === 'blocked') {
+        if (resolvedTrustState === 'blocked') {
           status = 'blocked'
           trustReason = 'Blocked locally on this device.'
-        } else if (device.trust === 'verified') {
+        } else if (resolvedTrustState === 'verified_cross_signed') {
           status = 'verified'
-          trustReason = device.crossSigningVerified
-            ? 'Verified through valid Matrix cross-signing signatures.'
-            : device.locallyVerified
-              ? 'Verified locally on this device.'
-              : 'Verified by Matrix Crypto.'
+          trustReason = 'Verified through valid Matrix cross-signing signatures.'
         } else if (activeFlow) {
           status = 'pending'
           trustReason = 'Interactive verification is currently in progress.'
         } else if (failedFlow) {
           status = 'failed'
           trustReason = failedFlow.error || 'Verification attempt failed.'
-        } else if (device.trust === 'unknown') {
+        } else if (resolvedTrustState === 'unknown') {
           status = 'unknown'
           trustReason = 'Verification status could not be determined from Matrix Crypto.'
+        } else if (resolvedTrustState === 'verified_local_only') {
+          status = 'verified_local_only'
+          trustReason = device.isCurrent
+            ? 'This session is locally verified only and is not yet cross-signed.'
+            : 'Verified locally on this device only; cross-signing signature is not established.'
         } else {
           status = 'unverified'
 
@@ -1122,6 +1262,7 @@ export class MatrixVerificationService {
         }
 
         if (status === 'verified') verifiedDeviceCount += 1
+        else if (status === 'verified_local_only') localOnlyVerifiedDeviceCount += 1
         else if (status === 'unverified') unverifiedDeviceCount += 1
         else if (status === 'pending') pendingDeviceCount += 1
         else if (status === 'failed') failedDeviceCount += 1
@@ -1137,6 +1278,7 @@ export class MatrixVerificationService {
           ...(typeof device.lastSeenTs === 'number' ? { lastSeenTs: device.lastSeenTs } : {}),
           isCurrent: device.isCurrent,
           status,
+          trustState: resolvedTrustState,
           trustReason,
           locallyVerified: device.locallyVerified,
           crossSigningVerified: device.crossSigningVerified,
@@ -1166,6 +1308,7 @@ export class MatrixVerificationService {
 
     const totalDevices =
       verifiedDeviceCount +
+      localOnlyVerifiedDeviceCount +
       unverifiedDeviceCount +
       pendingDeviceCount +
       failedDeviceCount +
@@ -1187,7 +1330,12 @@ export class MatrixVerificationService {
       unknownDeviceCount > 0
     ) {
       overallStatus = 'unknown'
-    } else if (unverifiedDeviceCount === 0 && pendingDeviceCount === 0 && verifiedDeviceCount === totalDevices) {
+    } else if (
+      localOnlyVerifiedDeviceCount === 0
+      && unverifiedDeviceCount === 0
+      && pendingDeviceCount === 0
+      && verifiedDeviceCount === totalDevices
+    ) {
       overallStatus = 'verified'
     } else {
       overallStatus = 'unverified'
@@ -1199,6 +1347,8 @@ export class MatrixVerificationService {
       encrypted,
       memberCount: joinedMembers.length,
       verifiedDeviceCount,
+      crossSignedDeviceCount: verifiedDeviceCount,
+      localOnlyVerifiedDeviceCount,
       unverifiedDeviceCount,
       pendingDeviceCount,
       failedDeviceCount,

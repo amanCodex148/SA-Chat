@@ -5,6 +5,115 @@ import { sessionCoordinationKey, type SessionIdentity, type StorageLike } from '
 export const DEFAULT_PUSH_APP_ID = 'chat.sa.webpush'
 export const DEFAULT_INTERNAL_SYGNAL_URL = 'http://sygnal:5000/_matrix/push/v1/notify'
 export const WEBPUSH_META_STORAGE_PREFIX = 'sa-chat.webpush.'
+export const DEFAULT_SW_READY_TIMEOUT_MS = 10_000
+
+export type ServiceWorkerReadinessResult =
+  | { ok: true; registration: ServiceWorkerRegistration }
+  | {
+    ok: false
+    reason: 'unsupported' | 'registration_failed' | 'timeout' | 'missing_active'
+    detail: string
+  }
+
+/**
+ * Format a Service Worker exception into a concise, safe diagnostic string without leaking secrets or URL query params.
+ */
+export function formatServiceWorkerError(error: unknown): string {
+  const errName = error && typeof error === 'object' && 'name' in error && typeof (error as { name?: unknown }).name === 'string'
+    ? (error as { name: string }).name.trim()
+    : 'Error'
+  const rawMessage = error instanceof Error
+    ? error.message
+    : error && typeof error === 'object' && 'message' in error && typeof (error as { message?: unknown }).message === 'string'
+      ? (error as { message: string }).message
+      : String(error ?? '')
+  const sanitized = rawMessage
+    .replace(/https?:\/\/[^\s)'"]+/gi, (match) => {
+      try {
+        const parsed = new URL(match)
+        return `${parsed.origin}${parsed.pathname}`
+      } catch {
+        return '[redacted-url]'
+      }
+    })
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200)
+  return sanitized ? `${errName}: ${sanitized}` : errName
+}
+
+/**
+ * Resolve an active ServiceWorkerRegistration with a bounded timeout, distinguishing registration failure from timeout.
+ */
+export async function awaitServiceWorkerRegistration(params: {
+  serviceWorker: Pick<ServiceWorkerContainer, 'ready'> | null | undefined
+  cachedRegistration?: ServiceWorkerRegistration | null
+  registrationError?: string | null
+  timeoutMs?: number
+}): Promise<ServiceWorkerReadinessResult> {
+  if (!params.serviceWorker) {
+    return {
+      ok: false,
+      reason: 'unsupported',
+      detail: 'Service Workers are not supported in this browser.',
+    }
+  }
+  if (params.cachedRegistration?.active) {
+    return { ok: true, registration: params.cachedRegistration }
+  }
+  if (params.registrationError) {
+    return {
+      ok: false,
+      reason: 'registration_failed',
+      detail: params.registrationError,
+    }
+  }
+
+  const timeoutMs = typeof params.timeoutMs === 'number' && params.timeoutMs > 0
+    ? params.timeoutMs
+    : DEFAULT_SW_READY_TIMEOUT_MS
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const registration = await new Promise<ServiceWorkerRegistration>((resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error('__SA_CHAT_SW_READY_TIMEOUT__'))
+      }, timeoutMs)
+      Promise.resolve(params.serviceWorker!.ready).then(
+        (reg) => {
+          if (timer !== undefined) clearTimeout(timer)
+          resolve(reg)
+        },
+        (err) => {
+          if (timer !== undefined) clearTimeout(timer)
+          reject(err)
+        },
+      )
+    })
+    if (!registration || !registration.active) {
+      return {
+        ok: false,
+        reason: 'missing_active',
+        detail: 'Service Worker registered without an active worker. Reload the page and try again.',
+      }
+    }
+    return { ok: true, registration }
+  } catch (error) {
+    if (error instanceof Error && error.message === '__SA_CHAT_SW_READY_TIMEOUT__') {
+      return {
+        ok: false,
+        reason: 'timeout',
+        detail: `Service Worker did not become ready within ${Math.ceil(timeoutMs / 1000)} seconds. Reload the page or check browser TLS/site settings.`,
+      }
+    }
+    return {
+      ok: false,
+      reason: 'registration_failed',
+      detail: `Service Worker registration failed (${formatServiceWorkerError(error)}).`,
+    }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
 
 export const TRUSTED_WEBPUSH_HOST_PATTERNS = [
   'fcm.googleapis.com',

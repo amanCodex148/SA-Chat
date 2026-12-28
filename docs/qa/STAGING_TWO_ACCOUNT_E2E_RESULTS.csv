@@ -1,0 +1,54 @@
+Test ID,Category,Feature,Status,Severity,Evidence,Notes
+A-01,Authentication,Create two independent staging accounts,PASS,,REG_EXIT=0 for TEST-A and TEST-B,Created via authorized Synapse shared secret on sachat-staging
+A-02,Authentication,Invite-token registration flow check,PASS,,POST /_matrix/client/v3/register returned m.login.registration_token,UI form verified; invite token required
+A-03,Authentication,Login A1 B1 A2,PASS,,Distinct device IDs across 3 Edge profiles,Edge 159.0.4402.78
+A-04,Authentication,Invalid password handling,PASS,,POST /_matrix/client/v3/login HTTP 403,Stayed on login screen
+A-05,Authentication,Session persistence after refresh,PASS,,phase1-results.json,Same device ID after reload
+A-06,Authentication,Non-Remember-Me clears on restart,PASS,,phase2-results.json,Cleared properly when Remember Me unchecked
+A-07,Authentication,Remember-Me restores on restart,PASS,,phase3-results.json,A1 B1 A2 restored with rememberMe=true
+A-08,Authentication,Account and profile isolation,PASS,,Distinct user IDs and user-data-dir,Separate localStorage and IndexedDB
+A-09,Authentication,Session/device listing,PASS,,14-a1-verification-dialog.png,Lists active and prior devices
+A-10,Authentication,Logout/login/expiry/revocation,NOT TESTED,,Unit tests pass,Skipped to preserve live disposable sessions
+B-01,Discovery,Exact Matrix ID search A1 to TEST-B,PASS,,phase3-results.json,Found @qa-b-...:localhost
+B-02,Discovery,Create encrypted direct room,PASS,,!Fs4jc948QX7JPa10lL5i4x_DREogkAbWP65sjYpWvh0,m.megolm.v1.aes-sha2
+B-03,Discovery,Receive and accept invitation B1,PASS,,phase3-results.json,Both joined shared room
+B-04,Discovery,Conversation persistence after refresh,PASS,,phase3-results.json,Listed on A1 and B1 after reload
+B-05,Discovery,Reject invite / unread / ordering,NOT TESTED,,Unit tests pass,Not exercised in live script
+C-01,Messaging,Plaintext E2EE A1 to B1 and B1 to A1,PASS,,p3-07-a1-messages.png;p3-08-b1-messages.png,Real-time decrypted on both sides
+C-02,Messaging,Unicode and emoji rendering,PASS,,p3-07-a1-messages.png,Rendered emojis and non-Latin text cleanly
+C-03,Messaging,Multiline and XSS escaping,PASS,,p3-07-a1-messages.png,<script> rendered harmlessly as text
+C-04,Messaging,Rapid consecutive messages,PASS,,phase3-results.json,All 3 delivered; zero duplicates
+C-05,Messaging,Zero decryption errors,PASS,,phase3-results.json,a1UnableToDecrypt=false b1UnableToDecrypt=false
+C-06,Messaging,Offline delivery / reconnection / pagination,NOT TESTED,,Unit tests pass,Covered by matrixMessagingReliability.test.mjs
+D-01,Interactions,Typing indicator,PASS,,p3-07-a1-messages.png;p3-08-b1-messages.png,Visible live on both sides
+D-02,Interactions,Read receipts,PASS,,p3-07-a1-messages.png;p3-08-b1-messages.png,Blue double-ticks confirmed
+D-03,Interactions,Reply / Edit / Reaction / Redact,PARTIAL,,UI buttons confirmed; unit tests pass,Round-trip clicks not executed live
+D-04,Interactions,Forwarding / Link previews,NOT APPLICABLE,,Source inventory,Not implemented
+E-01,Rooms,Group room / topic / kick / ban,NOT APPLICABLE,,Source inventory,Not implemented
+F-01,E2EE,Room encryption state event on Synapse,PASS,,GET /state/m.room.encryption HTTP 200,m.megolm.v1.aes-sha2
+F-02,E2EE,Server-side ciphertext-only storage,PASS,,phase3-results.json,7 m.room.encrypted; 0 plaintext m.room.message
+F-03,E2EE,Unverified device indicators,PASS,,p4b-01-g2-a1-contact.png,Accurately shows Not verified
+G-01,Verification,Same-account broadcast request A1 to A2,PASS,,phase7-results.json,HTTP 200 and received in ~170ms
+G-02,Verification,Same-account SAS handshake A1 to A2,PASS,,p7-05-a1-sas-outcome.png;p7-07-a1-done.png,Completed through ShowSas mac done
+G-03,Verification,Duplicate request cancellation guard,PASS,,phase7b log,Rust Crypto cancelled overlapping requests
+G-04,Verification,Own-device Verify pre-setup UX,PARTIAL,P2,p5-03-a1-my-devices-after-cs.png,Hidden pre-setup; per-device targeted first session
+G-05,Verification,Peer-to-peer DM verification A1 to B1,FAIL,P1,phase4b-results.json,BUG-001: Error unknown userId before sendToDevice
+H-01,Cross-Signing,Status check modal,PARTIAL,P2,p5-02-a1-setup-step2.png,BUG-006: Initially stuck on Checking with disabled button
+H-02,Cross-Signing,Setup and server persistence,FAIL,P1,phase6-results.json,BUG-002: 3/3 local keys cached; server 404 for Secret Storage and cross-signing
+I-01,Key Backup,Create backup version on setup,BLOCKED,P1,phase6-results.json,Blocked by BUG-002; HTTP 404 on /room_keys/version
+I-02,Key Backup,Generate and display recovery key,PASS,,phase5b-results.json,Saved privately to ignored scratch file
+I-03,Key Backup,Restore on clean session,BLOCKED,P1,phase6-results.json,Blocked by BUG-002; no backup version on Synapse
+J-01,Attachments,Encrypted PNG upload A1 to B1,PASS,,phase3-results.json,+1 m.room.encrypted event on Synapse
+J-02,Attachments,Recipient PNG decryption B1,PASS,,p3-10-b1-after-attach.png,Decrypted and rendered on B1
+K-01,Notifications,Web Push delivery on localhost,NOT TESTED,,Environment limitation,Requires public HTTPS domain and push service
+L-01,UI/Responsive,Mobile 390x844 layout,PARTIAL,P3,p6-11-b1-mobile-home.png;p6-12-b1-mobile-chat.png,BUG-009: Placeholder truncated; stale build shows emoji trigger
+L-02,UI/Responsive,Requests tab label wrapping,FAIL,P3,p7-02-a2-requests.png,BUG-008: (1) wraps to second line
+L-03,Infrastructure,Staging web build freshness,FAIL,P1,docker inspect,BUG-003: Serves Dec 23 index-mbWshlRk.js vs local index-DRuKrKt9.js
+L-04,Infrastructure,Staging API healthcheck stability,PARTIAL,P2,docker inspect,BUG-004: Flapped unhealthy on 5s /health timeout
+L-05,Account,Avatar / display name / password change,NOT APPLICABLE,,Source inventory,Not implemented
+T-01,Automated,pnpm test,PASS,,223/224 pass 0 fail 1 skipped,Python PyYAML test skipped (SA_CHAT_TEST_PYTHON unset)
+T-02,Automated,pnpm test:verification,PASS,,59/59 pass 0 fail,Exit code 0
+T-03,Automated,pnpm test:reliability,PASS,,9/9 pass 0 fail,Exit code 0
+T-04,Automated,matrixKeyBackup.test.mjs,PASS,,15/15 pass 0 fail,Exit code 0
+T-05,Automated,pnpm build (tsc -b && vite build),PASS,,dist/assets/index-DRuKrKt9.js,Exit code 0 in 47.40s
+T-06,Automated,node --check public/sw.js,PASS,,SW_EXIT=0,Exit code 0

@@ -241,3 +241,150 @@
 .notification-action-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 10px; }
 .notification-enable-btn, .notification-test-btn { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 11px; font-size: 11px; }
 .notification-infra-note { padding: 8px 10px; border: 1px solid #2b3428; border-radius: 9px; background: #0f140e; color: #b9cbb5; }
+
+/* Phase 12A: Secure Device Lock & Leave/Sign-out UX */
+.device-lock-screen {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: radial-gradient(circle at top, #182316 0%, #090c09 58%);
+}
+
+.device-lock-card {
+  width: 100%;
+  max-width: 420px;
+  padding: 24px;
+}
+
+.device-lock-status {
+  text-align: center;
+  margin-bottom: 18px;
+  color: #e4ebe2;
+}
+
+.device-lock-status h1 {
+  margin: 10px 0 6px;
+  font-size: 20px;
+  font-weight: 650;
+}
+
+.device-lock-status p {
+  margin: 0;
+  color: #b4c2b1;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.device-lock-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.device-lock-form select,
+.device-lock-settings-section select {
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid #2b3428;
+  background: #0f140e;
+  color: #e4ebe2;
+  font-size: 12px;
+}
+
+.device-lock-label {
+  font-size: 12px;
+  color: #b9cbb5;
+}
+
+.device-lock-footer-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+
+.device-lock-forgot-box {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid #354233;
+  background: #0f140e;
+  color: #c8d4c5;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.device-lock-forgot-box p {
+  margin: 6px 0 0;
+}
+
+.account-session-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.leave-device-options {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.leave-device-option {
+  width: 100%;
+  text-align: left;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid #2b3428;
+  background: #0f140e;
+  color: #e4ebe2;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.leave-device-option:hover:not(:disabled) {
+  border-color: #4f6b4b;
+  background: #141c13;
+}
+
+.leave-device-option-danger:hover:not(:disabled) {
+  border-color: #7c4242;
+  background: #1d1212;
+}
+
+.leave-device-option-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.leave-device-option-head strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14px;
+}
+
+.leave-device-option small {
+  color: #a7b4a4;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.leave-device-badge {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #193119;
+  color: #8fd18b;
+  border: 1px solid #2e592e;
+}

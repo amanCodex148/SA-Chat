@@ -15,6 +15,12 @@ with open('/config/homeserver.yaml', encoding='utf-8') as source:
 config['server_name'] = os.environ['SYNAPSE_SERVER_NAME']
 config['public_baseurl'] = os.environ['MATRIX_PUBLIC_BASEURL']
 config['database']['args']['password'] = os.environ['SYNAPSE_DB_PASSWORD']
+db_user = os.environ.get('SYNAPSE_DB_USER', '').strip()
+db_name = os.environ.get('SYNAPSE_DB_NAME', '').strip()
+if db_user:
+    config['database']['args']['user'] = db_user
+if db_name:
+    config['database']['args']['database'] = db_name
 
 with open('/data/homeserver.yaml', 'w', encoding='utf-8') as target:
     yaml.safe_dump(config, target, sort_keys=False)
@@ -89,12 +95,17 @@ config['federation_ip_range_blacklist'] = [
     'fe80::/10',
     'fc00::/7',
 ]
-try:
-    import socket
-    sygnal_ip = socket.gethostbyname('sygnal')
-    config['ip_range_whitelist'] = [f'{sygnal_ip}/32']
-except OSError:
-    pass
+explicit_sygnal_ip = os.environ.get('SYGNAL_WHITELIST_IP', '').strip()
+if explicit_sygnal_ip:
+    cidr = explicit_sygnal_ip if '/' in explicit_sygnal_ip else f'{explicit_sygnal_ip}/32'
+    config['ip_range_whitelist'] = [cidr]
+else:
+    try:
+        import socket
+        sygnal_ip = socket.gethostbyname('sygnal')
+        config['ip_range_whitelist'] = [f'{sygnal_ip}/32']
+    except OSError:
+        pass
 
 defaults = {
     'refreshable_access_token_lifetime': '5m',
@@ -147,6 +158,18 @@ if msg_rate_override is not None:
     rc_message['per_second'] = msg_rate_override
 if msg_burst_override is not None:
     rc_message['burst_count'] = msg_burst_override
+
+# Production-only registration rate limits (do not alter legacy/staging Synapse behavior).
+if config.get('server_name') == 'sachat.me':
+    for reg_key in ('rc_registration', 'rc_registration_token_validity'):
+        reg_section = config.get(reg_key)
+        if not isinstance(reg_section, dict):
+            reg_section = {}
+            config[reg_key] = reg_section
+        if reg_section.get('per_second') is None:
+            reg_section['per_second'] = 0.1
+        if reg_section.get('burst_count') is None:
+            reg_section['burst_count'] = 5
 
 with open(path, 'w', encoding='utf-8') as target:
     yaml.safe_dump(config, target, sort_keys=False)

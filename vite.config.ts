@@ -12,6 +12,12 @@ const matrixCryptoWasmBrowserEntry = join(dirname(matrixCryptoWasmEntry), 'index
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  build: {
+    rollupOptions: {
+      // Keep parallel file operations conservative for constrained CI microVMs (ulimit -n 1024).
+      maxParallelFileOps: 2,
+    },
+  },
   optimizeDeps: {
     exclude: ['@matrix-org/matrix-sdk-crypto-wasm'],
   },

@@ -6,7 +6,7 @@
   },
   "deploy": {
     "install": "pnpm install --frozen-lockfile --config.node-linker=hoisted",
-    "build": "echo \"NODE=$(node -v) ULIMIT_N=$(ulimit -n)/$(ulimit -Hn) KERNEL=$(uname -srm)\" && rm -rf node_modules && pnpm install --frozen-lockfile --config.node-linker=hoisted && ls -la node_modules/@ui-sdk/react/dist/popover.js node_modules/@ui-sdk/react/dist/button.js node_modules/matrix-encrypt-attachment/package.json && ./node_modules/.bin/tsc -b && ./node_modules/.bin/vite build",
+    "build": "rm -rf node_modules && pnpm install --frozen-lockfile --config.node-linker=hoisted && ./node_modules/.bin/tsc -b && ./node_modules/.bin/vite build",
     "output_directory": "dist"
   }
 }

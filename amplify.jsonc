@@ -5,8 +5,8 @@
     "preview": {}
   },
   "deploy": {
-    "install": "pnpm install --frozen-lockfile",
-    "build": "rm -rf node_modules && pnpm install --frozen-lockfile && pnpm build",
+    "install": "pnpm install --frozen-lockfile --config.node-linker=hoisted",
+    "build": "rm -rf node_modules && pnpm install --frozen-lockfile --config.node-linker=hoisted && ./node_modules/.bin/tsc -b && ./node_modules/.bin/vite build",
     "output_directory": "dist"
   }
 }

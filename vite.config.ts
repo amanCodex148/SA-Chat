@@ -10,14 +10,6 @@ const matrixSdkRequire = createRequire(projectRequire.resolve('matrix-js-sdk'))
 const matrixCryptoWasmEntry = matrixSdkRequire.resolve('@matrix-org/matrix-sdk-crypto-wasm')
 const matrixCryptoWasmBrowserEntry = join(dirname(matrixCryptoWasmEntry), 'index.mjs')
 
-// Resolve @ui-sdk subpath exports via Node so Vite/Rollup production builds
-// do not intermittently fail to resolve them through pnpm's isolated symlinks.
-const uiSdkReactButtonEntry = projectRequire.resolve('@ui-sdk/react/button')
-const uiSdkReactPopoverEntry = projectRequire.resolve('@ui-sdk/react/popover')
-const uiSdkCoreButtonEntry = projectRequire.resolve('@ui-sdk/core/button')
-const uiSdkCorePopoverEntry = projectRequire.resolve('@ui-sdk/core/popover')
-const uiSdkCoreRendererEntry = projectRequire.resolve('@ui-sdk/core/renderer')
-
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   optimizeDeps: {
@@ -26,11 +18,6 @@ export default defineConfig({
   resolve: {
     alias: {
       '@matrix-org/matrix-sdk-crypto-wasm': matrixCryptoWasmBrowserEntry,
-      '@ui-sdk/react/button': uiSdkReactButtonEntry,
-      '@ui-sdk/react/popover': uiSdkReactPopoverEntry,
-      '@ui-sdk/core/button': uiSdkCoreButtonEntry,
-      '@ui-sdk/core/popover': uiSdkCorePopoverEntry,
-      '@ui-sdk/core/renderer': uiSdkCoreRendererEntry,
       '@': fileURLToPath(new URL('./src', import.meta.url)),
     },
   },

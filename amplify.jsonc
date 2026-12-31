@@ -6,7 +6,7 @@
   },
   "deploy": {
     "install": "pnpm install --frozen-lockfile",
-    "build": "pnpm build",
+    "build": "rm -rf node_modules && pnpm install --frozen-lockfile && pnpm build",
     "output_directory": "dist"
   }
 }
